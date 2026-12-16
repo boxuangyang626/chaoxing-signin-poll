@@ -1,0 +1,1533 @@
+import { ChildProcess, spawn } from 'child_process';
+import { randomBytes } from 'crypto';
+import fs from 'fs';
+import http, { IncomingMessage, ServerResponse } from 'http';
+import os from 'os';
+import path from 'path';
+import zlib from 'zlib';
+
+export type HelperTaskKind = 'qr' | 'photo';
+
+export interface HelperSignResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface CreateHelperTaskInput {
+  kind: HelperTaskKind;
+  activeId: string;
+  title: string;
+  signType: string;
+  ttlMs?: number;
+  isDemo?: boolean;
+  onSignQR?: (enc: string) => Promise<HelperSignResult>;
+  onSignPhoto?: (buffer: Buffer) => Promise<HelperSignResult>;
+}
+
+interface HelperTask extends CreateHelperTaskInput {
+  token: string;
+  createdAt: number;
+  expiresAt: number;
+  used: boolean;
+  submitting: boolean;
+  attempts: number;
+  maxAttempts: number;
+  resultMessage: string | null;
+}
+
+interface HelperFileConfig {
+  port?: number;
+  publicUrl?: string;
+}
+
+const DEFAULT_HELPER_PORT = 5055;
+const DEFAULT_TTL_MS = 15 * 60 * 1000;
+const MAX_QR_BODY_BYTES = 64 * 1024;
+const MAX_PHOTO_BODY_BYTES = 6 * 1024 * 1024;
+const CPOLAR_LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function getBuildBaseDir(): string {
+  const parentDir = path.basename(path.dirname(__dirname));
+  if (parentDir === 'build') {
+    return path.dirname(__dirname);
+  }
+  return path.resolve(__dirname, '../../build');
+}
+
+export const HELPER_CONFIG_PATH = path.join(getBuildBaseDir(), 'configs', 'helper.json');
+export const CPOLAR_LOG_PATH = path.join(getBuildBaseDir(), 'configs', 'cpolar.log');
+
+function getQrDecoderAssetPath(): string {
+  const candidates = [
+    path.join(path.dirname(__dirname), 'assets', 'qr-decoder.min.js'),
+    path.join(getBuildBaseDir(), 'assets', 'qr-decoder.min.js'),
+    path.resolve(__dirname, '../assets/qr-decoder.min.js'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
+export function extractEncFromQr(rawText: string): string | null {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const match = text.match(/(?:^|[?&:,;\s])enc=([0-9A-Za-z_-]+)/i);
+  if (match?.[1]) return match[1];
+  if (/^[0-9A-Za-z_-]{8,128}$/.test(text)) return text;
+  return null;
+}
+
+function readHelperFileConfig(): HelperFileConfig {
+  try {
+    if (!fs.existsSync(HELPER_CONFIG_PATH)) return {};
+    const raw = fs.readFileSync(HELPER_CONFIG_PATH, 'utf8').trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function extractCpolarHttpsUrl(text: string): string | null {
+  const normalized = String(text || '').replace(/\\\//g, '/').replace(/\\"/g, '"');
+  // 优先匹配 cpolar NewTunnel JSON 中的 "Url":"https://..."
+  const jsonUrlMatches = Array.from(normalized.matchAll(/"Url"\s*:\s*"(https:\/\/[^"\s]+)"/gi)).map((m) => m[1]);
+  const validJsonUrls = jsonUrlMatches.filter((u) => !/^https:\/\/www\.cpolar\.com\b/i.test(u));
+  if (validJsonUrls.length > 0) {
+    return validJsonUrls[validJsonUrls.length - 1].replace(/\/+$/, '');
+  }
+
+  const matches = normalized.match(
+    /https:\/\/(?!www\.cpolar\.com\b)[a-zA-Z0-9.-]+\.(?:cpolar\.[a-zA-Z]{2,10}|trycloudflare\.com|ngrok-free\.app|pinggy\.link)/g
+  );
+  if (!matches || matches.length === 0) return null;
+  return matches[matches.length - 1].replace(/\/+$/, '');
+}
+
+export function readCpolarPublicUrl(): string | null {
+  try {
+    if (!fs.existsSync(CPOLAR_LOG_PATH)) return null;
+    const stat = fs.statSync(CPOLAR_LOG_PATH);
+    if (Date.now() - stat.mtimeMs > CPOLAR_LOG_MAX_AGE_MS) return null;
+    const content = fs.readFileSync(CPOLAR_LOG_PATH, 'utf8');
+    return extractCpolarHttpsUrl(content);
+  } catch {
+    return null;
+  }
+}
+
+function getLocalLanIp(): string {
+  const interfaces = os.networkInterfaces();
+  const candidates: string[] = [];
+  for (const list of Object.values(interfaces)) {
+    if (!list) continue;
+    for (const item of list) {
+      if (item.family === 'IPv4' && !item.internal) {
+        candidates.push(item.address);
+      }
+    }
+  }
+  const preferred =
+    candidates.find((ip) => ip.startsWith('192.168.')) ||
+    candidates.find((ip) => ip.startsWith('10.')) ||
+    candidates.find((ip) => /^172\.(1[6-9]|2\d|3[01])\./.test(ip));
+  return preferred || candidates[0] || '127.0.0.1';
+}
+
+export function resolveHelperBaseUrl(
+  port: number,
+  livePublicUrl?: string | null
+): { baseUrl: string; isPublic: boolean; source: string } {
+  // eslint-disable-next-line turbo/no-undeclared-env-vars
+  const envUrl = String(process.env.HELPER_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl.startsWith('http://') || envUrl.startsWith('https://')) {
+    return { baseUrl: envUrl, isPublic: true, source: 'env' };
+  }
+
+  if (livePublicUrl && (livePublicUrl.startsWith('http://') || livePublicUrl.startsWith('https://'))) {
+    return { baseUrl: livePublicUrl.replace(/\/+$/, ''), isPublic: true, source: 'cpolar' };
+  }
+
+  const cpolarUrl = readCpolarPublicUrl();
+  if (cpolarUrl) {
+    return { baseUrl: cpolarUrl, isPublic: true, source: 'cpolar.log' };
+  }
+
+  const fileConfig = readHelperFileConfig();
+  const cfgUrl = String(fileConfig.publicUrl || '').trim().replace(/\/+$/, '');
+  if (cfgUrl.startsWith('http://') || cfgUrl.startsWith('https://')) {
+    return { baseUrl: cfgUrl, isPublic: true, source: 'helper.json' };
+  }
+
+  return {
+    baseUrl: `http://${getLocalLanIp()}:${port}`,
+    isPublic: false,
+    source: 'lan',
+  };
+}
+
+function escapeHtml(input: string): string {
+  return String(input || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sendJson(res: ServerResponse, statusCode: number, data: Record<string, any>) {
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
+  res.end(body);
+}
+
+function sendHtml(res: ServerResponse, statusCode: number, html: string) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
+  res.end(html);
+}
+
+function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new Error('请求数据过大'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(new Error('请求体格式错误'));
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function renderInvalidPageHtml(message: string): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>代签助手</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f5f5f7;
+      --border: rgba(17, 17, 17, 0.08);
+      --ink: #111111;
+      --muted: rgba(17, 17, 17, 0.56);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #08080a;
+        --surface: #121215;
+        --border: rgba(245, 245, 247, 0.12);
+        --ink: #f5f5f7;
+        --muted: rgba(245, 245, 247, 0.58);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "HarmonyOS Sans SC", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    main {
+      width: 100%;
+      max-width: 400px;
+      padding: 28px 24px;
+      border-radius: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      text-align: center;
+    }
+    h1 { margin: 0 0 10px; font-size: 20px; font-weight: 600; }
+    p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>链接已失效</h1>
+    <p>${escapeHtml(message)}</p>
+  </main>
+</body>
+</html>`;
+}
+
+function renderHelperPageHtml(task: HelperTask): string {
+  const safeToken = JSON.stringify(task.token);
+  const safeKind = JSON.stringify(task.kind);
+  const safeTitle = escapeHtml(task.title || '课堂签到');
+  const safeSignType = escapeHtml(task.signType || (task.kind === 'photo' ? '拍照签到' : '二维码签到'));
+  const isQr = task.kind === 'qr';
+  const workAreaHtml = isQr
+    ? `<div class="segmented" role="tablist" aria-label="扫码方式">
+        <button class="seg-btn" type="button" role="tab" aria-selected="true" data-tab="camera">摄像头扫码</button>
+        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="image">拍图/选图</button>
+        <button class="seg-btn" type="button" role="tab" aria-selected="false" data-tab="paste">粘贴链接</button>
+      </div>
+
+      <section class="panel">
+        <div class="tab-pane active" id="pane-camera">
+          <div class="camera-box">
+            <video id="video" playsinline muted autoplay></video>
+            <div class="scan-frame" id="scanFrame"></div>
+            <div class="camera-placeholder" id="cameraPlaceholder">点击下方按钮打开后置摄像头，对准教室大屏二维码即可自动提交</div>
+          </div>
+          <button class="btn" id="cameraBtn" type="button">打开摄像头扫码</button>
+          <p class="hint">若遇到 5 秒刷新的动态码失败，不用关页面，继续对准下一帧二维码会自动重试。</p>
+        </div>
+
+        <div class="tab-pane" id="pane-image">
+          <label class="upload-label" for="qrFileInput">
+            <strong>拍照或从相册选二维码图片</strong>
+            <span>选择后会自动识别并提交签到</span>
+          </label>
+          <input id="qrFileInput" type="file" accept="image/*" capture="environment" />
+          <img id="qrPreview" class="preview-img" alt="二维码预览" />
+        </div>
+
+        <div class="tab-pane" id="pane-paste">
+          <textarea id="qrTextInput" placeholder="把微信或相机扫出来的签到链接文字，或 enc 参数粘贴到这里"></textarea>
+          <button class="btn" id="pasteSubmitBtn" type="button">提交签到</button>
+        </div>
+      </section>`
+    : `<section class="panel">
+        <label class="upload-label" for="photoFileInput">
+          <strong>拍摄教室照片或从相册选择</strong>
+          <span>仅用于本次拍照签到，上传后立即失效</span>
+        </label>
+        <input id="photoFileInput" type="file" accept="image/*" capture="environment" />
+        <img id="photoPreview" class="preview-img" alt="拍照预览" />
+        <button class="btn" id="photoSubmitBtn" type="button" disabled>上传并完成拍照签到</button>
+      </section>`;
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>代签助手 · ${safeSignType}</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f5f5f7;
+      --surface-strong: #ebebf0;
+      --border: rgba(17, 17, 17, 0.08);
+      --ink: #111111;
+      --muted: rgba(17, 17, 17, 0.56);
+      --accent: #0071e3;
+      --accent-hover: #0066cc;
+      --ok: #1d8f4e;
+      --err: #d93025;
+      --nav-bg: rgba(255, 255, 255, 0.82);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #08080a;
+        --surface: #121215;
+        --surface-strong: #1c1c21;
+        --border: rgba(245, 245, 247, 0.12);
+        --ink: #f5f5f7;
+        --muted: rgba(245, 245, 247, 0.58);
+        --accent: #2997ff;
+        --accent-hover: #1482eb;
+        --ok: #30d158;
+        --err: #ff453a;
+        --nav-bg: rgba(8, 8, 10, 0.8);
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); }
+    body {
+      min-height: 100vh;
+      font-family: "HarmonyOS Sans SC", "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding-bottom: calc(28px + env(safe-area-inset-bottom));
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      padding: calc(12px + env(safe-area-inset-top)) 22px 12px;
+      background: var(--nav-bg);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 460px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .timer {
+      font-size: 13px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    main {
+      max-width: 460px;
+      margin: 0 auto;
+      padding: 24px 22px 0;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      line-height: 1.25;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 0 0 20px;
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+    .notice {
+      display: none;
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+    .notice.show { display: block; }
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 4px;
+      border-radius: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      padding: 9px 6px;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms ease-out;
+    }
+    .seg-btn:active { transform: scale(0.98); }
+    .seg-btn:focus-visible, .btn:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .seg-btn[aria-selected="true"] {
+      background: var(--bg);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    .panel {
+      padding: 20px;
+      border-radius: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .camera-box {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      border-radius: 14px;
+      overflow: hidden;
+      background: #000000;
+      margin-bottom: 16px;
+      display: grid;
+      place-items: center;
+    }
+    .camera-box video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: none;
+    }
+    .camera-box video.on { display: block; }
+    .camera-placeholder {
+      padding: 0 20px;
+      text-align: center;
+      font-size: 14px;
+      line-height: 1.55;
+      color: rgba(255, 255, 255, 0.78);
+    }
+    .scan-frame {
+      position: absolute;
+      width: 62%;
+      max-width: 220px;
+      aspect-ratio: 1 / 1;
+      border: 2px solid rgba(255, 255, 255, 0.72);
+      border-radius: 16px;
+      pointer-events: none;
+      display: none;
+    }
+    .scan-frame.on { display: block; }
+    .btn {
+      width: 100%;
+      border: 0;
+      border-radius: 14px;
+      padding: 13px 16px;
+      font: inherit;
+      font-size: 15px;
+      font-weight: 600;
+      color: #ffffff;
+      background: var(--accent);
+      cursor: pointer;
+      transition: background-color 160ms ease-out, transform 140ms ease-out, opacity 160ms ease-out;
+    }
+    .btn:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn:active:not(:disabled) { transform: scale(0.985); }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn-stop {
+      background: var(--surface-strong);
+      color: var(--ink);
+    }
+    .btn-stop:hover:not(:disabled) { background: var(--border); }
+    .upload-label {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 150px;
+      padding: 20px;
+      border-radius: 14px;
+      border: 1.5px dashed var(--border);
+      background: var(--bg);
+      text-align: center;
+      cursor: pointer;
+      margin-bottom: 14px;
+      transition: border-color 180ms ease-out, background-color 180ms ease-out;
+    }
+    .upload-label:hover { border-color: var(--accent); }
+    .upload-label strong { font-size: 15px; font-weight: 600; }
+    .upload-label span { font-size: 13px; color: var(--muted); }
+    input[type="file"] { display: none; }
+    .preview-img {
+      display: none;
+      width: 100%;
+      max-height: 260px;
+      object-fit: contain;
+      border-radius: 12px;
+      background: #000000;
+      margin-bottom: 14px;
+    }
+    .preview-img.show { display: block; }
+    textarea {
+      width: 100%;
+      min-height: 108px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font: inherit;
+      font-size: 14px;
+      line-height: 1.5;
+      resize: vertical;
+      margin-bottom: 14px;
+    }
+    .status {
+      margin-top: 16px;
+      padding: 13px 15px;
+      border-radius: 14px;
+      font-size: 14px;
+      line-height: 1.55;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: none;
+    }
+    .status.show { display: block; }
+    .status.ok { color: var(--ok); border-color: rgba(29, 143, 78, 0.35); }
+    .status.err { color: var(--err); border-color: rgba(217, 48, 37, 0.35); }
+    .done-view {
+      display: none;
+      padding: 28px 20px;
+      border-radius: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      text-align: center;
+    }
+    .done-view.show { display: block; }
+    .done-icon {
+      width: 52px;
+      height: 52px;
+      margin: 0 auto 14px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      font-size: 26px;
+      color: #ffffff;
+      background: var(--ok);
+    }
+    .done-view h2 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+    .done-view p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--muted); }
+    .hint {
+      margin-top: 14px;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav-inner">
+      <div class="brand">代签助手</div>
+      <div class="timer" id="timer">加载中…</div>
+    </div>
+  </header>
+
+  <main>
+    <h1>帮同学完成${safeSignType}</h1>
+    <p class="subtitle">活动：${safeTitle}${task.isDemo ? '（联调演练，不会提交真实超星签到）' : '，本链接仅用于本次签到，成功后自动失效。'}</p>
+
+    <div class="notice" id="wechatNotice">
+      当前在微信内打开。若无法启动摄像头，请点右上角 <strong>···</strong> 选择「在浏览器打开」，或直接切到「选图」拍一张大屏照片。
+    </div>
+
+    <div id="workArea">
+      ${workAreaHtml}
+    </div>
+
+    <div class="status" id="statusBox" role="status" aria-live="polite"></div>
+
+    <section class="done-view" id="doneView">
+      <div class="done-icon">✓</div>
+      <h2>已完成签到</h2>
+      <p id="doneMsg">本次代签链接已自动失效，可以关闭页面了，谢谢帮忙！</p>
+    </section>
+  </main>
+
+  <canvas id="workCanvas" style="display:none;"></canvas>
+  <script src="/assets/qr-decoder.min.js?v=2"></script>
+  <script>
+    (function () {
+      const TOKEN = ${safeToken};
+      const KIND = ${safeKind};
+      let expiresAt = ${task.expiresAt};
+      let stream = null;
+      let scanTimer = null;
+      let submitting = false;
+      let scanTick = 0;
+      let lastFailedQr = '';
+      let lastFailedAt = 0;
+      let selectedPhotoDataUrl = '';
+
+      const timerEl = document.getElementById('timer');
+      const statusBox = document.getElementById('statusBox');
+      const workArea = document.getElementById('workArea');
+      const doneView = document.getElementById('doneView');
+      const doneMsg = document.getElementById('doneMsg');
+      const workCanvas = document.getElementById('workCanvas');
+      const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+
+      if (/MicroMessenger/i.test(navigator.userAgent)) {
+        document.getElementById('wechatNotice').classList.add('show');
+      }
+
+      function setStatus(text, type) {
+        statusBox.textContent = text;
+        statusBox.className = 'status show' + (type ? ' ' + type : '');
+      }
+
+      function markDone(message) {
+        stopCamera();
+        workArea.style.display = 'none';
+        statusBox.className = 'status';
+        doneMsg.textContent = message || '本次代签链接已自动失效，可以关闭页面了，谢谢帮忙！';
+        doneView.classList.add('show');
+      }
+
+      function updateTimer() {
+        const left = Math.max(0, expiresAt - Date.now());
+        if (left <= 0) {
+          timerEl.textContent = '已过期';
+          stopCamera();
+          setStatus('此代签链接已过期，请通知同学重新获取。', 'err');
+          return;
+        }
+        const totalSec = Math.floor(left / 1000);
+        const min = String(Math.floor(totalSec / 60)).padStart(2, '0');
+        const sec = String(totalSec % 60).padStart(2, '0');
+        timerEl.textContent = '剩余 ' + min + ':' + sec;
+      }
+
+      async function syncTaskStatus() {
+        try {
+          const res = await fetch('/api/task?token=' + encodeURIComponent(TOKEN), { cache: 'no-store' });
+          const data = await res.json();
+          if (!data.ok) {
+            setStatus(data.message || '链接无效或已过期', 'err');
+            workArea.style.display = 'none';
+            return;
+          }
+          expiresAt = data.expiresAt;
+          updateTimer();
+          if (data.used) {
+            markDone(data.resultMessage || '已完成签到，无需重复操作。');
+          }
+        } catch {
+          updateTimer();
+        }
+      }
+
+      updateTimer();
+      setInterval(updateTimer, 1000);
+      syncTaskStatus();
+
+      function stopCamera() {
+        if (scanTimer) {
+          clearInterval(scanTimer);
+          scanTimer = null;
+        }
+        if (stream) {
+          stream.getTracks().forEach((t) => t.stop());
+          stream = null;
+        }
+        const video = document.getElementById('video');
+        const frame = document.getElementById('scanFrame');
+        const placeholder = document.getElementById('cameraPlaceholder');
+        const cameraBtn = document.getElementById('cameraBtn');
+        if (video) {
+          video.srcObject = null;
+          video.classList.remove('on');
+        }
+        if (frame) frame.classList.remove('on');
+        if (placeholder) placeholder.style.display = '';
+        if (cameraBtn) {
+          cameraBtn.textContent = '打开摄像头扫码';
+          cameraBtn.classList.remove('btn-stop');
+        }
+      }
+
+      const qrDecoder = window.QRDecoder ? new window.QRDecoder({ inversionAttempts: 'dontInvert' }) : null;
+
+      function decodeCanvasPixels(w, h, tryInvert) {
+        if (!qrDecoder) return null;
+        try {
+          const imgData = ctx.getImageData(0, 0, w, h);
+          const decoded = qrDecoder.decode(imgData.data, w, h);
+          if (decoded && decoded.data) return decoded.data;
+          if (tryInvert) {
+            const inv = new Uint8ClampedArray(imgData.data.length);
+            for (let i = 0; i < imgData.data.length; i += 4) {
+              inv[i] = 255 - imgData.data[i];
+              inv[i + 1] = 255 - imgData.data[i + 1];
+              inv[i + 2] = 255 - imgData.data[i + 2];
+              inv[i + 3] = 255;
+            }
+            const invDecoded = qrDecoder.decode(inv, w, h);
+            if (invDecoded && invDecoded.data) return invDecoded.data;
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      }
+
+      async function decodeSource(source, srcW, srcH, mode) {
+        if (!srcW || !srcH) return null;
+
+        if ('BarcodeDetector' in window) {
+          try {
+            const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+            const list = await detector.detect(source);
+            if (list && list.length > 0 && list[0].rawValue) {
+              return list[0].rawValue;
+            }
+          } catch {
+            // 回退到内置 JS 解码器
+          }
+        }
+
+        const isPhoto = mode === 'photo';
+        const maxEdge = isPhoto ? 1280 : 720;
+        const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+        const dw = Math.max(1, Math.round(srcW * scale));
+        const dh = Math.max(1, Math.round(srcH * scale));
+        workCanvas.width = dw;
+        workCanvas.height = dh;
+        ctx.drawImage(source, 0, 0, dw, dh);
+        const fullResult = decodeCanvasPixels(dw, dh, isPhoto || mode === 'invert');
+        if (fullResult) return fullResult;
+
+        if (isPhoto || mode === 'crop' || mode === 'tight') {
+          const ratios = isPhoto ? [0.7, 0.5] : [mode === 'tight' ? 0.48 : 0.68];
+          for (let r = 0; r < ratios.length; r++) {
+            const cropSize = Math.round(Math.min(srcW, srcH) * ratios[r]);
+            const sx = Math.round((srcW - cropSize) / 2);
+            const sy = Math.round((srcH - cropSize) / 2);
+            const outSize = Math.min(640, cropSize);
+            workCanvas.width = outSize;
+            workCanvas.height = outSize;
+            ctx.drawImage(source, sx, sy, cropSize, cropSize, 0, 0, outSize, outSize);
+            const cropResult = decodeCanvasPixels(outSize, outSize, isPhoto);
+            if (cropResult) return cropResult;
+          }
+        }
+
+        return null;
+      }
+
+      async function submitQrText(qrText) {
+        if (submitting) return;
+        const clean = String(qrText || '').trim();
+        if (!clean) {
+          setStatus('请先扫码或输入二维码内容。', 'err');
+          return;
+        }
+        submitting = true;
+        setStatus('已识别二维码，正在提交签到…', '');
+        try {
+          const res = await fetch('/api/submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: TOKEN, qrText: clean }),
+          });
+          const data = await res.json();
+          if (data.ok) {
+            if (navigator.vibrate) navigator.vibrate(60);
+            markDone(data.message || '签到成功！本链接已自动失效。');
+          } else {
+            lastFailedQr = clean;
+            lastFailedAt = Date.now();
+            setStatus((data.message || '签到未成功') + '（如为动态二维码，请继续对准刷新后的新码）', 'err');
+          }
+        } catch (err) {
+          setStatus('网络请求失败：' + (err && err.message ? err.message : '请检查手机网络后重试'), 'err');
+        } finally {
+          submitting = false;
+        }
+      }
+
+      if (KIND === 'qr') {
+        const tabs = document.querySelectorAll('.seg-btn');
+        tabs.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = btn.getAttribute('data-tab');
+            tabs.forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
+            document.querySelectorAll('.tab-pane').forEach((p) => {
+              p.classList.toggle('active', p.id === 'pane-' + target);
+            });
+            if (target !== 'camera') stopCamera();
+          });
+        });
+
+        const cameraBtn = document.getElementById('cameraBtn');
+        const video = document.getElementById('video');
+        const scanFrame = document.getElementById('scanFrame');
+        const cameraPlaceholder = document.getElementById('cameraPlaceholder');
+
+        cameraBtn.addEventListener('click', async () => {
+          if (stream) {
+            stopCamera();
+            return;
+          }
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            setStatus('当前浏览器不支持网页调起摄像头（需 HTTPS 链接），请切到「拍图/选图」拍照识别。', 'err');
+            return;
+          }
+          try {
+            setStatus('正在请求摄像头权限…', '');
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              },
+              audio: false,
+            });
+            video.srcObject = stream;
+            await video.play();
+            video.classList.add('on');
+            scanFrame.classList.add('on');
+            cameraPlaceholder.style.display = 'none';
+            cameraBtn.textContent = '停止扫描';
+            cameraBtn.classList.add('btn-stop');
+            setStatus('摄像头已开启，请对准教室大屏二维码…', '');
+
+            scanTimer = setInterval(async () => {
+              if (submitting || !stream || video.readyState < 2) return;
+              scanTick += 1;
+              const modes = ['crop', 'full', 'tight', 'invert'];
+              const mode = modes[scanTick % modes.length];
+              const decoded = await decodeSource(video, video.videoWidth, video.videoHeight, mode);
+              if (!decoded) return;
+              if (decoded === lastFailedQr && Date.now() - lastFailedAt < 1800) return;
+              await submitQrText(decoded);
+            }, 180);
+          } catch (err) {
+            stopCamera();
+            setStatus('无法打开摄像头：' + (err && err.message ? err.message : '权限被拒绝') + '。请改用「拍图/选图」。', 'err');
+          }
+        });
+
+        const qrFileInput = document.getElementById('qrFileInput');
+        const qrPreview = document.getElementById('qrPreview');
+        qrFileInput.addEventListener('change', () => {
+          const file = qrFileInput.files && qrFileInput.files[0];
+          if (!file) return;
+          const url = URL.createObjectURL(file);
+          qrPreview.src = url;
+          qrPreview.classList.add('show');
+          setStatus('正在识别图片中的二维码…', '');
+          const img = new Image();
+          img.onload = async () => {
+            const decoded = await decodeSource(img, img.naturalWidth, img.naturalHeight, 'photo');
+            URL.revokeObjectURL(url);
+            if (!decoded) {
+              setStatus('未在图片中识别出二维码，请拍近一点、画面清晰后再试。', 'err');
+              return;
+            }
+            await submitQrText(decoded);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            setStatus('图片读取失败，请重新拍摄。', 'err');
+          };
+          img.src = url;
+          qrFileInput.value = '';
+        });
+
+        document.getElementById('pasteSubmitBtn').addEventListener('click', () => {
+          const val = document.getElementById('qrTextInput').value;
+          submitQrText(val);
+        });
+      } else {
+        const photoFileInput = document.getElementById('photoFileInput');
+        const photoPreview = document.getElementById('photoPreview');
+        const photoSubmitBtn = document.getElementById('photoSubmitBtn');
+
+        photoFileInput.addEventListener('change', () => {
+          const file = photoFileInput.files && photoFileInput.files[0];
+          if (!file) return;
+          const url = URL.createObjectURL(file);
+          const img = new Image();
+          img.onload = () => {
+            const maxEdge = 1280;
+            const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
+            const dw = Math.max(1, Math.round(img.naturalWidth * scale));
+            const dh = Math.max(1, Math.round(img.naturalHeight * scale));
+            workCanvas.width = dw;
+            workCanvas.height = dh;
+            ctx.drawImage(img, 0, 0, dw, dh);
+            selectedPhotoDataUrl = workCanvas.toDataURL('image/jpeg', 0.82);
+            photoPreview.src = selectedPhotoDataUrl;
+            photoPreview.classList.add('show');
+            photoSubmitBtn.disabled = false;
+            setStatus('照片已就绪，点击下方按钮提交。', '');
+            URL.revokeObjectURL(url);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            setStatus('照片读取失败，请重试。', 'err');
+          };
+          img.src = url;
+        });
+
+        photoSubmitBtn.addEventListener('click', async () => {
+          if (submitting || !selectedPhotoDataUrl) return;
+          submitting = true;
+          photoSubmitBtn.disabled = true;
+          setStatus('正在上传照片并完成签到…', '');
+          try {
+            const res = await fetch('/api/submit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token: TOKEN, imageBase64: selectedPhotoDataUrl }),
+            });
+            const data = await res.json();
+            if (data.ok) {
+              markDone(data.message || '拍照签到成功！');
+            } else {
+              setStatus(data.message || '拍照签到失败，请重试。', 'err');
+              photoSubmitBtn.disabled = false;
+            }
+          } catch (err) {
+            setStatus('上传失败：' + (err && err.message ? err.message : '网络异常'), 'err');
+            photoSubmitBtn.disabled = false;
+          } finally {
+            submitting = false;
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderDemoQrPageHtml(initialEnc: string): string {
+  const safeEnc = JSON.stringify(initialEnc);
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>代签联调 · 模拟教室二维码</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: #ffffff;
+      color: #111111;
+      font-family: "HarmonyOS Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    main {
+      width: 100%;
+      max-width: 420px;
+      padding: 28px 24px;
+      border-radius: 22px;
+      background: #f5f5f7;
+      border: 1px solid rgba(17, 17, 17, 0.08);
+      text-align: center;
+    }
+    h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
+    p { margin: 0 0 18px; font-size: 14px; line-height: 1.55; color: rgba(17, 17, 17, 0.6); }
+    .qr-wrap {
+      display: inline-flex;
+      padding: 16px;
+      border-radius: 16px;
+      background: #ffffff;
+      border: 1px solid rgba(17, 17, 17, 0.08);
+      margin-bottom: 16px;
+    }
+    #qrImg { width: 240px; height: 240px; image-rendering: pixelated; }
+    .code {
+      margin: 0 0 16px;
+      font-size: 13px;
+      color: rgba(17, 17, 17, 0.65);
+      font-variant-numeric: tabular-nums;
+      word-break: break-all;
+    }
+    button {
+      border: 0;
+      border-radius: 12px;
+      padding: 11px 18px;
+      background: #0071e3;
+      color: #ffffff;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>模拟教室大屏签到码</h1>
+    <p>请用手机打开代签链接，对着下方二维码扫码测试全流程。</p>
+    <div class="qr-wrap"><img id="qrImg" alt="模拟签到二维码" /></div>
+    <div class="code" id="encLabel"></div>
+    <button type="button" id="refreshBtn">换一个动态 enc</button>
+  </main>
+  <script src="/assets/qr-decoder.min.js?v=2"></script>
+  <script>
+    (function () {
+      const qrImg = document.getElementById('qrImg');
+      const encLabel = document.getElementById('encLabel');
+      function render(enc) {
+        const payload = 'SIGNIN:aid=DEMO9999&source=15&Code=DEMO9999&enc=' + enc;
+        const encoder = new window.QREncoder();
+        if (window.QRErrorCorrectionLevel) {
+          encoder.setErrorCorrectionLevel(window.QRErrorCorrectionLevel.M);
+        }
+        encoder.write(new window.QRByte(payload));
+        encoder.make();
+        qrImg.src = encoder.toDataURL(8, 32);
+        encLabel.textContent = '当前模拟 enc：' + enc;
+      }
+      render(${safeEnc});
+      document.getElementById('refreshBtn').addEventListener('click', () => {
+        const next = 'DEMO_' + Math.random().toString(36).slice(2, 10).toUpperCase();
+        render(next);
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+export class SignHelperServer {
+  private server: http.Server | null = null;
+  private tasks = new Map<string, HelperTask>();
+  private port: number;
+  private started = false;
+  private stopping = false;
+  private assetCache: Buffer | null = null;
+  private assetGzipCache: Buffer | null = null;
+  private cpolarProcess: ChildProcess | null = null;
+  private cpolarRestartTimer: NodeJS.Timeout | null = null;
+  private exitHookRegistered = false;
+  private livePublicUrl: string | null = null;
+  private publicUrlWaiters: Array<(url: string | null) => void> = [];
+
+  constructor(port?: number) {
+    const fileConfig = readHelperFileConfig();
+    // eslint-disable-next-line turbo/no-undeclared-env-vars
+    const envPort = Number(process.env.HELPER_PORT);
+    this.port = port || (Number.isFinite(envPort) && envPort > 0 ? envPort : fileConfig.port || DEFAULT_HELPER_PORT);
+  }
+
+  public getPort(): number {
+    return this.port;
+  }
+
+  public isStarted(): boolean {
+    return this.started;
+  }
+
+  public getPublicEndpoint(): { baseUrl: string; isPublic: boolean; source: string } {
+    return resolveHelperBaseUrl(this.port, this.livePublicUrl);
+  }
+
+  public startCpolarTunnel(waitTimeoutMs = 6000): Promise<string | null> {
+    // 若已手动通过环境变量或 helper.json 指定公网地址，则不重复拉起 cpolar
+    const existing = resolveHelperBaseUrl(this.port, this.livePublicUrl);
+    if (existing.isPublic && (existing.source === 'env' || existing.source === 'helper.json')) {
+      return Promise.resolve(existing.baseUrl);
+    }
+
+    if (this.livePublicUrl) {
+      return Promise.resolve(this.livePublicUrl);
+    }
+
+    this.stopping = false;
+    this.spawnCpolarProcess();
+
+    return new Promise((resolve) => {
+      if (this.livePublicUrl) {
+        resolve(this.livePublicUrl);
+        return;
+      }
+      let done = false;
+      const finish = (url: string | null) => {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve(url);
+        }
+      };
+      const timer = setTimeout(() => finish(this.livePublicUrl), waitTimeoutMs);
+      this.publicUrlWaiters.push(finish);
+    });
+  }
+
+  private spawnCpolarProcess(): void {
+    if (this.cpolarProcess || this.stopping) return;
+
+    let child: ChildProcess;
+    try {
+      child = spawn('cpolar', ['http', '-log=stdout', String(this.port)], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err: any) {
+      console.log(`[代签穿透] 未能启动 cpolar：${err?.message || err}`);
+      return;
+    }
+
+    this.cpolarProcess = child;
+    if (!this.exitHookRegistered) {
+      this.exitHookRegistered = true;
+      process.once('exit', () => this.stop());
+    }
+
+    const handleOutput = (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      const foundUrl = extractCpolarHttpsUrl(text);
+      if (foundUrl && foundUrl !== this.livePublicUrl) {
+        this.livePublicUrl = foundUrl;
+        console.log(`[代签穿透] cpolar 公网 HTTPS 已就绪: ${foundUrl}`);
+        const waiters = this.publicUrlWaiters.splice(0);
+        for (const cb of waiters) cb(foundUrl);
+      }
+
+      // 只输出 cpolar 的关键错误/拦截提示（忽略正常 debug 噪声，避免刷屏）
+      const lines = text.split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const isDebug = /level=debug/i.test(line);
+        const isError =
+          /level=(error|warn|fatal)/i.test(line) ||
+          /(实名|unauthorized|authtoken.*invalid|tunnel.*limit|too many)/i.test(line);
+        if (!isError || (isDebug && !/(实名|unauthorized|limit)/i.test(line))) continue;
+        const safeLine = line.replace(/("User"\\?:\\?")[^"\\]+/gi, '$1***');
+        console.log(`[cpolar] ${safeLine}`);
+      }
+    };
+
+    child.stdout?.on('data', handleOutput);
+    child.stderr?.on('data', handleOutput);
+
+    child.on('error', (err: any) => {
+      this.cpolarProcess = null;
+      if (err?.code === 'ENOENT') {
+        console.log('[代签穿透] 未检测到 cpolar 命令，代签链接暂仅支持局域网访问');
+      } else {
+        console.log(`[代签穿透] cpolar 启动异常: ${err?.message || err}`);
+      }
+      const waiters = this.publicUrlWaiters.splice(0);
+      for (const cb of waiters) cb(null);
+    });
+
+    child.on('exit', () => {
+      this.cpolarProcess = null;
+      if (!this.stopping) {
+        if (this.cpolarRestartTimer) clearTimeout(this.cpolarRestartTimer);
+        this.cpolarRestartTimer = setTimeout(() => {
+          this.cpolarRestartTimer = null;
+          this.spawnCpolarProcess();
+        }, 10000);
+      }
+    });
+  }
+
+  public start(): Promise<boolean> {
+    if (this.started) return Promise.resolve(true);
+
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        this.handleRequest(req, res).catch((err: any) => {
+          if (!res.headersSent) {
+            sendJson(res, 500, { ok: false, message: err?.message || '服务器内部异常' });
+          }
+        });
+      });
+
+      server.on('error', (err: any) => {
+        if (!this.started) {
+          console.error('[代签服务启动失败]', err?.message || err);
+          resolve(false);
+        } else {
+          console.error('[代签服务运行异常]', err?.message || err);
+        }
+      });
+
+      server.listen(this.port, '0.0.0.0', () => {
+        this.server = server;
+        this.started = true;
+        resolve(true);
+      });
+    });
+  }
+
+  public stop(): void {
+    this.stopping = true;
+    if (this.cpolarRestartTimer) {
+      clearTimeout(this.cpolarRestartTimer);
+      this.cpolarRestartTimer = null;
+    }
+    if (this.cpolarProcess) {
+      try {
+        this.cpolarProcess.kill();
+      } catch {
+        // 忽略清理异常
+      }
+      this.cpolarProcess = null;
+    }
+    if (this.server) {
+      this.server.close();
+      this.server = null;
+      this.started = false;
+    }
+  }
+
+  public createTask(input: CreateHelperTaskInput): {
+    token: string;
+    url: string;
+    baseUrl: string;
+    isPublic: boolean;
+    source: string;
+    expiresAt: number;
+  } {
+    this.cleanupExpiredTasks();
+    const token = randomBytes(16).toString('hex');
+    const now = Date.now();
+    const expiresAt = now + (input.ttlMs || DEFAULT_TTL_MS);
+
+    const task: HelperTask = {
+      ...input,
+      token,
+      createdAt: now,
+      expiresAt,
+      used: false,
+      submitting: false,
+      attempts: 0,
+      maxAttempts: 15,
+      resultMessage: null,
+    };
+    this.tasks.set(token, task);
+
+    const { baseUrl, isPublic, source } = this.getPublicEndpoint();
+    return {
+      token,
+      url: `${baseUrl}/help?token=${token}`,
+      baseUrl,
+      isPublic,
+      source,
+      expiresAt,
+    };
+  }
+
+  private cleanupExpiredTasks(): void {
+    const now = Date.now();
+    for (const [token, task] of this.tasks.entries()) {
+      // 过期 10 分钟后彻底清理内存
+      if (now > task.expiresAt + 10 * 60 * 1000) {
+        this.tasks.delete(token);
+      }
+    }
+  }
+
+  private serveQrAsset(req: IncomingMessage, res: ServerResponse): void {
+    if (!this.assetCache) {
+      const assetPath = getQrDecoderAssetPath();
+      if (!fs.existsSync(assetPath)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('qr-decoder asset not found');
+        return;
+      }
+      this.assetCache = fs.readFileSync(assetPath);
+      this.assetGzipCache = zlib.gzipSync(this.assetCache);
+    }
+
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (acceptEncoding.includes('gzip') && this.assetGzipCache) {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(this.assetGzipCache);
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Cache-Control': 'public, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(this.assetCache);
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.cleanupExpiredTasks();
+    const urlObj = new URL(req.url || '/', `http://127.0.0.1:${this.port}`);
+    const pathname = urlObj.pathname;
+
+    if (req.method === 'GET' && pathname === '/health') {
+      sendJson(res, 200, { ok: true, status: 'running' });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/assets/qr-decoder.min.js') {
+      this.serveQrAsset(req, res);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/help') {
+      const token = urlObj.searchParams.get('token') || '';
+      const task = this.tasks.get(token);
+      if (!task) {
+        sendHtml(res, 404, renderInvalidPageHtml('未找到对应的签到任务，链接可能已过期或程序已重启。'));
+        return;
+      }
+      if (Date.now() > task.expiresAt) {
+        sendHtml(res, 410, renderInvalidPageHtml('本次代签链接已超过有效时间，请联系同学重新获取。'));
+        return;
+      }
+      sendHtml(res, 200, renderHelperPageHtml(task));
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/demo-qr') {
+      const token = urlObj.searchParams.get('token') || '';
+      const task = this.tasks.get(token);
+      if (!task || !task.isDemo) {
+        sendHtml(res, 404, renderInvalidPageHtml('仅联调演练模式可用。'));
+        return;
+      }
+      const enc = `DEMO_${randomBytes(4).toString('hex').toUpperCase()}`;
+      sendHtml(res, 200, renderDemoQrPageHtml(enc));
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/task') {
+      const token = urlObj.searchParams.get('token') || '';
+      const task = this.tasks.get(token);
+      if (!task) {
+        sendJson(res, 404, { ok: false, message: '链接无效或已过期' });
+        return;
+      }
+      if (Date.now() > task.expiresAt) {
+        sendJson(res, 410, { ok: false, message: '链接已过期' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        kind: task.kind,
+        title: task.title,
+        signType: task.signType,
+        expiresAt: task.expiresAt,
+        used: task.used,
+        resultMessage: task.resultMessage,
+        isDemo: Boolean(task.isDemo),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/submit') {
+      const body = await readJsonBody(req, MAX_PHOTO_BODY_BYTES);
+      const token = String(body.token || '');
+      const task = this.tasks.get(token);
+
+      if (!task) {
+        sendJson(res, 404, { ok: false, message: '链接无效或已过期' });
+        return;
+      }
+      if (task.used) {
+        sendJson(res, 200, { ok: true, used: true, message: task.resultMessage || '已经完成签到，无需重复提交' });
+        return;
+      }
+      if (Date.now() > task.expiresAt) {
+        sendJson(res, 410, { ok: false, message: '本次代签链接已过期' });
+        return;
+      }
+      if (task.attempts >= task.maxAttempts) {
+        sendJson(res, 429, { ok: false, message: '尝试次数过多，本次链接已暂停使用' });
+        return;
+      }
+      if (task.submitting) {
+        sendJson(res, 409, { ok: false, message: '正在提交签到，请稍等 1 秒…' });
+        return;
+      }
+
+      if (task.kind === 'qr') {
+        if (JSON.stringify(body).length > MAX_QR_BODY_BYTES) {
+          sendJson(res, 413, { ok: false, message: '请求数据过大' });
+          return;
+        }
+        const enc = extractEncFromQr(body.qrText || body.enc || '');
+        if (!enc) {
+          sendJson(res, 400, { ok: false, message: '未识别到有效签到参数（enc），请对准超星签到二维码重试' });
+          return;
+        }
+        if (!task.onSignQR) {
+          sendJson(res, 500, { ok: false, message: '服务端未绑定二维码签到处理器' });
+          return;
+        }
+
+        task.attempts += 1;
+        task.submitting = true;
+        try {
+          const signRes = await task.onSignQR(enc);
+          if (signRes.ok) {
+            task.used = true;
+            task.resultMessage = signRes.message;
+          }
+          sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
+        } catch (err: any) {
+          sendJson(res, 500, { ok: false, message: `提交签到失败: ${err?.message || err}` });
+        } finally {
+          task.submitting = false;
+        }
+        return;
+      }
+
+      if (task.kind === 'photo') {
+        const rawBase64 = String(body.imageBase64 || '');
+        const cleanBase64 = rawBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+        if (!cleanBase64) {
+          sendJson(res, 400, { ok: false, message: '未收到有效照片数据' });
+          return;
+        }
+        const buffer = Buffer.from(cleanBase64, 'base64');
+        if (buffer.length === 0 || buffer.length > 4 * 1024 * 1024) {
+          sendJson(res, 400, { ok: false, message: '照片大小异常，请重新拍摄' });
+          return;
+        }
+        if (!task.onSignPhoto) {
+          sendJson(res, 500, { ok: false, message: '服务端未绑定拍照签到处理器' });
+          return;
+        }
+
+        task.attempts += 1;
+        task.submitting = true;
+        try {
+          const signRes = await task.onSignPhoto(buffer);
+          if (signRes.ok) {
+            task.used = true;
+            task.resultMessage = signRes.message;
+          }
+          sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
+        } catch (err: any) {
+          sendJson(res, 500, { ok: false, message: `拍照签到提交失败: ${err?.message || err}` });
+        } finally {
+          task.submitting = false;
+        }
+        return;
+      }
+    }
+
+    sendHtml(res, 404, renderInvalidPageHtml('请通过邮件中的完整代签链接访问。'));
+  }
+}

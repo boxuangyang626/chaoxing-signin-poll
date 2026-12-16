@@ -7,9 +7,13 @@
     "start": "node ./build/index.js",
     "serve": "node ./build/serve.js",
     "monitor": "node ./build/monitor.js",
+    "poll": "node ./build/poll.js",
+    "test-mail": "node ./build/test-mail.js",
+    "test-helper": "node ./build/test-helper.js",
     "dev:start": "ts-node ./src/index.ts",
     "dev:serve": "ts-node ./src/serve.ts",
     "dev:monitor": "ts-node ./src/monitor.ts",
+    "dev:poll": "ts-node ./src/poll.ts",
     "lint": "eslint src --fix"
   },
   "dependencies": {

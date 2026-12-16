@@ -15,6 +15,7 @@ interface RequestOptions {
   headers?: ClientRequestArgs['headers'];
   method?: RequestMethodType;
   gzip?: boolean;
+  timeout?: number;
 }
 
 interface ResponseType {
@@ -31,23 +32,46 @@ interface ResponseType {
  */
 const request = (url: string, options: RequestOptions, payload?: any): Promise<ResponseType> => {
   // 设置默认值
-  options.method = options.method || 'GET';
+  const method = options.method || 'GET';
+  const timeout = options.timeout ?? 15000;
 
   const protocol = url.startsWith('https') ? https : http;
 
   const result = new Promise<ResponseType>((resolve, reject) => {
     let data = '';
+    let settled = false;
 
-    const req = protocol.request(url, { headers: options.headers, method: options.method }, (res) => {
-      if (options.gzip) {
-        // 若启用了gzip，进行转换再返回，否则乱码
+    const safeResolve = (value: ResponseType) => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+
+    const safeReject = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+
+    const req = protocol.request(url, { headers: options.headers, method }, (res) => {
+      const contentEncoding = String(res.headers['content-encoding'] || '').toLowerCase();
+      if (options.gzip && contentEncoding.includes('gzip')) {
+        // 若启用了gzip且响应头确认为gzip压缩，进行解压再返回
         const gzip = zlib.createGunzip();
+        res.on('error', (e) => {
+          safeReject(e);
+        });
+        gzip.on('error', (e) => {
+          safeReject(e);
+        });
         res.pipe(gzip);
         gzip.on('data', (chunk) => {
           data += chunk;
         });
         gzip.on('end', () => {
-          resolve({ data, headers: res.headers, statusCode: res.statusCode });
+          safeResolve({ data, headers: res.headers, statusCode: res.statusCode });
         });
       } else {
         // 返回内容为字符串的情况下直接拼接返回
@@ -55,20 +79,33 @@ const request = (url: string, options: RequestOptions, payload?: any): Promise<R
           data += chunk;
         });
         res.on('end', () => {
-          resolve({ data, headers: res.headers, statusCode: res.statusCode });
+          safeResolve({ data, headers: res.headers, statusCode: res.statusCode });
         });
         res.on('error', (e) => {
-          reject(e);
+          safeReject(e);
         });
       }
     });
 
-    if (options.method === RequestMethod.POST) {
-      if (Object.prototype.toString.call(payload) === '[object Object]') req.write(JSON.stringify(payload));
-      else req.write(payload);
+    req.on('error', (e) => {
+      safeReject(e);
+    });
+
+    if (timeout > 0) {
+      req.setTimeout(timeout, () => {
+        req.destroy(new Error(`Request timeout (${timeout}ms): ${url}`));
+      });
     }
 
-    req.end();
+    try {
+      if (method === RequestMethod.POST && payload !== undefined) {
+        if (Object.prototype.toString.call(payload) === '[object Object]') req.write(JSON.stringify(payload));
+        else req.write(payload);
+      }
+      req.end();
+    } catch (e) {
+      safeReject(e);
+    }
   });
 
   return result;

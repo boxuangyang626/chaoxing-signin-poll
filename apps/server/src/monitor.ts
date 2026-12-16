@@ -19,7 +19,7 @@ import { PromptsOptions, addressPrompts, monitorPromptsQuestions } from './confi
 const JSDOM = new jsdom.JSDOM('', { url: 'https://im.chaoxing.com/webim/me' });
 (globalThis.window as any) = JSDOM.window;
 (globalThis.WebSocket as any) = WebSocket;
-globalThis.navigator = JSDOM.window.navigator;
+Object.defineProperty(globalThis, 'navigator', { value: JSDOM.window.navigator, writable: true, configurable: true });
 globalThis.location = JSDOM.window.location;
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires

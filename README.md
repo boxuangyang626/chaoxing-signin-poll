@@ -1,136 +1,151 @@
-<h1 align="center">🌿超星学习通签到🌿</h1>
+<h1 align="center">超星学习通定时轮询自动签到（增强版）</h1>
 
-![NodeJS](https://img.shields.io/badge/node.js-6DA55F?style=for-the-badge&logo=node.js&logoColor=white)
-![TypeScript](https://img.shields.io/badge/typescript-%23007ACC.svg?style=for-the-badge&logo=typescript&logoColor=white)
-![Docker](https://img.shields.io/badge/docker-%230db7ed.svg?style=for-the-badge&logo=docker&logoColor=white)
-![Licence](https://img.shields.io/github/license/cxOrz/chaoxing-signin?style=for-the-badge)
+<p align="center">
+  <img alt="NodeJS" src="https://img.shields.io/badge/node.js-%3E%3D18%20(tested%20v26)-6DA55F?style=for-the-badge&logo=node.js&logoColor=white" />
+  <img alt="TypeScript" src="https://img.shields.io/badge/typescript-%23007ACC.svg?style=for-the-badge&logo=typescript&logoColor=white" />
+  <img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" />
+</p>
 
-基于 Nodejs 实现的一个命令行签到工具，在此基础上使用 React.js + Material UI + Koa 扩展成为 Web 项目。
+> 本项目基于开源项目 [cxOrz/chaoxing-sign-cli](https://github.com/cxOrz/chaoxing-sign-cli)（MIT License）二次改造，重点新增**定时轮询模式（`pnpm poll`）**、**2 小时本地持久化去重**、**同学远程扫码 / 拍照代签网页**与 **Node.js v26 兼容修复**，彻底替代已报错失效的环信 IM WebSocket 监听（`{ type: 16 }`）。
 
-**功能**： 普通签到、拍照签到、手势签到、位置签到、签到码签到、二维码签到，多用户凭据储存，IM 协议自动签到。
+---
 
-## 环境 💻
+## 核心特性
 
-可在任意运行 [NodeJS](https://nodejs.org/en/) > v18.14 的平台签到，Windows、MacOS、Linux ... 
+- **定时轮询替代环信 WebSocket（`pnpm poll`）**
+  - 不再依赖环信 IM 长连接，每 **25 秒** 逐门课程自动轮询（每门课间隔 **0.4 秒** 防止触发“请求频繁”）。
+  - 每门课程独立 `try/catch` 与 15 秒请求超时保护，单次网络波动只会记录警告并跳过，不会导致程序退出。
+  - 每 30 分钟自动刷新课程列表，支持凭证失效（302）自动发邮件告警。
+- **精准防漏签与本地持久化去重**
+  - 扫描每门课完整 `activeList`，校验 `activeType === 2`（仅处理签到类活动），防止随堂测验/投票误判或盖掉正在进行的签到。
+  - 已签过的 `activeId` 与签到时间自动写入 `apps/server/build/configs/signed.json`（仅保留最近 2 小时），重启程序后自动加载，避免重复签到，也不会被老师未关闭的旧签到挡住新签到。
+- **全类型签到支持 + 同学远程代签兜底**
+  - 自动完成：**普通签到、手势签到、签到码签到、位置签到**（轮流尝试多组预设经纬度/地址）、**拍照签到**（自动读取超星云盘根目录 `0.jpg` / `0.png`）。
+  - 遇到无法自动完成的**二维码签到**（或拍照签到缺图失败）时，自动启动本地代签网页并生成**一次性安全链接**（15 分钟有效、签完即失效、支持动态刷新二维码连续重试），通过邮件发给你转发给教室同学。
+  - 内置离线二维码解码脚本（基于 `@nuintun/qrcode` 打包并绕开上游 `attemptBoth` 覆盖 Bug），不依赖外部 CDN，支持手机**摄像头实时扫码 / 拍图选图 / 粘贴链接**；你的账号、密码与 Cookie 全程留在本地电脑，绝不暴露给网页或同学。
+  - 自动托管 **cpolar** 免费内网穿透并实时捕获最新 HTTPS 公网地址（30 秒握手等待，无需额外多开窗口）。
+- **动态邮件标题 & Node.js v26 兼容**
+  - SMTP 邮件标题按结果自动区分：`【签到成功】`、`【需同学扫码】`、`【代签成功】`、`【签到失败】`、`【凭证过期】`，手机锁屏一眼看清状态。
+  - 兼容 Node.js v26（避免修改只读 `globalThis.navigator`），且重新执行 `pnpm build` 不会覆盖已保存的本地账号与邮箱配置 `storage.json`。
 
-安卓手机上可以用 Termux 来运行NodeJS程序，[查看Termux教程](./apps/server/src/docs/termux.md) 。
+---
 
-苹果手机请查看 [高级](#高级-) 部分，通过这种方式来使用，当然这种方式也适用于其他。
+## 环境要求
 
-## 部署 🛠
+- [Node.js](https://nodejs.org/) `>= 18.14`（已在 **Node.js v26** 实测通过）
+- [pnpm](https://pnpm.io/)（可通过 `npm install -g pnpm` 安装）
+- （可选）如需让教室同学通过手机 4G/5G 打开远程代签链接，安装免费版 [cpolar](https://www.cpolar.com/)
 
-将仓库克隆到本地
+---
+
+## 快速上手
+
+### 1. 克隆并构建
 
 ```bash
-git clone https://github.com/cxOrz/chaoxing-signin.git
-```
-
-进入项目文件夹，并安装依赖
-
-```bash
-cd chaoxing-signin
+git clone https://github.com/boxuangyang626/chaoxing-signin-poll.git
+cd chaoxing-signin-poll
 pnpm install
-```
-
-## 运行 ⚙
-
-### 命令解释
-
-根目录下：
-- `pnpm dev`：运行Web开发服务器、后端接口；
-- `pnpm build`：构建前端页面、转译后端代码；
-- `pnpm start`：运行手动签到；
-- `pnpm serve`：启动后端接口；
-- `pnpm monitor`：启动监听模式，检测到签到将自动签上，无需人工干预；
-
-apps/server 目录下：
-- `pnpm build`：转译代码；
-- `pnpm start`：运行手动签到功能，若有签到则手动完成，若无则退出程序；
-- `pnpm serve`：启动接口；
-- `pnpm monitor`：启动监听模式，检测到签到将自动签上，无需人工干预；
-
-apps/web 目录下：
-- `pnpm dev`：运行 Web 开发服务器；
-- `pnpm build`：构建静态页面；
-
-### 基本使用方式
-
-进入 `apps/server` 目录下，执行以下步骤：
-
-构建代码
-```bash
 pnpm build
 ```
-构建完成，后续的运行直至下次变更代码，不需要再构建，可以直接运行
-```bash
-pnpm start
-```
 
-## 使用须知 📄
-
-为了节约资源，只对2小时以内的活动签到。若同时有多个有效签到活动，只签最新发布的。将结束的课程移入其他文件夹，减少根目录的课程能够提高活动检测速度。
-
-### 二维码签到
-
-在运行之前需要做些准备，请找一位挚友，拍一张二维码的照片，识别二维码，得到一个字符串，复制其中的 `enc` 参数值，例如 `1D0A628CK317F44CCC378M5KD92`，询问时填入。若使用 UI 仓库的项目(查看`高级`)，可以直接选择图片并自动解析得到enc参数。如果遇到10s变换的二维码，参考 [#178](https://github.com/cxOrz/chaoxing-signin/issues/178)
-
-### 位置签到
-
-根据运行时的提示输入**经纬度**和**详细地址**，经纬度在这里获取 [百度拾取坐标系统](https://api.map.baidu.com/lbsapi/getpoint/index.html)，点击某位置，经纬度将出现在网页右上方，复制该值，询问时填入。详细地址样例：河南省郑州市中原区华中师范大学附属郑州万科城小学，该地址将显示在教师端。
-
-### 拍照签到
-
-需要事先准备一张用来提交的照片。浏览器访问超星云盘：https://pan-yz.chaoxing.com ，在根目录上传一张你准备的照片，命名为 `0.jpg` 或 `0.png` 。若使用 UI 仓库的项目(查看`高级`)，不需要上传云盘，可以直接选择图片提交签到。
-
-### 普通签到&手势签到&签到码签到
-
-没有需要准备的，直接运行即可。
-
-### 监听模式
-
-支持开启QQ机器人、邮件推送、pushplus推送；
-
-**QQ 机器人**：根据 [go-cqhttp](https://docs.go-cqhttp.org/guide/quick_start.html) 文档，配置正向 WebSocket、QQ号、密码，并运行 go-cqhttp 程序，即可运行监听模式并启用该选项。
-
-如需发送二维码让机器人识别并签到，请配置 `env.json` 的 `SecretId` 和 `SecretKey`，将使用腾讯云OCR进行识别和处理。
-
-监听模式每次需要时启用 2 - 4 小时较为合适，最好不要挂着不关。
-
-## 高级 🎲
-
-除了简单的 `pnpm start` 来手动签到，也可以部署到服务器使用网页版本，别忘了这也是个 Web 项目。
-
-- 前端界面，查看 [前端](/apps/web) 的详细说明。
-- 后端服务，查看 [服务端](/apps/server) 的详细说明。
-
-### 一键运行
-
-方案一：根目录下执行 `pnpm dev` 将运行前后端服务，并在浏览器弹出项目首页，注意这是开发模式！
-
-方案二：用提供的 Docker 镜像，运行后可通过 IP 访问。
+### 2. 启动定时轮询自动签到
 
 ```bash
-docker pull ghcr.io/cxorz/chaoxing-signin:latest
-docker run -d -p 80:80 -p 5000:5000 ghcr.io/cxorz/chaoxing-signin
+pnpm poll
 ```
 
-> 出现问题？先仔细阅读相关说明，若仍无法解决请发 issue
+Windows 用户也可以直接双击项目根目录的 **[`start-poll.bat`](./start-poll.bat)** 一键启动（首次未编译会自动执行 `pnpm build`）。
 
-### 展示
+首次运行按终端提示完成一次配置，后续直接连按两次回车复用本地缓存即可：
+1. 选择 `手动登录`，输入学习通手机号与密码（凭证将缓存在 `apps/server/build/configs/storage.json`，不会被 Git 提交）；
+2. 添加位置签到预设（经纬度可在 [百度拾取坐标系统](https://api.map.baidu.com/lbsapi/getpoint/index.html) 获取，最多支持 10 个预设，失败自动轮流尝试）；
+3. 设置签到延时（单位：秒）与 SMTP 邮箱提醒（QQ 邮箱填 `smtp.qq.com`、SSL `true`、端口 `465`、密码填邮箱**授权码**）。
 
-![](https://service-m9r7liw5-1252446325.bj.apigw.tencentcs.com/release/ui-start.png)
-![](https://service-m9r7liw5-1252446325.bj.apigw.tencentcs.com/release/ui-config.webp)
+> **提示**：日常挂机时请确保电脑**关闭代理/海外节点**（直连国内网络），否则连接超星、QQ 邮箱 SMTP 或 cpolar 时容易触发 TLS 断连；窗口可最小化挂在后台，注意避免电脑自动休眠。
 
-## 贡献须知
+### 3. （可选）配置 cpolar 免费穿透，启用同学 4G/5G 扫码代签
 
-> 由于作者精力有限，自 2023.6.10 起，本项目不再维护，欢迎热心同学们贡献代码。
+1. 前往 [cpolar 官网](https://www.cpolar.com/) 注册免费账号，下载安装客户端；
+2. 在后台「验证」页复制你的 `authtoken`，在命令行绑定一次：
+   ```bash
+   cpolar authtoken 你的token字符串
+   ```
+3. 无需手动启动 cpolar：`pnpm poll` 启动时会自动拉起 `cpolar http -log=stdout 5055` 并获取公网 `https://...` 地址；退出 `pnpm poll` 时也会自动关闭 cpolar。
+4. 若把链接发到微信时被微信内置浏览器拦截，让同学点右上角 `···` 选择 **「在浏览器打开」**（Safari / 系统自带浏览器）即可调起摄像头扫码。
 
-发起 pr 之前务必先发起issue进行讨论，之后新建一个分支(以提供的功能命名），并在此分支完成你的代码即可提交 pr。
+> 如有自己的 VPS 或固定反代域名，也可在 `apps/server/build/configs/helper.json` 写入 `{"publicUrl":"https://你的域名"}` 或通过环境变量 `HELPER_PUBLIC_URL` 指定，程序将优先使用你的固定域名且不再启动 cpolar。
 
-必要条件：
-- 运行 `turbo run lint` 无错误出现，可以有警告
-- 测试所有功能全部正常
+---
+
+## 自检与联调命令
+
+部署完成后，建议先关掉代理节点运行以下两个内置自检命令，确保真到上课时万无一失：
+
+### 1. 测试邮箱 SMTP 推送
+
+```bash
+pnpm test-mail
+```
+
+发送一封测试提醒到你配置的收件箱，验证授权码与动态标题是否正常。
+
+### 2. 全链路演练同学远程扫码代签（不触发真实超星签到）
+
+```bash
+pnpm test-helper
+```
+
+运行后会自动拉起本地演练服务 + cpolar 公网 HTTPS，并往你邮箱发送演练链接：
+1. 在**电脑浏览器**打开终端输出的第 1 条 `/demo-qr` 链接（屏幕会显示模拟教室大屏二维码，支持点击切换动态 `enc`）；
+2. 用**手机切 4G/5G 流量**打开邮件里的 `https://...` 链接，点击「打开摄像头扫码」对准电脑屏幕扫一下；
+3. 手机弹出 **「已完成签到」**、电脑控制台打印 **`✔ [收到手机扫码回调]`**、邮箱收到 `【联调成功】`，即表示整套远程代签链路完全跑通。
+
+---
+
+## 各类签到说明
+
+| 签到类型 | 处理方式 | 提前准备 |
+| :--- | :--- | :--- |
+| 普通签到 | 自动完成 | 无 |
+| 手势签到 / 签到码签到 | 自动走通用接口提交，并邮件反馈真实结果 | 无（如遇个别课程开启服务端校验，以邮件结果为准） |
+| 位置签到 | 按预设列表自动轮流尝试 | 在初始化配置中填写常用教学楼经纬度/地址 |
+| 拍照签到 | 自动读取云盘照片提交；若失败自动生成拍照代签链接发邮件 | 在 [超星云盘](https://pan-yz.chaoxing.com) 根目录上传 `0.jpg` 或 `0.png` |
+| 二维码签到 | 立即生成 15 分钟有效的一次性扫码代签链接并邮件通知 | 安装并绑定 `cpolar`（转发给教室同学扫大屏即可） |
+
+---
+
+## 常用命令一览
+
+根目录下可执行：
+
+- `pnpm build`：编译服务端与前端代码（保留已有 `storage.json` 不被覆盖）
+- `pnpm poll`：启动定时轮询自动签到与同学代签服务（推荐）
+- `pnpm test-mail`：测试 SMTP 邮箱提醒是否正常
+- `pnpm test-helper`：联调演练 cpolar 公网穿透与手机扫码代签
+- `pnpm start`：原版单次手动签到
+- `pnpm serve`：启动后端 Koa API 服务
+- `pnpm dev`：同时启动前后端开发服务器
+- `pnpm monitor`：原版环信 IM 监听模式（已容易报 `{ type: 16 }` 错误，建议使用 `pnpm poll` 替代）
+- `pnpm lint`：运行 ESLint 代码规范检查
+
+<details>
+<summary>原项目高级用法（手动签到 / Web 端 / 服务端独立说明）</summary>
+
+- 服务端详细说明见 [apps/server/README.md](./apps/server/README.md)
+- 前端 Web 界面见 [apps/web/README.md](./apps/web/README.md)
+- 安卓 Termux 参考文档见 [apps/server/src/docs/termux.md](./apps/server/src/docs/termux.md)
+
+</details>
+
+---
+
+## 致谢与协议
+
+- 上游原项目：[cxOrz/chaoxing-sign-cli](https://github.com/cxOrz/chaoxing-sign-cli)（MIT License）
+- 离线二维码编解码库：[@nuintun/qrcode](https://github.com/nuintun/qrcode)（MIT License）
+- 本项目继续遵循 [MIT License](./LICENSE) 开源。
 
 ## 免责声明
 
-本项目仅作为交流学习使用，通过本项目加深网络通信、接口编写、交互设计等方面知识的理解，请勿用作商业用途，任何人或组织使用项目中代码进行的任何违法行为与本人无关。
+本项目仅作为技术交流与学习用途（用于学习 Node.js 网络通信、定时任务容错、移动端扫码交互与内网穿透实践），请勿用于商业用途或违反学校规章制度的场景；任何个人或组织使用本项目代码所产生的一切后果与作者无关。

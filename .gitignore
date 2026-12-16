@@ -36,3 +36,14 @@ yarn-error.log*
 
 # vscode
 /*.http
+
+# runtime configs & secrets (prevent leaking personal credentials)
+apps/server/build/configs/storage.json
+apps/server/build/configs/signed.json
+apps/server/build/configs/helper.json
+apps/server/build/configs/cpolar.log
+**/cpolar.log
+**/signed.json
+**/helper.json
+*.bak
+

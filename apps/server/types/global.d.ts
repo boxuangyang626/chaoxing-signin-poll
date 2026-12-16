@@ -1,8 +1,15 @@
+interface PresetAddressItem {
+  lon: string;
+  lat: string;
+  address: string;
+}
+
 interface MonitorConfig {
   delay: number;
-  lon: number;
-  lat: number;
-  address: string;
+  lon?: number | string;
+  lat?: number | string;
+  address?: string;
+  presetAddress?: PresetAddressItem[];
 }
 
 interface MailConfig {

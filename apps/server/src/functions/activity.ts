@@ -44,8 +44,14 @@ export const traverseCourseActivity = async (args: BasicCookie & { courses: Cour
 /**
  * @returns 签到信息对象
  */
-export const getActivity = async (args: BasicCookie & { course: CourseType; }): Promise<string | Activity> => {
-  const { course, ...cookies } = args;
+export const getActivity = async (
+  args: BasicCookie & { course: CourseType; skipActiveIds?: Set<string> | string[]; }
+): Promise<string | Activity> => {
+  const { course, skipActiveIds, ...cookies } = args;
+  const skipSet = skipActiveIds
+    ? (skipActiveIds instanceof Set ? skipActiveIds : new Set(skipActiveIds.map((id) => String(id))))
+    : null;
+
   const result = await request(
     `${ACTIVELIST.URL}?fid=0&courseId=${course.courseId}&classId=${course.classId}&_=${new Date().getTime()}`,
     {
@@ -58,28 +64,36 @@ export const getActivity = async (args: BasicCookie & { course: CourseType; }): 
   const data = JSON.parse(result.data);
   // 判断是否请求成功
   if (data.data !== null) {
-    if (data.data.activeList.length !== 0) {
-      const otherId = Number(data.data.activeList[0].otherId);
-      // 判断是否有效签到活动
-      if (otherId >= 0 && otherId <= 5 && data.data.activeList[0].status === 1) {
-        // 活动开始超过一小时则忽略
-        if ((new Date().getTime() - data.data.activeList[0].startTime) / 1000 < 7200) {
-          console.log(`检测到活动：${data.data.activeList[0].nameOne}`);
-          return {
-            activeId: data.data.activeList[0].id,
-            name: data.data.activeList[0].nameOne,
-            courseId: course.courseId,
-            classId: course.classId,
-            otherId,
-          };
-        }
-      }
+    const activeList: any[] = Array.isArray(data.data.activeList) ? data.data.activeList : [];
+    const now = Date.now();
+    for (const item of activeList) {
+      if (!item || Number(item.status) !== 1) continue;
+      // 仅匹配签到类活动（activeType === 2），避免把随堂测验/投票/抢答误判为普通签到
+      if (item.activeType !== undefined && item.activeType !== null && Number(item.activeType) !== 2) continue;
+      if (item.otherId === undefined || item.otherId === null || String(item.otherId).trim() === '') continue;
+      const otherId = Number(item.otherId);
+      if (Number.isNaN(otherId) || otherId < 0 || otherId > 5) continue;
+      // 活动开始超过两小时则忽略
+      if (item.startTime && (now - Number(item.startTime)) / 1000 >= 7200) continue;
+
+      const activeId = String(item.id);
+      // 跳过已签过的活动，防止同课程旧签到挡住新签到
+      if (skipSet?.has(activeId)) continue;
+
+      console.log(`检测到活动：${item.nameOne}`);
+      return {
+        activeId,
+        name: item.nameOne,
+        courseId: course.courseId,
+        classId: course.classId,
+        otherId,
+      };
     }
   } else {
     console.log('请求似乎有些频繁，获取数据为空!');
     return 'Too Frequent';
   }
-  // 此课程最新活动并非有效签到
+  // 此课程当前没有未处理的有效签到活动
   throw 'Not Available';
 };
 

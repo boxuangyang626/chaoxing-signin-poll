@@ -12,9 +12,12 @@
     "start": "node ./apps/server/build/index.js",
     "serve": "node ./apps/server/build/serve.js",
     "monitor": "node ./apps/server/build/monitor.js",
+    "poll": "node ./apps/server/build/poll.js",
+    "test-mail": "node ./apps/server/build/test-mail.js",
+    "test-helper": "node ./apps/server/build/test-helper.js",
     "lint": "turbo run lint"
   },
-  "repository": "https://github.com/cxOrz/chaoxing-sign-cli.git",
+  "repository": "https://github.com/boxuangyang626/chaoxing-signin-poll.git",
   "author": "mcx",
   "license": "MIT",
   "engines": {
