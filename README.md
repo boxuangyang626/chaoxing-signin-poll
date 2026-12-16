@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/logo.svg" width="96" height="96" alt="chaoxing-signin-poll logo" />
+</p>
+
 <h1 align="center">超星学习通定时轮询自动签到（增强版）</h1>
 
 <p align="center">

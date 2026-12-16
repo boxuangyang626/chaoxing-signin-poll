@@ -226,12 +226,17 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<any> {
   });
 }
 
+const HELPER_FAVICON_SVG =
+  "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'><rect x='6' y='6' width='108' height='108' rx='26' fill='#141418' stroke='rgba(255,255,255,0.16)' stroke-width='2'/><g fill='none' stroke='#F5F5F7' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'><path d='M30 44V33q0-3 3-3h11'/><path d='M76 30h11q3 0 3 3v11'/><path d='M90 76v11q0 3-3 3H76'/><path d='M44 90H33q-3 0-3-3V76'/></g><path d='M46 61.5 55.5 71 75.5 49.5' fill='none' stroke='#FF5500' stroke-width='7.5' stroke-linecap='round' stroke-linejoin='round'/><circle cx='96' cy='24' r='4' fill='#FF5500'/></svg>";
+const HELPER_FAVICON_TAG = `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${encodeURIComponent(HELPER_FAVICON_SVG)}" />`;
+
 function renderInvalidPageHtml(message: string): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  ${HELPER_FAVICON_TAG}
   <title>代签助手</title>
   <style>
     :root {
@@ -336,6 +341,7 @@ function renderHelperPageHtml(task: HelperTask): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  ${HELPER_FAVICON_TAG}
   <title>代签助手 · ${safeSignType}</title>
   <style>
     :root {
@@ -1017,6 +1023,7 @@ function renderDemoQrPageHtml(initialEnc: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  ${HELPER_FAVICON_TAG}
   <title>代签联调 · 模拟教室二维码</title>
   <style>
     body {
