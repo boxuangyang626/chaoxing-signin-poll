@@ -48,36 +48,29 @@ const ALERT_THEMES: Record<MailAlertLevel, { badge: string; bg: string; border: 
   },
 };
 
-export function sendEmail(args: {
+export interface EmailRenderInput {
   aid: string;
   uid: string;
   realname: string;
   status: string | null;
-  mailing: MailConfig;
   subject?: string;
   level?: MailAlertLevel;
   hint?: string;
   actionUrl?: string;
   actionLabel?: string;
   actionHint?: string;
-}): Promise<boolean> {
-  const { uid, realname, aid, status, mailing, subject, level, hint, actionUrl, actionLabel, actionHint } = args;
-  const transporter = nodemailer.createTransport({
-    host: mailing.host,
-    port: mailing.port,
-    secure: mailing.ssl,
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
-    auth: {
-      user: mailing.user,
-      pass: mailing.pass,
-    },
-  });
+}
 
-  const resolvedLevel = inferAlertLevel(subject, level);
+export function renderEmailPayload(args: EmailRenderInput): {
+  subject: string;
+  level: MailAlertLevel;
+  html: string;
+} {
+  const { uid, realname, aid, status, subject, level, hint, actionUrl, actionLabel, actionHint } = args;
+  const resolvedSubject = subject || '服务器签到反馈';
+  const resolvedLevel = inferAlertLevel(resolvedSubject, level);
   const theme = ALERT_THEMES[resolvedLevel];
-  const safeSubject = escapeHtml(subject || '服务器签到反馈');
+  const safeSubject = escapeHtml(resolvedSubject);
   const safeAid = escapeHtml(aid);
   const safeUid = escapeHtml(uid);
   const safeName = escapeHtml(realname);
@@ -115,13 +108,37 @@ export function sendEmail(args: {
     ${actionHtml}
   </div>`;
 
+  return {
+    subject: resolvedSubject,
+    level: resolvedLevel,
+    html,
+  };
+}
+
+export function sendEmail(args: EmailRenderInput & { mailing: MailConfig }): Promise<boolean> {
+  const { mailing } = args;
+  const transporter = nodemailer.createTransport({
+    host: mailing.host,
+    port: mailing.port,
+    secure: mailing.ssl,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+    auth: {
+      user: mailing.user,
+      pass: mailing.pass,
+    },
+  });
+
+  const rendered = renderEmailPayload(args);
+
   return new Promise((resolve) => {
     transporter.sendMail(
       {
         from: `"CLI" <${mailing.user}>`,
         to: mailing.to,
-        subject: subject || '服务器签到反馈',
-        html,
+        subject: rendered.subject,
+        html: rendered.html,
       },
       (err) => {
         if (err) {

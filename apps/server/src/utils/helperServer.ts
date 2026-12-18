@@ -138,7 +138,8 @@ function getLocalLanIp(): string {
 
 export function resolveHelperBaseUrl(
   port: number,
-  livePublicUrl?: string | null
+  livePublicUrl?: string | null,
+  skipCpolarLog = false
 ): { baseUrl: string; isPublic: boolean; source: string } {
   // eslint-disable-next-line turbo/no-undeclared-env-vars
   const envUrl = String(process.env.HELPER_PUBLIC_URL || '').trim().replace(/\/+$/, '');
@@ -150,9 +151,11 @@ export function resolveHelperBaseUrl(
     return { baseUrl: livePublicUrl.replace(/\/+$/, ''), isPublic: true, source: 'cpolar' };
   }
 
-  const cpolarUrl = readCpolarPublicUrl();
-  if (cpolarUrl) {
-    return { baseUrl: cpolarUrl, isPublic: true, source: 'cpolar.log' };
+  if (!skipCpolarLog) {
+    const cpolarUrl = readCpolarPublicUrl();
+    if (cpolarUrl) {
+      return { baseUrl: cpolarUrl, isPublic: true, source: 'cpolar.log' };
+    }
   }
 
   const fileConfig = readHelperFileConfig();
@@ -1123,6 +1126,7 @@ export class SignHelperServer {
   private cpolarRestartTimer: NodeJS.Timeout | null = null;
   private exitHookRegistered = false;
   private livePublicUrl: string | null = null;
+  private managedCpolarStarted = false;
   private publicUrlWaiters: Array<(url: string | null) => void> = [];
 
   constructor(port?: number) {
@@ -1141,12 +1145,12 @@ export class SignHelperServer {
   }
 
   public getPublicEndpoint(): { baseUrl: string; isPublic: boolean; source: string } {
-    return resolveHelperBaseUrl(this.port, this.livePublicUrl);
+    return resolveHelperBaseUrl(this.port, this.livePublicUrl, this.managedCpolarStarted);
   }
 
   public startCpolarTunnel(waitTimeoutMs = 6000): Promise<string | null> {
     // 若已手动通过环境变量或 helper.json 指定公网地址，则不重复拉起 cpolar
-    const existing = resolveHelperBaseUrl(this.port, this.livePublicUrl);
+    const existing = resolveHelperBaseUrl(this.port, this.livePublicUrl, this.managedCpolarStarted);
     if (existing.isPublic && (existing.source === 'env' || existing.source === 'helper.json')) {
       return Promise.resolve(existing.baseUrl);
     }
@@ -1191,6 +1195,7 @@ export class SignHelperServer {
     }
 
     this.cpolarProcess = child;
+    this.managedCpolarStarted = true;
     if (!this.exitHookRegistered) {
       this.exitHookRegistered = true;
       process.once('exit', () => this.stop());
@@ -1280,6 +1285,8 @@ export class SignHelperServer {
 
   public stop(): void {
     this.stopping = true;
+    this.livePublicUrl = null;
+    this.managedCpolarStarted = false;
     if (this.cpolarRestartTimer) {
       clearTimeout(this.cpolarRestartTimer);
       this.cpolarRestartTimer = null;

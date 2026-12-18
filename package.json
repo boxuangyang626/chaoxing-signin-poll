@@ -1,6 +1,6 @@
 {
   "name": "chaoxing-sign",
-  "version": "4.3.6",
+  "version": "4.3.7",
   "description": "超星学习通签到项目",
   "workspaces": [
     "apps/*",
@@ -15,6 +15,7 @@
     "poll": "node ./apps/server/build/poll.js",
     "test-mail": "node ./apps/server/build/test-mail.js",
     "test-helper": "node ./apps/server/build/test-helper.js",
+    "test-sim": "node ./apps/server/build/test-sim.js",
     "lint": "turbo run lint"
   },
   "repository": "https://github.com/boxuangyang626/chaoxing-signin-poll.git",

@@ -1,5 +1,6 @@
 import { red } from 'kolorist';
 import prompts from 'prompts';
+import { parsePresetAddressInput } from '../functions/location';
 
 export const PromptsOptions = {
   onCancel: () => {
@@ -12,18 +13,28 @@ export const PromptsOptions = {
 export const addressPrompts = async () => {
   const presetAddress = [];
   for (let i = 0; i < 10; i++) {
-    let { lon_lat_address } = await prompts({
+    const { lon_lat_address } = await prompts({
       type: 'text',
       name: 'lon_lat_address',
       message: `位置参数预设#${i + 1}（经纬度/地址）`,
       initial: '113.516288,34.817038/河南省郑州市万科城大学软件楼',
+      validate: (val: string) => {
+        const res = parsePresetAddressInput(val);
+        return res.ok ? true : res.error;
+      },
     }, PromptsOptions);
-    lon_lat_address = lon_lat_address.match(/([\d.]*),([\d.]*)\/(\S*)/);
-    console.log(`#${i + 1}  经度: ${lon_lat_address?.[1]}  纬度: ${lon_lat_address?.[2]}  地址: ${lon_lat_address?.[3]}`);
+    const parsed = parsePresetAddressInput(lon_lat_address);
+    if (!parsed.ok) {
+      console.log(red(`✖ ${parsed.error}`));
+      i -= 1;
+      continue;
+    }
+    const { lon, lat, address } = parsed.value;
+    console.log(`#${i + 1}  经度: ${lon}  纬度: ${lat}  地址: ${address}`);
     presetAddress.push({
-      lon: lon_lat_address?.[1],
-      lat: lon_lat_address?.[2],
-      address: lon_lat_address?.[3]
+      lon,
+      lat,
+      address,
     });
     // 到10个就不再询问继续
     if (i < 9) {

@@ -22,10 +22,15 @@ export function isLocationSignSuccess(raw: string): boolean {
 }
 
 export function validateLocationCoords(item: Partial<AddressItem>): string | null {
-  const lon = Number(item.lon);
-  const lat = Number(item.lat);
+  const lonStr = String(item?.lon ?? '').trim();
+  const latStr = String(item?.lat ?? '').trim();
+  if (!lonStr || !latStr) {
+    return `坐标不能为空 (lon="${lonStr}", lat="${latStr}")`;
+  }
+  const lon = Number(lonStr);
+  const lat = Number(latStr);
   if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
-    return `坐标不是有效数字 (lon=${item.lon}, lat=${item.lat})`;
+    return `坐标不是有效数字 (lon=${lonStr}, lat=${latStr})`;
   }
   // 优先检测经纬度填反：国内经度约 73~135、纬度约 3~54，若把经度填到了 lat（如 113.x）会超过 90
   if (lat > 70 && lat <= 140 && lon >= 0 && lon < 60) {
@@ -35,6 +40,41 @@ export function validateLocationCoords(item: Partial<AddressItem>): string | nul
     return `坐标超出合法范围 (lon=${lon}, lat=${lat})`;
   }
   return null;
+}
+
+export function parsePresetAddressInput(
+  raw: string
+): { ok: true; value: AddressItem } | { ok: false; error: string } {
+  const text = String(raw || '').trim();
+  if (!text) {
+    return { ok: false, error: '请输入“经度,纬度/地址”，例如：116.404000,39.915000/示例大学教学楼' };
+  }
+  const slashMatch = text.match(/[/／]/);
+  if (!slashMatch || slashMatch.index === undefined) {
+    return { ok: false, error: '格式错误：缺少斜杠 /，正确格式为 经度,纬度/详细地址' };
+  }
+  const coordPart = text.slice(0, slashMatch.index).trim();
+  const addressPart = text.slice(slashMatch.index + 1).trim();
+  if (!addressPart) {
+    return { ok: false, error: '详细地址不能为空，请补充 / 后面的地址名称' };
+  }
+  const coords = coordPart.split(/[,，]/).map((s) => s.trim());
+  if (coords.length !== 2) {
+    return { ok: false, error: '经纬度格式错误：请使用“经度,纬度/地址”（支持中英文逗号）' };
+  }
+  const [lon, lat] = coords;
+  const coordErr = validateLocationCoords({ lon, lat, address: addressPart });
+  if (coordErr) {
+    return { ok: false, error: coordErr };
+  }
+  return {
+    ok: true,
+    value: {
+      lon,
+      lat,
+      address: addressPart,
+    },
+  };
 }
 
 function buildLocationSignUrl(params: {

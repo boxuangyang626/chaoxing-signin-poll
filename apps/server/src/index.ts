@@ -2,7 +2,7 @@ import prompts from 'prompts';
 import { blue, red } from 'kolorist';
 import { getPPTActiveInfo, preSign, traverseCourseActivity } from './functions/activity';
 import { GeneralSign } from './functions/general';
-import { LocationSign, presetAddressChoices } from './functions/location';
+import { LocationSign, parsePresetAddressInput, presetAddressChoices } from './functions/location';
 import { getObjectIdFromcxPan, PhotoSign } from './functions/photo';
 import { QRCodeSign } from './functions/qrcode';
 import { getAccountInfo, getCourses, getLocalUsers, userLogin } from './functions/user';
@@ -87,7 +87,7 @@ const PromptsOptions = {
         choices: presetAddressChoices(configs.monitor.presetAddress),
         initial: 0,
       }, PromptsOptions);
-      let lon_lat_address: any;
+      let addressItem: { lon: string; lat: string; address: string };
       if (presetItem === -1) {
         // 手动添加
         const { lon_lat_address: result } = await prompts({
@@ -95,29 +95,27 @@ const PromptsOptions = {
           name: 'lon_lat_address',
           message: '位置参数预设（经纬度/地址）',
           initial: '113.516288,34.817038/河南省郑州市万科城大学软件楼',
+          validate: (val: string) => {
+            const r = parsePresetAddressInput(val);
+            return r.ok ? true : r.error;
+          },
         }, PromptsOptions);
-        lon_lat_address = result.match(/([\d.]*),([\d.]*)\/(\S*)/);
-        configs.monitor.presetAddress.push({
-          lon: lon_lat_address?.[1],
-          lat: lon_lat_address?.[2],
-          address: lon_lat_address?.[3]
-        });
+        const parsed = parsePresetAddressInput(result);
+        if (!parsed.ok) {
+          console.log(red(`✖ ${parsed.error}`));
+          process.exit(1);
+        }
+        addressItem = parsed.value;
+        configs.monitor.presetAddress.push(addressItem);
       } else {
         // 选取地址
-        lon_lat_address = [
-          '填充[0]',
-          configs.monitor.presetAddress[presetItem].lon,
-          configs.monitor.presetAddress[presetItem].lat,
-          configs.monitor.presetAddress[presetItem].address,
-        ];
+        addressItem = {
+          lon: configs.monitor.presetAddress[presetItem].lon,
+          lat: configs.monitor.presetAddress[presetItem].lat,
+          address: configs.monitor.presetAddress[presetItem].address,
+        };
       }
 
-      // 构成预设位置对象
-      const addressItem = {
-        lon: lon_lat_address?.[1],
-        lat: lon_lat_address?.[2],
-        address: lon_lat_address?.[3]
-      };
       await LocationSign({ ...activity, ...params, ...addressItem, name });
 
       // 更新本地数据

@@ -1,6 +1,6 @@
 {
   "name": "server",
-  "version": "4.3.6",
+  "version": "4.3.7",
   "description": "超星学习通签到项目",
   "scripts": {
     "build": "tsc && node ./src/scripts/cplibs.js",
@@ -10,10 +10,12 @@
     "poll": "node ./build/poll.js",
     "test-mail": "node ./build/test-mail.js",
     "test-helper": "node ./build/test-helper.js",
+    "test-sim": "node ./build/test-sim.js",
     "dev:start": "ts-node ./src/index.ts",
     "dev:serve": "ts-node ./src/serve.ts",
     "dev:monitor": "ts-node ./src/monitor.ts",
     "dev:poll": "ts-node ./src/poll.ts",
+    "dev:test-sim": "ts-node ./src/test-sim.ts",
     "lint": "eslint src --fix"
   },
   "dependencies": {
