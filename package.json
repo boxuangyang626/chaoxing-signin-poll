@@ -1,6 +1,6 @@
 {
   "name": "chaoxing-sign",
-  "version": "4.3.5",
+  "version": "4.3.6",
   "description": "超星学习通签到项目",
   "workspaces": [
     "apps/*",

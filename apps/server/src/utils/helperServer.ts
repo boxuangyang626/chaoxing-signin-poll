@@ -1237,7 +1237,9 @@ export class SignHelperServer {
 
     child.on('exit', () => {
       this.cpolarProcess = null;
+      this.livePublicUrl = null;
       if (!this.stopping) {
+        console.log('[代签穿透] cpolar 隧道已断开，10 秒后自动重连...');
         if (this.cpolarRestartTimer) clearTimeout(this.cpolarRestartTimer);
         this.cpolarRestartTimer = setTimeout(() => {
           this.cpolarRestartTimer = null;

@@ -2,7 +2,7 @@ import { CHAT_GROUP, PPTSIGN } from '../configs/api';
 import { delay } from '../utils/helper';
 import { cookieSerialize, request } from '../utils/request';
 
-interface AddressItem {
+export interface AddressItem {
   lon: string;
   lat: string;
   address: string;
@@ -16,35 +16,129 @@ type LocationSignType = {
   (arg1: CookieWithPresetAddressArgs): Promise<string>;
 };
 
+export function isLocationSignSuccess(raw: string): boolean {
+  const text = String(raw || '').trim();
+  return text === 'success' || text.includes('已签到') || text.includes('签到过了');
+}
+
+export function validateLocationCoords(item: Partial<AddressItem>): string | null {
+  const lon = Number(item.lon);
+  const lat = Number(item.lat);
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+    return `坐标不是有效数字 (lon=${item.lon}, lat=${item.lat})`;
+  }
+  // 优先检测经纬度填反：国内经度约 73~135、纬度约 3~54，若把经度填到了 lat（如 113.x）会超过 90
+  if (lat > 70 && lat <= 140 && lon >= 0 && lon < 60) {
+    return `疑似经纬度填反 (当前 lon=${lon}, lat=${lat}，中国地区应为 经度73~135, 纬度3~54)`;
+  }
+  if (lon < -180 || lon > 180 || lat < -90 || lat > 90) {
+    return `坐标超出合法范围 (lon=${lon}, lat=${lat})`;
+  }
+  return null;
+}
+
+function buildLocationSignUrl(params: {
+  name: string;
+  address: string;
+  activeId: string;
+  uid: string;
+  lat: string;
+  lon: string;
+  fid: string;
+}): string {
+  const query = new URLSearchParams({
+    name: String(params.name || ''),
+    address: String(params.address || ''),
+    activeId: String(params.activeId || ''),
+    uid: String(params.uid || ''),
+    clientip: '',
+    latitude: String(params.lat ?? '').trim(),
+    longitude: String(params.lon ?? '').trim(),
+    fid: String(params.fid || ''),
+    appType: '15',
+    ifTiJiao: '1',
+  });
+  return `${PPTSIGN.URL}?${query.toString()}`;
+}
+
+function formatLocationResponse(raw: string): string {
+  const text = String(raw || '').trim();
+  if (text === 'success') return '[位置]签到成功';
+  if (text.includes('已签到') || text.includes('签到过了')) return `[位置]${text}`;
+  return `[位置]${text || '接口返回空响应'}`;
+}
+
 export const LocationSign: LocationSignType = async (args): Promise<string> => {
   let msg = '';
   if ('address' in args) {
     // 单个位置直接签
     const { name, address, activeId, lat, lon, fid, ...cookies } = args;
-    const url = `${PPTSIGN.URL}?name=${name}&address=${address}&activeId=${activeId}&uid=${cookies._uid}&clientip=&latitude=${lat}&longitude=${lon}&fid=${fid}&appType=15&ifTiJiao=1`;
+    const coordWarn = validateLocationCoords({ lon, lat, address });
+    if (coordWarn) {
+      console.log(`[位置][坐标预警] ${coordWarn}`);
+    }
+    const url = buildLocationSignUrl({
+      name,
+      address,
+      activeId,
+      uid: cookies._uid,
+      lat,
+      lon,
+      fid,
+    });
     const result = await request(url, {
       headers: {
         Cookie: cookieSerialize(cookies),
       },
     });
-    msg = result.data === 'success' ? '[位置]签到成功' : `[位置]${result.data}`;
+    const raw = String(result.data ?? '').trim();
+    console.log(`[位置] 单点尝试 (${address || '未填地址'} | lon=${lon}, lat=${lat}) => ${raw || '(空)'}`);
+    msg = formatLocationResponse(raw);
   } else {
-    // 多个位置尝试
+    // 多个位置依次尝试
     const { name, activeId, presetAddress, fid, ...cookies } = args;
+    const attempts: string[] = [];
     for (let i = 0; i < presetAddress.length; i++) {
-      const url = `${PPTSIGN.URL}?name=${name}&address=${presetAddress[i].address}&activeId=${activeId}&uid=${cookies._uid}&clientip=&latitude=${presetAddress[i].lat}&longitude=${presetAddress[i].lon}&fid=${fid}&appType=15&ifTiJiao=1`;
+      const item = presetAddress[i];
+      const lon = String(item?.lon ?? '').trim();
+      const lat = String(item?.lat ?? '').trim();
+      const address = String(item?.address ?? '').trim();
+
+      const coordWarn = validateLocationCoords({ lon, lat, address });
+      if (coordWarn) {
+        console.log(`[位置][预设#${i + 1} 坐标预警] ${coordWarn}`);
+      }
+
+      const url = buildLocationSignUrl({
+        name,
+        address,
+        activeId,
+        uid: cookies._uid,
+        lat,
+        lon,
+        fid,
+      });
       const result = await request(url, {
         headers: {
           Cookie: cookieSerialize(cookies),
         },
       });
-      if (result.data === 'success') {
-        msg = '[位置]签到成功';
+      const raw = String(result.data ?? '').trim();
+      console.log(`[位置] 预设#${i + 1}/${presetAddress.length} (${address || '未填地址'} | lon=${lon}, lat=${lat}) => ${raw || '(空)'}`);
+      attempts.push(`#${i + 1}:${raw || '空响应'}`);
+
+      if (isLocationSignSuccess(raw)) {
+        msg = formatLocationResponse(raw);
         break;
       } else {
-        msg = `[位置]${result.data}`;
-        await delay(1);
+        msg = formatLocationResponse(raw);
+        if (i < presetAddress.length - 1) {
+          await delay(1);
+        }
       }
+    }
+    if (!isLocationSignSuccess(msg.replace(/^\[位置\]/, '')) && attempts.length > 1 && !msg.includes('成功')) {
+      msg = `${msg}（已依次尝试 ${attempts.length} 个预设位置均未通过）`;
     }
   }
   console.log(msg);
@@ -59,7 +153,17 @@ export const LocationSign_2: LocationSignType = async (args): Promise<string> =>
   if ('address' in args) {
     // 单个位置直接签
     const { address, activeId, lat, lon, ...cookies } = args;
-    const formdata = `address=${encodeURIComponent(address)}&activeId=${activeId}&uid=${cookies._uid}&clientip=&useragent=&latitude=${lat}&longitude=${lon}&fid=&ifTiJiao=1`;
+    const formdata = new URLSearchParams({
+      address: String(address || ''),
+      activeId: String(activeId || ''),
+      uid: String(cookies._uid || ''),
+      clientip: '',
+      useragent: '',
+      latitude: String(lat ?? '').trim(),
+      longitude: String(lon ?? '').trim(),
+      fid: '',
+      ifTiJiao: '1',
+    }).toString();
     const result = await request(
       CHAT_GROUP.SIGN.URL,
       {
@@ -71,12 +175,24 @@ export const LocationSign_2: LocationSignType = async (args): Promise<string> =>
       },
       formdata
     );
-    msg = result.data === 'success' ? '[位置]签到成功' : `[位置]${result.data}`;
+    const raw = String(result.data ?? '').trim();
+    msg = formatLocationResponse(raw);
   } else {
     // 多个位置尝试
     const { activeId, presetAddress, ...cookies } = args;
     for (let i = 0; i < presetAddress.length; i++) {
-      const formdata = `address=${encodeURIComponent(presetAddress[i].address)}&activeId=${activeId}&uid=${cookies._uid}&clientip=&useragent=&latitude=${presetAddress[i].lat}&longitude=${presetAddress[i].lon}&fid=&ifTiJiao=1`;
+      const item = presetAddress[i];
+      const formdata = new URLSearchParams({
+        address: String(item?.address || ''),
+        activeId: String(activeId || ''),
+        uid: String(cookies._uid || ''),
+        clientip: '',
+        useragent: '',
+        latitude: String(item?.lat ?? '').trim(),
+        longitude: String(item?.lon ?? '').trim(),
+        fid: '',
+        ifTiJiao: '1',
+      }).toString();
       const result = await request(
         CHAT_GROUP.SIGN.URL,
         {
@@ -88,12 +204,16 @@ export const LocationSign_2: LocationSignType = async (args): Promise<string> =>
         },
         formdata
       );
-      if (result.data === 'success') {
-        msg = '[位置]签到成功';
+      const raw = String(result.data ?? '').trim();
+      console.log(`[位置-群聊] 预设#${i + 1}/${presetAddress.length} => ${raw || '(空)'}`);
+      if (isLocationSignSuccess(raw)) {
+        msg = formatLocationResponse(raw);
         break;
       } else {
-        msg = `[位置]${result.data}`;
-        await delay(1);
+        msg = formatLocationResponse(raw);
+        if (i < presetAddress.length - 1) {
+          await delay(1);
+        }
       }
     }
   }

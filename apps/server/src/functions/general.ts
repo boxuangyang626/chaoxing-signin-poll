@@ -3,7 +3,7 @@ import { cookieSerialize, request } from '../utils/request';
 
 export const GeneralSign = async (args: BasicCookie & { name: string; activeId: string; fid: string; }): Promise<string> => {
   const { name, activeId, fid, ...cookies } = args;
-  const url = `${PPTSIGN.URL}?activeId=${activeId}&uid=${cookies._uid}&clientip=&latitude=-1&longitude=-1&appType=15&fid=${fid}&name=${name}`;
+  const url = `${PPTSIGN.URL}?activeId=${activeId}&uid=${cookies._uid}&clientip=&latitude=-1&longitude=-1&appType=15&fid=${fid}&name=${encodeURIComponent(name)}`;
   const result = await request(url, {
     headers: {
       Cookie: cookieSerialize(cookies),

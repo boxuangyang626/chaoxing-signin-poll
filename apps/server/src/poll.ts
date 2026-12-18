@@ -5,14 +5,14 @@ import prompts from 'prompts';
 import { PromptsOptions, addressPrompts } from './configs/prompts';
 import { getActivity, getPPTActiveInfo, getSignType, preSign } from './functions/activity';
 import { GeneralSign } from './functions/general';
-import { LocationSign } from './functions/location';
+import { LocationSign, validateLocationCoords } from './functions/location';
 import { getObjectIdFromcxPan, PhotoSign, uploadPhoto } from './functions/photo';
 import { QRCodeSign } from './functions/qrcode';
 import { getAccountInfo, getCourses, getLocalUsers, getPanToken, userLogin } from './functions/user';
 import { getJsonObject, getStoredUser, storeUser } from './utils/file';
 import { delay } from './utils/helper';
 import { SignHelperServer } from './utils/helperServer';
-import { sendEmail } from './utils/mailer';
+import { MailAlertLevel, sendEmail } from './utils/mailer';
 
 const POLL_INTERVAL_SECONDS = 25;
 const COURSE_INTERVAL_MS = 400;
@@ -35,6 +35,8 @@ interface PollConfig {
 interface SignedRecord {
   signedAt: number;
   time: string;
+  status?: 'success' | 'failed' | 'fallback';
+  result?: string;
 }
 
 type SignedStore = Record<string, SignedRecord>;
@@ -125,10 +127,17 @@ function pruneSignedStore(raw: Record<string, any>, now = Date.now()): SignedSto
     const signedAt = typeof value === 'number' ? value : Number(value?.signedAt);
     if (!Number.isFinite(signedAt) || signedAt <= 0) continue;
     if (now - signedAt < SIGNED_TTL_MS) {
-      pruned[String(activeId)] = {
+      const record: SignedRecord = {
         signedAt,
         time: typeof value === 'object' && value?.time ? String(value.time) : formatDateTime(new Date(signedAt)),
       };
+      if (typeof value === 'object' && value?.status) {
+        record.status = value.status;
+      }
+      if (typeof value === 'object' && value?.result) {
+        record.result = String(value.result);
+      }
+      pruned[String(activeId)] = record;
     }
   }
   return pruned;
@@ -177,25 +186,71 @@ function isSigned(store: SignedStore, activeId: string): boolean {
   return true;
 }
 
-function markSigned(store: SignedStore, activeId: string): SignedStore {
+function markSigned(
+  store: SignedStore,
+  activeId: string,
+  meta?: { status?: 'success' | 'failed' | 'fallback'; result?: string | null }
+): SignedStore {
   const now = Date.now();
-  store[activeId] = {
+  const record: SignedRecord = {
     signedAt: now,
     time: formatDateTime(new Date(now)),
   };
+  if (meta?.status) record.status = meta.status;
+  if (meta?.result) record.result = String(meta.result);
+  store[activeId] = record;
   return saveSignedStore(store);
+}
+
+function isSignSuccessResult(result: string | null): boolean {
+  const text = String(result || '').trim();
+  if (!text) return false;
+  return text.includes('成功') || text.includes('已签到') || text.includes('签到过了');
 }
 
 function buildEmailSubject(signType: string, result: string | null): string {
   const text = String(result || '');
   if (text.includes('二维码')) return `【需手动扫码】${signType}`;
-  if (text.includes('成功') || text.includes('已签到') || text.includes('签到过了')) {
+  if (isSignSuccessResult(text)) {
     return `【签到成功】${signType}`;
   }
-  if (text.includes('失败') || text.includes('异常') || text.includes('未找到') || text.includes('未配置')) {
-    return `【签到失败】${signType}`;
+  return `【签到失败】${signType}`;
+}
+
+function diagnoseSignFailure(signType: string, result: string | null): string {
+  const text = String(result || '');
+  const lower = text.toLowerCase();
+  if (lower.includes('locationautherror') || text.includes('LCR007')) {
+    return '超星拒绝了本次位置签到（locationAuthError_LCR007），常见原因：预设坐标不在老师指定范围内、坐标不是百度坐标系（BD-09）或经纬度写反，或本次活动开启了客户端定位校验。请立即打开学习通手动补签！';
   }
-  return `【签到反馈】${signType}`;
+  if (text.includes('登录态已失效') || text.includes('凭证')) {
+    return '超星登录凭证可能已失效，请先在手机学习通手动补签，随后重启脚本并选择“手动登录”刷新凭证。';
+  }
+  if (text.includes('未配置位置')) {
+    return '本地尚未配置位置签到预设坐标，请立即打开学习通手动补签，并在重配时补充预设位置。';
+  }
+  if (text.includes('0.jpg')) {
+    return '超星云盘根目录缺少 0.jpg / 0.png，请优先使用拍照代签链接或立即打开学习通手动补签。';
+  }
+  return `自动${signType}未返回成功状态（接口返回：${text || '空响应'}），请立即打开手机学习通确认并手动补签！`;
+}
+
+function formatLocationActivityInfo(pptInfo: any): string | null {
+  if (!pptInfo || typeof pptInfo !== 'object') return null;
+  const parts: string[] = [];
+  if (pptInfo.ifopenAddress !== undefined && pptInfo.ifopenAddress !== null) {
+    parts.push(`指定范围=${Number(pptInfo.ifopenAddress) === 1 ? '是' : '否'}`);
+  }
+  if (pptInfo.locationText) {
+    parts.push(`地点=${String(pptInfo.locationText)}`);
+  }
+  if (pptInfo.locationRange !== undefined && pptInfo.locationRange !== null && String(pptInfo.locationRange) !== '') {
+    parts.push(`半径=${pptInfo.locationRange}m`);
+  }
+  if (pptInfo.locationLongitude && pptInfo.locationLatitude) {
+    parts.push(`中心坐标=${pptInfo.locationLongitude},${pptInfo.locationLatitude}`);
+  }
+  return parts.length > 0 ? parts.join(' | ') : null;
 }
 
 function notifyEmail(
@@ -206,6 +261,8 @@ function notifyEmail(
     realname: string;
     status: string | null;
     subject?: string;
+    level?: MailAlertLevel;
+    hint?: string;
     actionUrl?: string;
     actionLabel?: string;
     actionHint?: string;
@@ -216,8 +273,13 @@ function notifyEmail(
     sendEmail({
       ...payload,
       mailing,
+    }).then((ok) => {
+      if (ok) {
+        console.log(blue(`[${formatTime()}] [邮件] 已发送提醒至 ${mailing.to}（${payload.subject || '服务器签到反馈'}）`));
+      } else {
+        console.error(red(`[${formatTime()}] [邮件发送失败] 目标=${mailing.to}（${payload.subject || '服务器签到反馈'}）`));
+      }
     });
-    console.log(blue(`[${formatTime()}] [邮件] 已发送提醒至 ${mailing.to}（${payload.subject || '服务器签到反馈'}）`));
   } catch (err: any) {
     console.error(red(`[${formatTime()}] [邮件异常]`), err?.message || err);
   }
@@ -330,11 +392,12 @@ async function handleActivity(
   if (isSigned(signedStore, activeId)) return signedStore;
 
   try {
-    // 1. 拉取活动详情，区分普通签到与拍照签到（ifphoto）
+    // 1. 拉取活动详情，区分普通签到与拍照签到（ifphoto），并提取位置签到诊断信息
     let otherId = Number(activity.otherId);
     let ifphoto = 0;
+    let pptInfo: any = null;
     try {
-      const pptInfo = await getPPTActiveInfo({ activeId, ...params });
+      pptInfo = await getPPTActiveInfo({ activeId, ...params });
       if (pptInfo) {
         if (pptInfo.otherId !== undefined && pptInfo.otherId !== null) {
           otherId = Number(pptInfo.otherId);
@@ -348,6 +411,12 @@ async function handleActivity(
     const signType = getSignType({ otherId, ifphoto });
     const title = activity.name || '签到活动';
     console.log(green(`[${formatTime()}] 检测到新签到：${title} | activeId=${activeId} | 类型=${signType}`));
+    if (otherId === 4) {
+      const locInfo = formatLocationActivityInfo(pptInfo);
+      if (locInfo) {
+        console.log(blue(`[${formatTime()}] [位置活动详情] ${locInfo}`));
+      }
+    }
 
     // 2. 二维码签到：创建一次性同学代签链接，立刻邮件发给本人转发
     if (otherId === 2) {
@@ -406,11 +475,12 @@ async function handleActivity(
         console.log(blue(`[${formatTime()}] 代签链接: ${taskInfo.url}`));
       }
 
-      const updated = markSigned(signedStore, activeId);
+      const updated = markSigned(signedStore, activeId, { status: 'fallback', result: msg });
       notifyEmail(config.mailing, {
         aid: activeId,
         uid: params._uid,
         realname,
+        level: 'warn',
         subject: `【需同学扫码】${signType}`,
         status: `${title} (${signType}) - ${msg}`,
         actionUrl: taskInfo?.url,
@@ -500,14 +570,12 @@ async function handleActivity(
       }
     }
 
-    // 6. 写入本地 signed.json 去重（保留近 2 小时）并发送邮件提醒
+    // 6. 写入本地 signed.json 去重（保留近 2 小时）并按实际成败分色日志与发邮件
     const safeResult =
       typeof result === 'string' && (result.includes('<html') || result.includes('<!DOCTYPE'))
         ? '[异常]接口返回网页内容，可能登录态已失效'
         : result;
-    const isSucceeded =
-      typeof safeResult === 'string' &&
-      (safeResult.includes('成功') || safeResult.includes('已签到') || safeResult.includes('签到过了'));
+    const isSucceeded = isSignSuccessResult(safeResult);
 
     // 若拍照签到自动失败（例如云盘缺 0.jpg），生成一次性拍照代签链接兜底
     let photoFallbackTask: ReturnType<SignHelperServer['createTask']> | null = null;
@@ -555,14 +623,34 @@ async function handleActivity(
       console.log(blue(`[${formatTime()}] 已生成拍照代签兜底链接: ${photoFallbackTask.url}`));
     }
 
-    const updated = markSigned(signedStore, activeId);
+    const recordStatus = isSucceeded ? 'success' : photoFallbackTask ? 'fallback' : 'failed';
+    const updated = markSigned(signedStore, activeId, { status: recordStatus, result: safeResult });
     failCounts.delete(activeId);
-    console.log(green(`[${formatTime()}] 签到处理完成：activeId=${activeId} | 结果=${safeResult}`));
+
+    if (isSucceeded) {
+      console.log(green(`[${formatTime()}] 签到成功：activeId=${activeId} | 结果=${safeResult}`));
+    } else if (photoFallbackTask) {
+      console.log(yellow(`[${formatTime()}] 自动拍照未成功，已转同学拍照代签：activeId=${activeId} | 结果=${safeResult}`));
+    } else {
+      const diagnosis = diagnoseSignFailure(signType, safeResult);
+      console.log(red(`[${formatTime()}] ✖ 签到失败（请尽快去学习通手动补签！）：activeId=${activeId} | 结果=${safeResult}`));
+      console.log(yellow(`[${formatTime()}] [失败诊断] ${diagnosis}`));
+    }
+
+    const emailSubject = photoFallbackTask ? `【需同学拍照】${signType}` : buildEmailSubject(signType, safeResult);
+    const emailLevel: MailAlertLevel = isSucceeded ? 'success' : photoFallbackTask ? 'warn' : 'error';
+    const locationActivityHint = otherId === 4 ? formatLocationActivityInfo(pptInfo) : null;
+    const emailHint = !isSucceeded && !photoFallbackTask
+      ? `${diagnoseSignFailure(signType, safeResult)}${locationActivityHint ? `（活动要求：${locationActivityHint}）` : ''}`
+      : undefined;
+
     notifyEmail(config.mailing, {
       aid: activeId,
       uid: params._uid,
       realname,
-      subject: photoFallbackTask ? `【需同学拍照】${signType}` : buildEmailSubject(signType, safeResult),
+      level: emailLevel,
+      hint: emailHint,
+      subject: emailSubject,
       status: `${title} (${signType}) - ${safeResult}`,
       actionUrl: photoFallbackTask?.url,
       actionLabel: photoFallbackTask ? '打开拍照代签页' : undefined,
@@ -581,13 +669,15 @@ async function handleActivity(
       err?.message || err
     );
     if (count >= MAX_SIGN_RETRY) {
-      const updated = markSigned(signedStore, activeId);
       const errMsg = `[异常]连续重试 ${MAX_SIGN_RETRY} 次仍失败: ${err?.message || err}`;
+      const updated = markSigned(signedStore, activeId, { status: 'failed', result: errMsg });
       console.error(red(`[${formatTime()}] activeId=${activeId} 已达最大重试次数，后续轮询将跳过`));
       notifyEmail(config.mailing, {
         aid: activeId,
         uid: params._uid,
         realname,
+        level: 'error',
+        hint: '连续多次自动签到发生网络或接口异常，请立即打开手机学习通确认并手动补签！',
         subject: `【签到异常】${activity.name || '签到活动'}`,
         status: `${activity.name || '签到活动'} - ${errMsg}`,
       });
@@ -704,8 +794,9 @@ process.on('SIGINT', () => {
     console.log(yellow(`[代签服务] 启动失败（端口 ${helperServer.getPort()} 可能被占用），轮询仍将继续运行`));
   }
 
-  // 6. 输出运行摘要
-  const presetCount = Array.isArray(config.monitor?.presetAddress) ? config.monitor.presetAddress.length : 0;
+  // 6. 输出运行摘要并自检预设位置坐标格式
+  const presetAddresses = Array.isArray(config.monitor?.presetAddress) ? config.monitor.presetAddress : [];
+  const presetCount = presetAddresses.length;
   const delaySeconds = Number(config.monitor?.delay) || 0;
   const cachedSignedCount = Object.keys(signedStore).length;
   console.log(
@@ -717,6 +808,22 @@ process.on('SIGINT', () => {
       } | 已签缓存(2h内): ${cachedSignedCount}条`
     )
   );
+  presetAddresses.forEach((item, idx) => {
+    const warn = validateLocationCoords(item);
+    if (warn) {
+      console.log(yellow(`[坐标自检警告] 预设位置#${idx + 1} (${item?.address || '未填地址'}): ${warn}`));
+    }
+  });
+  if (presetCount === 0 && config.monitor?.lon !== undefined && config.monitor?.lat !== undefined) {
+    const warn = validateLocationCoords({
+      lon: String(config.monitor.lon),
+      lat: String(config.monitor.lat),
+      address: String(config.monitor.address || ''),
+    });
+    if (warn) {
+      console.log(yellow(`[坐标自检警告] 单点位置配置: ${warn}`));
+    }
+  }
   console.log(green(`[${formatTime()}] 定时轮询自动签到已启动，按 Ctrl+C 可随时退出...\n`));
 
   const failCounts = new Map<string, number>();
