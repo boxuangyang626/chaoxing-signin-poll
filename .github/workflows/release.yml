@@ -1,0 +1,195 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布版本号标签（例如 v5.0.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Portable Package & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 7.28.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build project
+        run: pnpm build
+
+      - name: Run full simulation tests
+        run: pnpm test-sim
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if (-not $tag) { throw "Release tag cannot be empty." }
+          if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "asset=chaoxing-signin-poll-$tag-portable.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Assemble standalone portable bundle
+        shell: pwsh
+        run: |
+          $bundleDir = Join-Path $env:RUNNER_TEMP "release-bundle"
+          if (Test-Path $bundleDir) { Remove-Item $bundleDir -Recurse -Force }
+
+          # 导出 server 生产依赖（扁平无 workspace 软链，跨机可直接运行）
+          pnpm --filter server --prod deploy $bundleDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 拷贝完整编译产物 build/（覆盖确保包含 assets、websdk 等）
+          $destBuild = Join-Path $bundleDir "build"
+          if (Test-Path $destBuild) { Remove-Item $destBuild -Recurse -Force }
+          Copy-Item -Path "apps\server\build" -Destination $destBuild -Recurse -Force
+
+          # 强制净化配置目录：仅保留空 storage.json 模板，杜绝任何运行时缓存混入
+          $cfgDir = Join-Path $destBuild "configs"
+          New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
+          Get-ChildItem -Path $cfgDir -File | Remove-Item -Force
+          '{"users":[]}' | Set-Content -Path (Join-Path $cfgDir "storage.json") -Encoding UTF8 -NoNewline
+
+          # 移除无需随包分发的源码目录（缩小体积）
+          foreach ($unused in @("src", "types", "tsconfig.json")) {
+            $p = Join-Path $bundleDir $unused
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+          }
+
+          # 附带文档与许可证
+          Copy-Item -Path "README.md" -Destination $bundleDir -Force
+          if (Test-Path "LICENSE") { Copy-Item -Path "LICENSE" -Destination $bundleDir -Force }
+
+          # 生成免 pnpm 的小白一键启动脚本（仅需系统已安装 Node.js >= 18）
+          @'
+          @echo off
+          chcp 65001 >nul
+          title 超星学习通定时轮询自动签到
+          cd /d "%~dp0"
+          where node >nul 2>nul
+          if errorlevel 1 (
+            echo [错误] 未检测到 Node.js，请先前往 https://nodejs.org/ 安装 Node.js ^(建议 18 或更高版本^)。
+            pause
+            exit /b 1
+          )
+          echo 正在启动超星学习通定时轮询自动签到...
+          node ".\build\poll.js"
+          echo.
+          echo 程序已退出，按任意键关闭窗口...
+          pause >nul
+          '@ | Set-Content -Path (Join-Path $bundleDir "启动自动签到.bat") -Encoding UTF8
+
+          @'
+          @echo off
+          chcp 65001 >nul
+          title 测试邮件推送
+          cd /d "%~dp0"
+          where node >nul 2>nul
+          if errorlevel 1 (
+            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(18+^)。
+            pause
+            exit /b 1
+          )
+          node ".\build\test-mail.js"
+          pause >nul
+          '@ | Set-Content -Path (Join-Path $bundleDir "测试邮件推送.bat") -Encoding UTF8
+
+          @'
+          @echo off
+          chcp 65001 >nul
+          title 本地全场景模拟自检
+          cd /d "%~dp0"
+          where node >nul 2>nul
+          if errorlevel 1 (
+            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(18+^)。
+            pause
+            exit /b 1
+          )
+          node ".\build\test-sim.js"
+          pause >nul
+          '@ | Set-Content -Path (Join-Path $bundleDir "本地全场景自检.bat") -Encoding UTF8
+
+          @'
+          超星学习通定时轮询自动签到 · 便携免编译版
+          ========================================
+
+          【使用前准备】
+          1. 安装 Node.js（版本 >= 18，官网 https://nodejs.org/），无需安装 pnpm 或 Git。
+          2. （可选）如需使用同学手机远程扫码 / 拍照 / 填签到码代签，安装免费版 cpolar 并绑定 authtoken。
+
+          【启动步骤】
+          1. 日常挂机前请先关闭海外代理/节点（直连国内网络）。
+          2. 双击「启动自动签到.bat」，首次运行按提示输入学习通手机号、密码、位置预设与邮箱提醒。
+          3. 后续启动直接回车复用本地缓存即可；你的账号信息只保存在本机 build\configs\storage.json。
+
+          【辅助脚本】
+          - 「测试邮件推送.bat」：验证 QQ 邮箱 SMTP 授权码与提醒模板。
+          - 「本地全场景自检.bat」：本地离线模拟全部签到流程（不发真实签到）。
+          '@ | Set-Content -Path (Join-Path $bundleDir "使用说明.txt") -Encoding UTF8
+
+      - name: Pack & smoke-test standalone bundle
+        shell: pwsh
+        run: |
+          $bundleDir = Join-Path $env:RUNNER_TEMP "release-bundle"
+          $assetName = "${{ steps.meta.outputs.asset }}"
+          $zipPath = Join-Path $PWD $assetName
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          # 解压到干净目录，模拟真实用户不装 pnpm 直接 node 运行
+          $verifyDir = Join-Path $env:RUNNER_TEMP "verify-unzip"
+          if (Test-Path $verifyDir) { Remove-Item $verifyDir -Recurse -Force }
+          Expand-Archive -Path $zipPath -DestinationPath $verifyDir -Force
+          Push-Location $verifyDir
+          node ".\build\test-sim.js"
+          $testCode = $LASTEXITCODE
+          Pop-Location
+          if ($testCode -ne 0) { exit $testCode }
+
+          # 生成 SHA256 校验文件
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $assetName" | Set-Content -Path (Join-Path $PWD "SHA256SUMS.txt") -Encoding ASCII
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Chaoxing Signin Poll ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: |
+            ${{ steps.meta.outputs.asset }}
+            SHA256SUMS.txt
+          body: |
+            ### 便携免编译版（推荐 Windows 用户）
+            1. 下载下方附件 **`${{ steps.meta.outputs.asset }}`** 并解压；
+            2. 确认电脑已安装 [Node.js](https://nodejs.org/)（`>= 18`，无需安装 `pnpm` 或 `Git`）；
+            3. 双击 **`启动自动签到.bat`** 按提示登录配置即可使用。
+
+            > 源码开发者也可直接 `git clone` 后运行 `pnpm install && pnpm build && pnpm poll`。
