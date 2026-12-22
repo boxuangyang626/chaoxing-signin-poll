@@ -3,6 +3,7 @@ import {
   buildLocationDataJson,
   jitterLocation,
 } from '../utils/chaoxingProtocol';
+import { FaceSignContext } from '../utils/faceHelper';
 import { delay } from '../utils/helper';
 import { cookieSerialize, request } from '../utils/request';
 import { executeSignSubmit } from '../utils/signEngine';
@@ -28,6 +29,7 @@ type CommonLocationExtras = {
   courseId?: string;
   classId?: string;
   activityCenter?: ActivityCenterLocation | null;
+  faceContext?: FaceSignContext | null;
   disableJitter?: boolean;
 };
 type CookieWithAddressItemArgs = BasicCookie & AddressItem & CommonLocationExtras;
@@ -165,10 +167,11 @@ async function submitSingleLocationPoint(params: {
   courseId?: string;
   classId?: string;
   cookies: BasicCookie & { fid?: string };
+  faceContext?: FaceSignContext | null;
   tightened: boolean;
   disableJitter: boolean;
 }) {
-  const { point, name, activeId, fid, courseId, classId, cookies, tightened, disableJitter } = params;
+  const { point, name, activeId, fid, courseId, classId, cookies, faceContext, tightened, disableJitter } = params;
   const jittered = jitterLocation(
     { lat: point.lat, lon: point.lon, address: point.address },
     { tightened, disableJitter }
@@ -203,6 +206,7 @@ async function submitSingleLocationPoint(params: {
     courseId,
     classId,
     formFields,
+    faceContext,
   });
 
   return { submitRes, latStr, lonStr };
@@ -216,6 +220,7 @@ export const LocationSign: LocationSignType = async (args): Promise<string> => {
     courseId,
     classId,
     activityCenter,
+    faceContext,
     disableJitter = false,
   } = args;
 
@@ -259,6 +264,7 @@ export const LocationSign: LocationSignType = async (args): Promise<string> => {
       courseId,
       classId,
       cookies,
+      faceContext,
       tightened: false,
       disableJitter,
     });
@@ -278,6 +284,7 @@ export const LocationSign: LocationSignType = async (args): Promise<string> => {
         courseId,
         classId,
         cookies,
+        faceContext,
         tightened: true,
         disableJitter: false,
       });

@@ -5,6 +5,13 @@ import path from 'path';
 import { CHAT_GROUP, PANCHAOXING, PANLIST, PANUPLOAD } from '../configs/api';
 import { cookieSerialize, request } from '../utils/request';
 import { executeSignSubmit } from '../utils/signEngine';
+export {
+  downloadFaceImageByObjectId,
+  FaceSignContext,
+  getUserProfileFaceObjectId,
+  mutateImageForAntiDuplication,
+  resolveFaceImageForSign,
+} from '../utils/faceHelper';
 
 export const PhotoSign = async (
   args: BasicCookie & {

@@ -35,6 +35,14 @@ export const CHECK_FACE_RESULT = {
   URL: 'https://mobilelearn.chaoxing.com/pptSign/check-face-result',
   METHOD: 'GET',
 };
+export const FACE_PROFILE_PHOTO = {
+  URL: 'https://mobilelearn.chaoxing.com/v2/apis/sign/collectionfilephotoEnc',
+  METHOD: 'GET',
+};
+export const CLOUD_SHARED_IMAGE = {
+  URL_TEMPLATE: 'https://p.cldisk.com/star4/%s/origin.jpg',
+  METHOD: 'GET',
+};
 export const ANALYSIS = {
   URL: 'https://mobilelearn.chaoxing.com/pptSign/analysis',
   METHOD: 'GET',

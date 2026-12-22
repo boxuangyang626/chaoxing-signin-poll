@@ -21,6 +21,7 @@ export interface RequestOptions {
   responseType?: 'text' | 'buffer';
   userKey?: string;
   disableSignRoute?: boolean;
+  disableCookieJar?: boolean;
 }
 
 export interface ResponseType {
@@ -30,12 +31,228 @@ export interface ResponseType {
   routedVia?: string;
 }
 
+interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  hostOnly: boolean;
+  path: string;
+  expiresAt: number; // Infinity 表示会话 Cookie
+}
+
+// 按账号隔离的内存 CookieJar（复刻 ChaoxingHttpCookieJar.kt 域名归一化行为）
+const accountCookieJars = new Map<string, Map<string, StoredCookie>>();
+
+function canonicalCookieHost(hostname: string): string {
+  const lower = hostname.toLowerCase();
+  return lower === SIGN_HOSTS.DATA_XXT ? SIGN_HOSTS.ORIGIN : lower;
+}
+
+function cookieMatchesHost(cookie: StoredCookie, reqHost: string): boolean {
+  const host = canonicalCookieHost(reqHost);
+  if (cookie.hostOnly) {
+    return host === cookie.domain;
+  }
+  return host === cookie.domain || host.endsWith(`.${cookie.domain}`);
+}
+
+function cookieMatchesPath(cookie: StoredCookie, reqPath: string): boolean {
+  if (!cookie.path || cookie.path === '/') return true;
+  return reqPath === cookie.path || reqPath.startsWith(cookie.path.endsWith('/') ? cookie.path : `${cookie.path}/`);
+}
+
+function parseSetCookieHeader(rawHeader: string, reqHost: string): StoredCookie | null {
+  const parts = String(rawHeader || '')
+    .split(';')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+
+  const eqIdx = parts[0].indexOf('=');
+  if (eqIdx <= 0) return null;
+  const name = parts[0].slice(0, eqIdx).trim();
+  const value = parts[0].slice(eqIdx + 1).trim();
+  if (!name) return null;
+
+  let domain = canonicalCookieHost(reqHost);
+  let hostOnly = true;
+  let cookiePath = '/';
+  let expiresAt = Number.POSITIVE_INFINITY;
+
+  for (let i = 1; i < parts.length; i++) {
+    const seg = parts[i];
+    const attrEq = seg.indexOf('=');
+    const attrName = (attrEq >= 0 ? seg.slice(0, attrEq) : seg).trim().toLowerCase();
+    const attrVal = attrEq >= 0 ? seg.slice(attrEq + 1).trim() : '';
+
+    if (attrName === 'domain' && attrVal) {
+      const normalized = attrVal.replace(/^\.+/, '').toLowerCase();
+      if (normalized) {
+        domain = canonicalCookieHost(normalized);
+        hostOnly = false;
+      }
+    } else if (attrName === 'path' && attrVal) {
+      cookiePath = attrVal;
+    } else if (attrName === 'max-age' && attrVal !== '') {
+      const sec = Number(attrVal);
+      if (Number.isFinite(sec)) {
+        expiresAt = sec <= 0 ? 0 : Date.now() + sec * 1000;
+      }
+    } else if (attrName === 'expires' && attrVal) {
+      const ts = Date.parse(attrVal);
+      if (Number.isFinite(ts)) {
+        expiresAt = ts;
+      }
+    }
+  }
+
+  return {
+    name,
+    value,
+    domain,
+    hostOnly,
+    path: cookiePath,
+    expiresAt,
+  };
+}
+
+function saveResponseCookies(
+  userKey: string,
+  reqHost: string,
+  setCookieHeaders: string | string[] | undefined
+): void {
+  if (!setCookieHeaders) return;
+  const list = Array.isArray(setCookieHeaders) ? setCookieHeaders : [setCookieHeaders];
+  if (list.length === 0) return;
+
+  let jar = accountCookieJars.get(userKey);
+  if (!jar) {
+    jar = new Map<string, StoredCookie>();
+    accountCookieJars.set(userKey, jar);
+  }
+
+  const now = Date.now();
+  for (const raw of list) {
+    const parsed = parseSetCookieHeader(raw, reqHost);
+    if (!parsed) continue;
+    const storageKey = `${parsed.domain}|${parsed.path}|${parsed.name}`;
+    if (parsed.expiresAt <= now) {
+      jar.delete(storageKey);
+    } else {
+      jar.set(storageKey, parsed);
+    }
+  }
+}
+
+function parseCookieStringToMap(cookieHeader: string): Map<string, string> {
+  const result = new Map<string, string>();
+  const parts = String(cookieHeader || '').split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1).trim();
+    if (k && v !== 'undefined' && v !== 'null') {
+      result.set(k, v);
+    }
+  }
+  return result;
+}
+
+function mergeCookiesWithJar(
+  userKey: string,
+  targetUrl: URL,
+  existingCookieHeader?: string
+): string | undefined {
+  const merged = parseCookieStringToMap(existingCookieHeader || '');
+  const jar = accountCookieJars.get(userKey);
+  if (jar && jar.size > 0) {
+    const now = Date.now();
+    const reqHost = canonicalCookieHost(targetUrl.hostname);
+    const reqPath = targetUrl.pathname || '/';
+    const matched: StoredCookie[] = [];
+
+    for (const [storageKey, cookie] of jar.entries()) {
+      if (cookie.expiresAt <= now) {
+        jar.delete(storageKey);
+        continue;
+      }
+      if (cookieMatchesHost(cookie, reqHost) && cookieMatchesPath(cookie, reqPath)) {
+        matched.push(cookie);
+      }
+    }
+
+    // 域级 Cookie 先写，主机专属 Cookie 后写覆盖
+    matched.sort((a, b) => Number(a.hostOnly) - Number(b.hostOnly));
+    for (const cookie of matched) {
+      merged.set(cookie.name, cookie.value);
+    }
+  }
+
+  if (merged.size === 0) return existingCookieHeader;
+  return Array.from(merged.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ')
+    .concat(';');
+}
+
+export function clearAccountCookieJar(userKey?: string): void {
+  if (userKey) {
+    accountCookieJars.delete(userKey);
+  } else {
+    accountCookieJars.clear();
+  }
+}
+
+export function getAccountCookieJarSnapshot(userKey = 'default'): Record<string, string> {
+  const jar = accountCookieJars.get(userKey);
+  const out: Record<string, string> = {};
+  if (!jar) return out;
+  const now = Date.now();
+  for (const cookie of jar.values()) {
+    if (cookie.expiresAt > now) {
+      out[cookie.name] = cookie.value;
+    }
+  }
+  return out;
+}
+
 function hasHeaderCaseInsensitive(
   headers: Record<string, any>,
   targetName: string
 ): boolean {
   const lower = targetName.toLowerCase();
   return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, any>,
+  targetName: string
+): string | undefined {
+  const lower = targetName.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lower) {
+      const val = headers[k];
+      return Array.isArray(val) ? val.join('; ') : val !== undefined ? String(val) : undefined;
+    }
+  }
+  return undefined;
+}
+
+function setHeaderCaseInsensitive(
+  headers: Record<string, any>,
+  targetName: string,
+  value: string
+): void {
+  const lower = targetName.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lower) {
+      delete headers[k];
+    }
+  }
+  headers[targetName] = value;
 }
 
 function removeHeaderCaseInsensitive(
@@ -172,9 +389,10 @@ function sendSingleRequest(
 /**
  * 统一 HTTP/HTTPS 请求引擎：
  * 1. 自动注入带官方 schild 签名的学习通 Android User-Agent
- * 2. 发往 mobilelearn.chaoxing.com 的请求自动域前置到 data-xxt.aichaoxing.com（带 Host: mobilelearn.chaoxing.com），
- *    遇网络错误或 404 时无缝回落直连原域名
- * 3. 支持文本与二进制 Buffer 两种响应模式
+ * 2. 按账号隔离的动态内存 CookieJar（归一化 data-xxt.aichaoxing.com 与 mobilelearn.chaoxing.com），
+ *    自动保存 Set-Cookie 并透传到后续 stuSignajax 与验证码请求
+ * 3. 发往 mobilelearn.chaoxing.com 的请求自动域前置到 data-xxt.aichaoxing.com，异常或 404 自动回落原域名
+ * 4. 支持文本与二进制 Buffer 两种响应模式
  */
 const request = async (
   url: string,
@@ -184,6 +402,7 @@ const request = async (
   const method = String(options.method || 'GET').toUpperCase();
   const timeout = options.timeout ?? 15000;
   const responseType = options.responseType || 'text';
+  const userKey = String(options.userKey || 'default');
   const parsedUrl = new URL(url);
 
   const baseHeaders: Record<string, any> = { ...(options.headers || {}) };
@@ -191,8 +410,17 @@ const request = async (
     (isChaoxingDomain(parsedUrl.hostname) || isLocalhost(parsedUrl.hostname)) &&
     !hasHeaderCaseInsensitive(baseHeaders, 'User-Agent')
   ) {
-    const profile = getOrCreateDeviceProfile(options.userKey || 'default');
+    const profile = getOrCreateDeviceProfile(userKey);
     baseHeaders['User-Agent'] = buildChaoxingUserAgent(profile);
+  }
+
+  // 自动合并内存 CookieJar
+  if (!options.disableCookieJar) {
+    const existingCookie = getHeaderCaseInsensitive(baseHeaders, 'Cookie');
+    const mergedCookie = mergeCookiesWithJar(userKey, parsedUrl, existingCookie);
+    if (mergedCookie) {
+      setHeaderCaseInsensitive(baseHeaders, 'Cookie', mergedCookie);
+    }
   }
 
   // 复刻 ChaoxingSignRoute：仅针对 HTTPS 的 mobilelearn.chaoxing.com 启用 data-xxt 域前置
@@ -221,6 +449,9 @@ const request = async (
         payload
       );
       if (routedRes.statusCode !== 404) {
+        if (!options.disableCookieJar) {
+          saveResponseCookies(userKey, parsedUrl.hostname, routedRes.headers['set-cookie']);
+        }
         return routedRes;
       }
     } catch {
@@ -233,7 +464,7 @@ const request = async (
     removeHeaderCaseInsensitive(directHeaders, 'Host');
   }
 
-  return sendSingleRequest(
+  const directRes = await sendSingleRequest(
     parsedUrl,
     {
       method,
@@ -245,6 +476,10 @@ const request = async (
     },
     payload
   );
+  if (!options.disableCookieJar) {
+    saveResponseCookies(userKey, parsedUrl.hostname, directRes.headers['set-cookie']);
+  }
+  return directRes;
 };
 
 const cookieSerialize = (args: Record<string, any> = {}): string => {

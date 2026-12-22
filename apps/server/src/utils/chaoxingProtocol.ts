@@ -190,7 +190,14 @@ export function encryptLoginFieldAES(plainText: string, key = CHAOXING_LOGIN_AES
   return encrypted.toString('base64');
 }
 
+let testPublicKeyPemOverride: string | null = null;
+
+export function setDeviceInfoPublicKeyPemForTest(pem: string | null): void {
+  testPublicKeyPemOverride = pem;
+}
+
 function getDeviceInfoPublicKeyPem(): string {
+  if (testPublicKeyPemOverride) return testPublicKeyPemOverride;
   const lines =
     CHAOXING_DEVICE_INFO_PUBLIC_KEY_B64.match(/.{1,64}/g)?.join('\n') ||
     CHAOXING_DEVICE_INFO_PUBLIC_KEY_B64;

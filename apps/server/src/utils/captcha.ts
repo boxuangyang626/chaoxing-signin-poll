@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import zlib from 'zlib';
 import { CAPTCHA_CONF, CAPTCHA_IMAGE, CAPTCHA_RESULT } from '../configs/api';
 import { md5Hex } from './chaoxingProtocol';
@@ -7,6 +9,17 @@ import { request } from './request';
 export const CHAOXING_SLIDE_CAPTCHA_ID = 'Qt9FIw9o4pwRjOyqM6yizZBh682qN2TU';
 export const CHAOXING_CAPTCHA_VERSION = '1.1.20';
 const FALLBACK_EDGE_OFFSET = 4;
+
+// 对齐 ChaoxingCaptchaPredictor.kt 的可选 ONNX 推理常量
+const ONNX_MODEL_INPUT_SIZE = 640;
+const ONNX_SCORE_THRESHOLD = 0.25;
+const ONNX_NMS_IOU_THRESHOLD = 0.45;
+const ONNX_EDGE_OFFSET = 4;
+
+const DEFAULT_ONNX_MODEL_PATH =
+  path.basename(path.resolve(__dirname, '..')) === 'build'
+    ? path.resolve(__dirname, '../configs/captcha.ort')
+    : path.resolve(__dirname, '../../build/configs/captcha.ort');
 
 export interface ChaoxingCaptchaData {
   captchaId: string;
@@ -24,10 +37,70 @@ export type CustomCaptchaSolver = (
   context: { referer: string; cookieHeader: string; userKey?: string }
 ) => Promise<number | null>;
 
+interface OptionalOnnxRuntimeLike {
+  Tensor: new (type: string, data: Float32Array, dims: number[]) => any;
+  InferenceSession: {
+    create(pathOrBuffer: string | Buffer): Promise<{
+      run(feeds: Record<string, any>): Promise<Record<string, { data: Float32Array | number[]; dims?: number[] }>>;
+    }>;
+  };
+}
+
 let registeredCustomSolver: CustomCaptchaSolver | null = null;
+let cachedOnnxSession: any | null = null;
+let cachedOnnxOrt: OptionalOnnxRuntimeLike | null = null;
+let onnxProbeAttempted = false;
+let onnxTestOverride: {
+  ortLoader?: () => OptionalOnnxRuntimeLike | null;
+  modelPath?: string;
+} | null = null;
 
 export function setCustomCaptchaSolver(solver: CustomCaptchaSolver | null): void {
   registeredCustomSolver = solver;
+}
+
+export function setOnnxAcceleratorOverridesForTest(
+  override: { ortLoader?: () => OptionalOnnxRuntimeLike | null; modelPath?: string } | null
+): void {
+  onnxTestOverride = override;
+  cachedOnnxSession = null;
+  cachedOnnxOrt = null;
+  onnxProbeAttempted = false;
+}
+
+function tryLoadOptionalOnnxRuntime(): OptionalOnnxRuntimeLike | null {
+  if (onnxTestOverride?.ortLoader) {
+    return onnxTestOverride.ortLoader();
+  }
+  try {
+    // 动态加载，避免未安装 onnxruntime-node 时阻塞 TypeScript 编译与运行
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const dynamicRequire = Function('m', 'return require(m)') as (m: string) => any;
+    const mod = dynamicRequire('onnxruntime-node');
+    if (mod?.InferenceSession && mod?.Tensor) {
+      return mod as OptionalOnnxRuntimeLike;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function getOnnxAcceleratorStatus(): {
+  modelPath: string;
+  modelExists: boolean;
+  runtimeAvailable: boolean;
+  ready: boolean;
+} {
+  const modelPath = onnxTestOverride?.modelPath || DEFAULT_ONNX_MODEL_PATH;
+  const modelExists = fs.existsSync(modelPath);
+  const runtimeAvailable = Boolean(tryLoadOptionalOnnxRuntime());
+  return {
+    modelPath,
+    modelExists,
+    runtimeAvailable,
+    ready: modelExists && runtimeAvailable,
+  };
 }
 
 export function parseJsonpResponse(raw: string): any {
@@ -166,6 +239,7 @@ export interface DecodedGrayImage {
   width: number;
   height: number;
   gray: Uint8Array;
+  rgb?: Uint8Array; // 可选 RGB 三通道（供 ONNX 640x640 预处理使用）
   alpha?: Uint8Array;
 }
 
@@ -252,22 +326,34 @@ export function decodePngToGrayAndAlpha(buf: Buffer): DecodedGrayImage | null {
 
   const pixelCount = width * height;
   const gray = new Uint8Array(pixelCount);
+  const rgb = new Uint8Array(pixelCount * 3);
   const alpha = channels === 2 || channels === 4 ? new Uint8Array(pixelCount) : undefined;
   for (let i = 0; i < pixelCount; i++) {
     const p = i * channels;
+    let r = 0;
+    let g = 0;
+    let b = 0;
     if (channels === 1) {
-      gray[i] = recon[p];
+      r = g = b = recon[p];
     } else if (channels === 2) {
-      gray[i] = recon[p];
+      r = g = b = recon[p];
       alpha![i] = recon[p + 1];
     } else if (channels === 3) {
-      gray[i] = Math.round(0.299 * recon[p] + 0.587 * recon[p + 1] + 0.114 * recon[p + 2]);
+      r = recon[p];
+      g = recon[p + 1];
+      b = recon[p + 2];
     } else {
-      gray[i] = Math.round(0.299 * recon[p] + 0.587 * recon[p + 1] + 0.114 * recon[p + 2]);
+      r = recon[p];
+      g = recon[p + 1];
+      b = recon[p + 2];
       alpha![i] = recon[p + 3];
     }
+    gray[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+    rgb[i * 3] = r;
+    rgb[i * 3 + 1] = g;
+    rgb[i * 3 + 2] = b;
   }
-  return { width, height, gray, alpha };
+  return { width, height, gray, rgb, alpha };
 }
 
 const ZIGZAG_ORDER = [
@@ -417,7 +503,6 @@ export function decodeBaselineJpegToGray(buf: Buffer): DecodedGrayImage | null {
           components.push({ id, h, v, qt, dc: 0, ac: 0 });
         }
       } else if (marker === 0xc2) {
-        // Progressive JPEG 暂不支持
         return null;
       } else if (marker === 0xc4) {
         while (p < segEnd) {
@@ -561,7 +646,12 @@ export function decodeBaselineJpegToGray(buf: Buffer): DecodedGrayImage | null {
       for (let mx = 0; mx < mcusX; mx++) {
         if (restartInterval > 0 && mcuCounter > 0 && mcuCounter % restartInterval === 0) {
           bitCount = 0;
-          if (byteOffset + 1 < buf.length && buf[byteOffset] === 0xff && buf[byteOffset + 1] >= 0xd0 && buf[byteOffset + 1] <= 0xd7) {
+          if (
+            byteOffset + 1 < buf.length &&
+            buf[byteOffset] === 0xff &&
+            buf[byteOffset + 1] >= 0xd0 &&
+            buf[byteOffset + 1] <= 0xd7
+          ) {
             byteOffset += 2;
           }
           prevDc.fill(0);
@@ -596,6 +686,141 @@ export function decodeImageToGrayAndAlpha(buf: Buffer): DecodedGrayImage | null 
     return decodeBaselineJpegToGray(buf);
   }
   return null;
+}
+
+// ---------------- 可选 ONNX（captcha.ort 640x640 + NMS）高精加速插口 ----------------
+
+interface SliderGapBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  score: number;
+}
+
+function boxIou(a: SliderGapBox, b: SliderGapBox): number {
+  const ix = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const iy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  if (ix <= 0 || iy <= 0) return 0;
+  const inter = ix * iy;
+  const union = a.width * a.height + b.width * b.height - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+/**
+ * 复刻 ChaoxingCaptchaPredictor.kt 的 YOLOv8 输出后处理：
+ * 输入形状 [1, 5, N]（平铺为 5*N：cx, cy, w, h, score），执行阈值过滤 + NMS，换算原图 X 偏移并减 EDGE_OFFSET=4
+ */
+export function runYoloSliderPostprocess(
+  flatOutput: Float32Array | number[],
+  numBoxes: number,
+  paddedLength: number
+): number | null {
+  if (numBoxes <= 0 || flatOutput.length < numBoxes * 5) return null;
+  const candidates: SliderGapBox[] = [];
+  for (let i = 0; i < numBoxes; i++) {
+    const score = Number(flatOutput[4 * numBoxes + i]);
+    if (score < ONNX_SCORE_THRESHOLD) continue;
+    const cx = Number(flatOutput[i]);
+    const cy = Number(flatOutput[numBoxes + i]);
+    const w = Number(flatOutput[2 * numBoxes + i]);
+    const h = Number(flatOutput[3 * numBoxes + i]);
+    candidates.push({
+      x: cx - w / 2,
+      y: cy - h / 2,
+      width: w,
+      height: h,
+      score,
+    });
+  }
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => b.score - a.score);
+  const kept: SliderGapBox[] = [];
+  while (candidates.length > 0) {
+    const current = candidates.shift()!;
+    kept.push(current);
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (boxIou(current, candidates[i]) > ONNX_NMS_IOU_THRESHOLD) {
+        candidates.splice(i, 1);
+      }
+    }
+  }
+
+  const best = kept[0];
+  if (!best) return null;
+  return Math.max(0, Math.floor((best.x * paddedLength) / ONNX_MODEL_INPUT_SIZE - ONNX_EDGE_OFFSET + 0.5));
+}
+
+function buildOnnxNchwTensorData(img: DecodedGrayImage): { data: Float32Array; paddedLength: number } {
+  const paddedLength = Math.max(img.width, img.height);
+  const size = ONNX_MODEL_INPUT_SIZE;
+  const planeSize = size * size;
+  const inputData = new Float32Array(planeSize * 3);
+
+  for (let dstY = 0; dstY < size; dstY++) {
+    const srcY = Math.floor((dstY * paddedLength) / size);
+    const inY = srcY >= 0 && srcY < img.height;
+    for (let dstX = 0; dstX < size; dstX++) {
+      const srcX = Math.floor((dstX * paddedLength) / size);
+      const outIdx = dstY * size + dstX;
+      if (inY && srcX >= 0 && srcX < img.width) {
+        const pxIdx = srcY * img.width + srcX;
+        if (img.rgb) {
+          inputData[outIdx] = img.rgb[pxIdx * 3] / 255;
+          inputData[planeSize + outIdx] = img.rgb[pxIdx * 3 + 1] / 255;
+          inputData[planeSize * 2 + outIdx] = img.rgb[pxIdx * 3 + 2] / 255;
+        } else {
+          const g = img.gray[pxIdx] / 255;
+          inputData[outIdx] = g;
+          inputData[planeSize + outIdx] = g;
+          inputData[planeSize * 2 + outIdx] = g;
+        }
+      }
+    }
+  }
+  return { data: inputData, paddedLength };
+}
+
+/**
+ * 可选 ONNX 高精加速预测器：
+ * 仅当同时检测到已安装 onnxruntime-node 与存在 build/configs/captcha.ort 时自动启用；
+ * 否则静默返回 null 并交由零依赖纯 TS 算法处理。
+ */
+export async function tryPredictSliderXOffsetWithOnnx(shadeBuf: Buffer): Promise<number | null> {
+  const modelPath = onnxTestOverride?.modelPath || DEFAULT_ONNX_MODEL_PATH;
+  if (!onnxProbeAttempted) {
+    onnxProbeAttempted = true;
+    const ort = tryLoadOptionalOnnxRuntime();
+    if (ort && fs.existsSync(modelPath)) {
+      try {
+        cachedOnnxSession = await ort.InferenceSession.create(modelPath);
+        cachedOnnxOrt = ort;
+        console.log(`[验证码] 已自动加载 ONNX 高精滑块模型 (${path.basename(modelPath)})`);
+      } catch {
+        cachedOnnxSession = null;
+        cachedOnnxOrt = null;
+      }
+    }
+  }
+  if (!cachedOnnxSession || !cachedOnnxOrt) return null;
+
+  const decoded = decodeImageToGrayAndAlpha(shadeBuf);
+  if (!decoded) return null;
+
+  try {
+    const { data, paddedLength } = buildOnnxNchwTensorData(decoded);
+    const tensor = new cachedOnnxOrt.Tensor('float32', data, [1, 3, ONNX_MODEL_INPUT_SIZE, ONNX_MODEL_INPUT_SIZE]);
+    const results = await cachedOnnxSession.run({ images: tensor });
+    const firstKey = Object.keys(results)[0];
+    if (!firstKey) return null;
+    const out = results[firstKey];
+    const dims = Array.isArray(out.dims) ? out.dims : [];
+    const numBoxes = dims.length >= 3 ? Number(dims[2]) : Math.floor((out.data?.length || 0) / 5);
+    return runYoloSliderPostprocess(out.data, numBoxes, paddedLength);
+  } catch {
+    return null;
+  }
 }
 
 function computeEdgeMap(img: DecodedGrayImage): Float32Array {
@@ -671,7 +896,6 @@ export function predictSliderXOffset(shadeBuf: Buffer, cutoutBuf?: Buffer | null
           let bestX = -1;
           let bestScore = -Infinity;
 
-          // 全局平均亮度，辅助区分暗阴影缺口
           let bgMean = 0;
           let bgSamples = 0;
           for (let y = minY; y <= Math.min(maxY, shade.height - 1); y += 2) {
@@ -725,7 +949,6 @@ export function predictSliderXOffset(shadeBuf: Buffer, cutoutBuf?: Buffer | null
     }
   }
 
-  // 兜底：无 cutout 图时，按竖直双强边界（典型滑块宽 44~60px）扫描底图
   const colEnergy = new Float32Array(shade.width);
   const yStart = Math.floor(shade.height * 0.12);
   const yEnd = Math.floor(shade.height * 0.88);
@@ -782,21 +1005,25 @@ export async function solveChaoxingSlideCaptcha(params: {
           userKey: params.userKey,
           disableSignRoute: true,
         });
-        let cutoutBuf: Buffer | null = null;
-        if (dataEntity.cutoutImage) {
-          const cutoutRes = await request(dataEntity.cutoutImage, {
-            method: 'GET',
-            responseType: 'buffer',
-            headers: { Referer: params.referer },
-            userKey: params.userKey,
-            disableSignRoute: true,
-          });
-          if (Buffer.isBuffer(cutoutRes.data)) {
-            cutoutBuf = cutoutRes.data;
-          }
-        }
         if (Buffer.isBuffer(shadeRes.data)) {
-          predictedX = predictSliderXOffset(shadeRes.data, cutoutBuf);
+          // 优先探测可选 ONNX 高精加速模型，未安装/无模型时静默回落纯 TS 轮廓匹配
+          predictedX = await tryPredictSliderXOffsetWithOnnx(shadeRes.data);
+          if (predictedX === null) {
+            let cutoutBuf: Buffer | null = null;
+            if (dataEntity.cutoutImage) {
+              const cutoutRes = await request(dataEntity.cutoutImage, {
+                method: 'GET',
+                responseType: 'buffer',
+                headers: { Referer: params.referer },
+                userKey: params.userKey,
+                disableSignRoute: true,
+              });
+              if (Buffer.isBuffer(cutoutRes.data)) {
+                cutoutBuf = cutoutRes.data;
+              }
+            }
+            predictedX = predictSliderXOffset(shadeRes.data, cutoutBuf);
+          }
         }
       }
 

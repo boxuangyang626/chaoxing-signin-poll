@@ -5,8 +5,9 @@ import http, { IncomingMessage, ServerResponse } from 'http';
 import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
+import { parseChaoxingQRCode, ParsedChaoxingQRCode } from '../functions/qrcode';
 
-export type HelperTaskKind = 'qr' | 'photo';
+export type HelperTaskKind = 'qr' | 'photo' | 'password';
 
 export interface HelperSignResult {
   ok: boolean;
@@ -18,10 +19,12 @@ export interface CreateHelperTaskInput {
   activeId: string;
   title: string;
   signType: string;
+  codeLength?: number;
   ttlMs?: number;
   isDemo?: boolean;
-  onSignQR?: (enc: string) => Promise<HelperSignResult>;
+  onSignQR?: (enc: string, parsed?: ParsedChaoxingQRCode) => Promise<HelperSignResult>;
   onSignPhoto?: (buffer: Buffer) => Promise<HelperSignResult>;
+  onSignPassword?: (signCode: string) => Promise<HelperSignResult>;
 }
 
 interface HelperTask extends CreateHelperTaskInput {
@@ -70,13 +73,11 @@ function getQrDecoderAssetPath(): string {
 }
 
 export function extractEncFromQr(rawText: string): string | null {
-  const text = String(rawText || '').trim();
-  if (!text) return null;
-  const match = text.match(/(?:^|[?&:,;\s])enc=([0-9A-Za-z_-]+)/i);
-  if (match?.[1]) return match[1];
-  if (/^[0-9A-Za-z_-]{8,128}$/.test(text)) return text;
-  return null;
+  const parsed = parseChaoxingQRCode(rawText);
+  return parsed?.enc || null;
 }
+
+export { parseChaoxingQRCode, ParsedChaoxingQRCode };
 
 function readHelperFileConfig(): HelperFileConfig {
   try {
@@ -294,9 +295,18 @@ function renderInvalidPageHtml(message: string): string {
 function renderHelperPageHtml(task: HelperTask): string {
   const safeToken = JSON.stringify(task.token);
   const safeKind = JSON.stringify(task.kind);
+  const safeCodeLength = Number.isFinite(Number(task.codeLength)) && Number(task.codeLength) > 0
+    ? Number(task.codeLength)
+    : 0;
   const safeTitle = escapeHtml(task.title || '课堂签到');
-  const safeSignType = escapeHtml(task.signType || (task.kind === 'photo' ? '拍照签到' : '二维码签到'));
+  const defaultTypeLabel =
+    task.kind === 'photo' ? '拍照签到' : task.kind === 'password' ? '签到码签到' : '二维码签到';
+  const safeSignType = escapeHtml(task.signType || defaultTypeLabel);
   const isQr = task.kind === 'qr';
+  const isPassword = task.kind === 'password';
+  const codeHintText = safeCodeLength > 0
+    ? `请输入老师公布的 ${safeCodeLength} 位签到码`
+    : '请输入老师公布的签到码';
   const workAreaHtml = isQr
     ? `<div class="segmented" role="tablist" aria-label="扫码方式">
         <button class="seg-btn" type="button" role="tab" aria-selected="true" data-tab="camera">摄像头扫码</button>
@@ -329,15 +339,30 @@ function renderHelperPageHtml(task: HelperTask): string {
           <button class="btn" id="pasteSubmitBtn" type="button">提交签到</button>
         </div>
       </section>`
-    : `<section class="panel">
-        <label class="upload-label" for="photoFileInput">
-          <strong>拍摄教室照片或从相册选择</strong>
-          <span>仅用于本次拍照签到，上传后立即失效</span>
-        </label>
-        <input id="photoFileInput" type="file" accept="image/*" capture="environment" />
-        <img id="photoPreview" class="preview-img" alt="拍照预览" />
-        <button class="btn" id="photoSubmitBtn" type="button" disabled>上传并完成拍照签到</button>
-      </section>`;
+    : isPassword
+      ? `<section class="panel">
+          <label class="code-label" for="signCodeInput">${escapeHtml(codeHintText)}</label>
+          <input
+            id="signCodeInput"
+            class="code-input"
+            type="text"
+            inputmode="text"
+            autocomplete="one-time-code"
+            placeholder="${safeCodeLength > 0 ? `共 ${safeCodeLength} 位` : '输入签到码'}"
+            ${safeCodeLength > 0 ? `maxlength="${Math.max(safeCodeLength + 2, 12)}"` : 'maxlength="32"'}
+          />
+          <button class="btn" id="passwordSubmitBtn" type="button">验证并提交签到</button>
+          <p class="hint">提交前会先核对签到码是否正确；签到成功后本链接会自动失效。</p>
+        </section>`
+      : `<section class="panel">
+          <label class="upload-label" for="photoFileInput">
+            <strong>拍摄教室照片或从相册选择</strong>
+            <span>仅用于本次拍照签到，上传后立即失效</span>
+          </label>
+          <input id="photoFileInput" type="file" accept="image/*" capture="environment" />
+          <img id="photoPreview" class="preview-img" alt="拍照预览" />
+          <button class="btn" id="photoSubmitBtn" type="button" disabled>上传并完成拍照签到</button>
+        </section>`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -585,6 +610,31 @@ function renderHelperPageHtml(task: HelperTask): string {
       resize: vertical;
       margin-bottom: 14px;
     }
+    .code-label {
+      display: block;
+      margin-bottom: 12px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .code-input {
+      width: 100%;
+      padding: 14px 16px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: 0.24em;
+      text-align: center;
+      margin-bottom: 14px;
+    }
+    .code-input:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
     .status {
       margin-top: 16px;
       padding: 13px 15px;
@@ -683,7 +733,7 @@ function renderHelperPageHtml(task: HelperTask): string {
       const workCanvas = document.getElementById('workCanvas');
       const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
 
-      if (/MicroMessenger/i.test(navigator.userAgent)) {
+      if (/MicroMessenger/i.test(navigator.userAgent) && KIND !== 'password') {
         document.getElementById('wechatNotice').classList.add('show');
       }
 
@@ -955,6 +1005,52 @@ function renderHelperPageHtml(task: HelperTask): string {
           const val = document.getElementById('qrTextInput').value;
           submitQrText(val);
         });
+      } else if (KIND === 'password') {
+        const codeInput = document.getElementById('signCodeInput');
+        const submitBtn = document.getElementById('passwordSubmitBtn');
+
+        async function submitPasswordCode() {
+          if (submitting) return;
+          const code = String(codeInput.value || '').trim();
+          if (!code) {
+            setStatus('请先输入老师公布的签到码。', 'err');
+            codeInput.focus();
+            return;
+          }
+          submitting = true;
+          submitBtn.disabled = true;
+          setStatus('正在核对签到码并提交签到…', '');
+          try {
+            const res = await fetch('/api/submit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token: TOKEN, signCode: code }),
+            });
+            const data = await res.json();
+            if (data.ok) {
+              if (navigator.vibrate) navigator.vibrate(60);
+              markDone(data.message || '签到码签到成功！本链接已自动失效。');
+            } else {
+              setStatus(data.message || '签到码校验未通过，请核对后重试。', 'err');
+              submitBtn.disabled = false;
+              codeInput.focus();
+            }
+          } catch (err) {
+            setStatus('提交失败：' + (err && err.message ? err.message : '请检查网络后重试'), 'err');
+            submitBtn.disabled = false;
+          } finally {
+            submitting = false;
+          }
+        }
+
+        submitBtn.addEventListener('click', submitPasswordCode);
+        codeInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitPasswordCode();
+          }
+        });
+        codeInput.focus();
       } else {
         const photoFileInput = document.getElementById('photoFileInput');
         const photoPreview = document.getElementById('photoPreview');
@@ -1443,6 +1539,7 @@ export class SignHelperServer {
         kind: task.kind,
         title: task.title,
         signType: task.signType,
+        codeLength: task.codeLength || null,
         expiresAt: task.expiresAt,
         used: task.used,
         resultMessage: task.resultMessage,
@@ -1482,9 +1579,10 @@ export class SignHelperServer {
           sendJson(res, 413, { ok: false, message: '请求数据过大' });
           return;
         }
-        const enc = extractEncFromQr(body.qrText || body.enc || '');
-        if (!enc) {
-          sendJson(res, 400, { ok: false, message: '未识别到有效签到参数（enc），请对准超星签到二维码重试' });
+        const rawInput = String(body.qrText || body.enc || '');
+        const parsedQr = parseChaoxingQRCode(rawInput);
+        if (!parsedQr || (!parsedQr.enc && !parsedQr.code)) {
+          sendJson(res, 400, { ok: false, message: '未识别到有效签到参数（enc / code），请对准超星签到二维码重试' });
           return;
         }
         if (!task.onSignQR) {
@@ -1495,7 +1593,7 @@ export class SignHelperServer {
         task.attempts += 1;
         task.submitting = true;
         try {
-          const signRes = await task.onSignQR(enc);
+          const signRes = await task.onSignQR(parsedQr.enc || '', parsedQr);
           if (signRes.ok) {
             task.used = true;
             task.resultMessage = signRes.message;
@@ -1503,6 +1601,45 @@ export class SignHelperServer {
           sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
         } catch (err: any) {
           sendJson(res, 500, { ok: false, message: `提交签到失败: ${err?.message || err}` });
+        } finally {
+          task.submitting = false;
+        }
+        return;
+      }
+
+      if (task.kind === 'password') {
+        if (JSON.stringify(body).length > MAX_QR_BODY_BYTES) {
+          sendJson(res, 413, { ok: false, message: '请求数据过大' });
+          return;
+        }
+        const signCode = String(body.signCode || body.code || '').trim();
+        if (!signCode) {
+          sendJson(res, 400, { ok: false, message: '签到码不能为空，请输入老师公布的签到码' });
+          return;
+        }
+        if (task.codeLength && task.codeLength > 0 && signCode.length !== task.codeLength) {
+          sendJson(res, 400, {
+            ok: false,
+            message: `签到码应为 ${task.codeLength} 位（当前输入了 ${signCode.length} 位），请核对后再提交`,
+          });
+          return;
+        }
+        if (!task.onSignPassword) {
+          sendJson(res, 500, { ok: false, message: '服务端未绑定签到码处理器' });
+          return;
+        }
+
+        task.attempts += 1;
+        task.submitting = true;
+        try {
+          const signRes = await task.onSignPassword(signCode);
+          if (signRes.ok) {
+            task.used = true;
+            task.resultMessage = signRes.message;
+          }
+          sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
+        } catch (err: any) {
+          sendJson(res, 500, { ok: false, message: `签到码提交失败: ${err?.message || err}` });
         } finally {
           task.submitting = false;
         }

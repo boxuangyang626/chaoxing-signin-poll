@@ -1,4 +1,6 @@
 import { CHECK_FACE_RESULT, PPTSIGN, SIGN_HOSTS } from '../configs/api';
+import { uploadPhoto } from '../functions/photo';
+import { getPanToken } from '../functions/user';
 import { solveChaoxingSlideCaptcha } from './captcha';
 import {
   buildFaceResultPayload,
@@ -6,6 +8,11 @@ import {
   getOrCreateDeviceProfile,
   resetDeviceCode,
 } from './chaoxingProtocol';
+import {
+  downloadFaceImageByObjectId,
+  FaceSignContext,
+  mutateImageForAntiDuplication,
+} from './faceHelper';
 import { cookieSerialize, request } from './request';
 
 export interface SignSubmitOptions {
@@ -14,6 +21,7 @@ export interface SignSubmitOptions {
   courseId?: string;
   classId?: string;
   formFields: Record<string, string>;
+  faceContext?: FaceSignContext | null;
   enableCaptchaAutoSolve?: boolean;
   enableDeviceResetRetry?: boolean;
   customUrl?: string;
@@ -28,9 +36,12 @@ export interface SignSubmitResult {
     | 'session_expired'
     | 'error_location'
     | 'captcha_failed'
+    | 'face_failed'
     | 'failed';
   captchaSolved?: boolean;
   deviceCodeReset?: boolean;
+  faceMutatedRetried?: boolean;
+  faceFailConfirmedRetried?: boolean;
   errorLocationDistance?: number | null;
 }
 
@@ -55,197 +66,7 @@ function buildFormBody(fields: Record<string, string>): string {
 }
 
 /**
- * 统一 POST 签到提交器（对齐 ChaoxingSigner.kt + ChaoxingSignHandler.kt）：
- * - 全量改为 POST application/x-www-form-urlencoded + Referer / Origin / X-Requested-With / deviceCode
- * - 自动处理同设备重复签到换 deviceCode 重试
- * - 自动处理 validate / validate_<enc2> 纯协议滑块过码重试
- * - 自动处理 faceFail_<code?> 强确认重试
- */
-export async function executeSignSubmit(
-  options: SignSubmitOptions
-): Promise<SignSubmitResult> {
-  const {
-    cookies,
-    activeId,
-    courseId,
-    classId,
-    formFields,
-    enableCaptchaAutoSolve = true,
-    enableDeviceResetRetry = true,
-    customUrl,
-  } = options;
-
-  const accountKey = String(cookies._uid || 'default');
-  const profile = getOrCreateDeviceProfile(accountKey);
-  const referer = buildOriginPreSignUrl({
-    courseId,
-    classId,
-    activeId,
-    uid: cookies._uid,
-  });
-  const cookieHeader = cookieSerialize(cookies);
-  const targetUrl = customUrl || PPTSIGN.URL;
-
-  const currentFields: Record<string, string> = { ...formFields };
-  if (!currentFields.deviceCode) {
-    currentFields.deviceCode = profile.deviceCode;
-  }
-  if (currentFields.validate === undefined) {
-    currentFields.validate = '';
-  }
-
-  let deviceCodeReset = false;
-  let captchaSolved = false;
-  let captchaRetries = 0;
-  let faceFailRetried = false;
-
-  const sendPost = async (fields: Record<string, string>): Promise<string> => {
-    const body = buildFormBody(fields);
-    const res = await request(
-      targetUrl,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          'X-Requested-With': 'XMLHttpRequest',
-          Origin: `https://${SIGN_HOSTS.ORIGIN}`,
-          Referer: referer,
-          Cookie: cookieHeader,
-        },
-        userKey: accountKey,
-      },
-      body
-    );
-    return String(res.data ?? '').trim();
-  };
-
-  for (let loop = 0; loop < 6; loop++) {
-    const raw = await sendPost(currentFields);
-
-    if (isHtmlPage(raw)) {
-      return {
-        ok: false,
-        raw: '[异常]接口返回网页内容，可能登录态已失效',
-        status: 'session_expired',
-        captchaSolved,
-        deviceCodeReset,
-      };
-    }
-
-    if (raw === 'success') {
-      return {
-        ok: true,
-        raw,
-        status: 'success',
-        captchaSolved,
-        deviceCodeReset,
-      };
-    }
-
-    if (raw.includes('已签到') || raw.includes('签到过了')) {
-      return {
-        ok: true,
-        raw,
-        status: 'already_signed',
-        captchaSolved,
-        deviceCodeReset,
-      };
-    }
-
-    // 自愈 1：同设备重复签到风控 -> 自动换新 deviceCode 立即重发
-    if (raw.includes('同一设备不允许重复签到') && enableDeviceResetRetry && !deviceCodeReset) {
-      const freshCode = resetDeviceCode(accountKey);
-      currentFields.deviceCode = freshCode;
-      deviceCodeReset = true;
-      console.log(`[自愈] 检测到同设备重复签到限制，已自动切换新 deviceCode 重试 (activeId=${activeId})`);
-      continue;
-    }
-
-    // 自愈 2：触发滑块验证码 validate 或 validate_<enc2>
-    if ((raw === 'validate' || raw.startsWith('validate_')) && enableCaptchaAutoSolve) {
-      if (captchaRetries >= 2) {
-        return {
-          ok: false,
-          raw: 'validate（自动滑块校验未通过，请手动补签）',
-          status: 'captcha_failed',
-          captchaSolved,
-          deviceCodeReset,
-        };
-      }
-      const enc2 = raw.startsWith('validate_') ? raw.slice('validate_'.length).trim() : '';
-      if (enc2) {
-        currentFields.enc2 = enc2;
-      }
-      captchaRetries += 1;
-      console.log(
-        `[自愈] 签到触发滑块验证 (${raw})，正在启动纯协议自动滑块求解 (第 ${captchaRetries} 轮)...`
-      );
-      const validateToken = await solveChaoxingSlideCaptcha({
-        referer,
-        cookieHeader,
-        userKey: accountKey,
-      });
-      if (!validateToken) {
-        return {
-          ok: false,
-          raw: `${raw}（自动滑块识别失败，请手动补签）`,
-          status: 'captcha_failed',
-          captchaSolved,
-          deviceCodeReset,
-        };
-      }
-      currentFields.validate = validateToken;
-      captchaSolved = true;
-      continue;
-    }
-
-    // 自愈 3：人脸校验 faceFail_<failCode> 强确认重试
-    if (raw.startsWith('faceFail_') && currentFields.currentFaceId && !faceFailRetried) {
-      const failCode = raw.slice('faceFail_'.length).trim();
-      if (failCode) {
-        currentFields.faceFailCode = failCode;
-        currentFields.faceFailConfirmed = '1';
-        faceFailRetried = true;
-        console.log(`[自愈] 触发人脸确认重试 (faceFailCode=${failCode})...`);
-        continue;
-      }
-    }
-
-    // 位置偏差提示（交由 LocationSign 决定是否收紧抖动重试）
-    if (raw.startsWith('errorLocation')) {
-      const distStr = raw.split('_')[1];
-      const dist = distStr !== undefined ? Number(distStr) : NaN;
-      return {
-        ok: false,
-        raw,
-        status: 'error_location',
-        captchaSolved,
-        deviceCodeReset,
-        errorLocationDistance: Number.isFinite(dist) ? dist : null,
-      };
-    }
-
-    return {
-      ok: false,
-      raw,
-      status: 'failed',
-      captchaSolved,
-      deviceCodeReset,
-    };
-  }
-
-  return {
-    ok: false,
-    raw: '超过最大自愈重试次数',
-    status: 'failed',
-    captchaSolved,
-    deviceCodeReset,
-  };
-}
-
-/**
- * 可选人脸校验辅助接口（复刻 ChaoxingFaceHelper.checkFaceResultAndGetEnc）：
- * 使用持久化 clientId 解密出的 cid/sc 算 signToken 换取服务端 faceEnc/faceCode
+ * 校验人脸结果并换取服务端认可的 faceEnc / faceCode（复刻 ChaoxingFaceHelper.checkFaceResultAndGetEnc）
  */
 export async function checkFaceResultAndGetEnc(params: {
   cookies: BasicCookie & { fid?: string };
@@ -284,6 +105,9 @@ export async function checkFaceResultAndGetEnc(params: {
   });
 
   const json = JSON.parse(res.data);
+  if (String(json?.code || '') === 'CFR002') {
+    throw new Error('[face]人脸签到环境校验失败（CFR002），请刷新登录凭证或同步 clientId');
+  }
   if (Number(json?.status) === 1 && json?.enc) {
     return {
       faceEnc: String(json.enc),
@@ -291,4 +115,302 @@ export async function checkFaceResultAndGetEnc(params: {
     };
   }
   return null;
+}
+
+/**
+ * 统一 POST 签到提交器（对齐 ChaoxingSigner.kt + ChaoxingSignHandler.kt）：
+ * - 全量改为 POST application/x-www-form-urlencoded + Referer / Origin / X-Requested-With / deviceCode
+ * - 自动注入人脸校验字段（currentFaceId / ifCFP=0 / faceEnc / faceCode / faceFailConfirmed=0）
+ * - 自动处理同设备重复签到换 deviceCode 重试
+ * - 自动处理 validate / validate_<enc2> 纯协议滑块过码重试
+ * - 自动处理「签到环境异常，请重新进入签到页」人脸底图变异重传 + 换新 faceEnc 重试
+ * - 自动处理 faceFail_<code?> 强确认（faceFailConfirmed=1）重试
+ */
+export async function executeSignSubmit(
+  options: SignSubmitOptions
+): Promise<SignSubmitResult> {
+  const {
+    cookies,
+    activeId,
+    courseId,
+    classId,
+    formFields,
+    faceContext,
+    enableCaptchaAutoSolve = true,
+    enableDeviceResetRetry = true,
+    customUrl,
+  } = options;
+
+  const accountKey = String(cookies._uid || 'default');
+  const profile = getOrCreateDeviceProfile(accountKey);
+  const referer = buildOriginPreSignUrl({
+    courseId,
+    classId,
+    activeId,
+    uid: cookies._uid,
+  });
+  const cookieHeader = cookieSerialize(cookies);
+  const targetUrl = customUrl || PPTSIGN.URL;
+
+  const currentFields: Record<string, string> = { ...formFields };
+  if (!currentFields.deviceCode) {
+    currentFields.deviceCode = profile.deviceCode;
+  }
+  if (currentFields.validate === undefined) {
+    currentFields.validate = '';
+  }
+
+  // 若启用人脸签到上下文，先换取 faceEnc / faceCode 并注入表单
+  if (faceContext?.objectId && !currentFields.faceEnc) {
+    try {
+      const faceCheck = await checkFaceResultAndGetEnc({
+        cookies,
+        activeId,
+        objectId: faceContext.objectId,
+        courseId,
+        classId,
+      });
+      if (!faceCheck) {
+        return {
+          ok: false,
+          raw: '[face]未获取到有效人脸凭据（可能缺少 clientId，请先同步账号或重新手动登录）',
+          status: 'face_failed',
+        };
+      }
+      currentFields.currentFaceId = faceContext.objectId;
+      currentFields.ifCFP = '0';
+      if (courseId && !currentFields.courseId) {
+        currentFields.courseId = String(courseId);
+      }
+      currentFields.faceEnc = faceCheck.faceEnc;
+      if (faceCheck.faceCode) {
+        currentFields.faceCode = faceCheck.faceCode;
+      }
+      currentFields.faceFailConfirmed = '0';
+    } catch (err: any) {
+      return {
+        ok: false,
+        raw: err?.message || '[face]人脸校验凭据换取异常',
+        status: 'face_failed',
+      };
+    }
+  }
+
+  let deviceCodeReset = false;
+  let captchaSolved = false;
+  let captchaRetries = 0;
+  let faceMutatedRetried = false;
+  let faceFailRetried = false;
+
+  const sendPost = async (fields: Record<string, string>): Promise<string> => {
+    const body = buildFormBody(fields);
+    const res = await request(
+      targetUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          Origin: `https://${SIGN_HOSTS.ORIGIN}`,
+          Referer: referer,
+          Cookie: cookieHeader,
+        },
+        userKey: accountKey,
+      },
+      body
+    );
+    return String(res.data ?? '').trim();
+  };
+
+  for (let loop = 0; loop < 8; loop++) {
+    const raw = await sendPost(currentFields);
+
+    if (isHtmlPage(raw)) {
+      return {
+        ok: false,
+        raw: '[异常]接口返回网页内容，可能登录态已失效',
+        status: 'session_expired',
+        captchaSolved,
+        deviceCodeReset,
+        faceMutatedRetried,
+        faceFailConfirmedRetried: faceFailRetried,
+      };
+    }
+
+    if (raw === 'success') {
+      return {
+        ok: true,
+        raw,
+        status: 'success',
+        captchaSolved,
+        deviceCodeReset,
+        faceMutatedRetried,
+        faceFailConfirmedRetried: faceFailRetried,
+      };
+    }
+
+    if (raw.includes('已签到') || raw.includes('签到过了')) {
+      return {
+        ok: true,
+        raw,
+        status: 'already_signed',
+        captchaSolved,
+        deviceCodeReset,
+        faceMutatedRetried,
+        faceFailConfirmedRetried: faceFailRetried,
+      };
+    }
+
+    // 自愈 1：同设备重复签到风控 -> 自动换新 deviceCode 立即重发
+    if (raw.includes('同一设备不允许重复签到') && enableDeviceResetRetry && !deviceCodeReset) {
+      const freshCode = resetDeviceCode(accountKey);
+      currentFields.deviceCode = freshCode;
+      deviceCodeReset = true;
+      console.log(`[自愈] 检测到同设备重复签到限制，已自动切换新 deviceCode 重试 (activeId=${activeId})`);
+      continue;
+    }
+
+    // 自愈 2：人脸复用风控（签到环境异常，请重新进入签到页）-> 对底图做轻度变异、重传云盘、重换 faceEnc 后重发
+    if (
+      raw === '签到环境异常，请重新进入签到页' &&
+      faceContext?.objectId &&
+      !faceMutatedRetried
+    ) {
+      faceMutatedRetried = true;
+      console.log(`[自愈] 触发人脸底图复用风控，正在对底图执行轻度变异并重传换取新 faceEnc (activeId=${activeId})...`);
+      try {
+        const sourceBuf =
+          faceContext.imageBuffer && faceContext.imageBuffer.length > 0
+            ? faceContext.imageBuffer
+            : await downloadFaceImageByObjectId(faceContext.objectId, accountKey);
+        if (sourceBuf && sourceBuf.length > 0) {
+          const mutatedBuf = mutateImageForAntiDuplication(sourceBuf);
+          const tokenJson = JSON.parse(await getPanToken(cookies));
+          const uploadToken = tokenJson?._token;
+          if (uploadToken) {
+            const uploadRaw = await uploadPhoto({
+              ...cookies,
+              token: uploadToken,
+              buffer: mutatedBuf,
+            });
+            const newObjectId = String(JSON.parse(uploadRaw)?.objectId || '').trim();
+            if (newObjectId) {
+              const newFaceCheck = await checkFaceResultAndGetEnc({
+                cookies,
+                activeId,
+                objectId: newObjectId,
+                courseId,
+                classId,
+              });
+              if (newFaceCheck) {
+                currentFields.currentFaceId = newObjectId;
+                currentFields.faceEnc = newFaceCheck.faceEnc;
+                if (newFaceCheck.faceCode) {
+                  currentFields.faceCode = newFaceCheck.faceCode;
+                } else {
+                  delete currentFields.faceCode;
+                }
+                currentFields.faceFailConfirmed = '0';
+                delete currentFields.faceFailCode;
+                console.log(`[自愈] 变异人脸图已上传 (newObjectId=${newObjectId})，正在重发签到...`);
+                continue;
+              }
+            }
+          }
+        }
+      } catch (err: any) {
+        console.log(`[自愈] 人脸变异重传失败: ${err?.message || err}`);
+      }
+    }
+
+    // 自愈 3：触发滑块验证码 validate 或 validate_<enc2>
+    if ((raw === 'validate' || raw.startsWith('validate_')) && enableCaptchaAutoSolve) {
+      if (captchaRetries >= 2) {
+        return {
+          ok: false,
+          raw: 'validate（自动滑块校验未通过，请手动补签）',
+          status: 'captcha_failed',
+          captchaSolved,
+          deviceCodeReset,
+          faceMutatedRetried,
+          faceFailConfirmedRetried: faceFailRetried,
+        };
+      }
+      const enc2 = raw.startsWith('validate_') ? raw.slice('validate_'.length).trim() : '';
+      if (enc2) {
+        currentFields.enc2 = enc2;
+      }
+      captchaRetries += 1;
+      console.log(
+        `[自愈] 签到触发滑块验证 (${raw})，正在启动纯协议自动滑块求解 (第 ${captchaRetries} 轮)...`
+      );
+      const validateToken = await solveChaoxingSlideCaptcha({
+        referer,
+        cookieHeader,
+        userKey: accountKey,
+      });
+      if (!validateToken) {
+        return {
+          ok: false,
+          raw: `${raw}（自动滑块识别失败，请手动补签）`,
+          status: 'captcha_failed',
+          captchaSolved,
+          deviceCodeReset,
+          faceMutatedRetried,
+          faceFailConfirmedRetried: faceFailRetried,
+        };
+      }
+      currentFields.validate = validateToken;
+      captchaSolved = true;
+      continue;
+    }
+
+    // 自愈 4：人脸校验 faceFail_<failCode> 强确认重试
+    if (raw.startsWith('faceFail_') && currentFields.currentFaceId && !faceFailRetried) {
+      const failCode = raw.slice('faceFail_'.length).trim();
+      if (failCode) {
+        currentFields.faceFailCode = failCode;
+        currentFields.faceFailConfirmed = '1';
+        faceFailRetried = true;
+        console.log(`[自愈] 触发人脸强确认重试 (faceFailCode=${failCode})...`);
+        continue;
+      }
+    }
+
+    // 位置偏差提示（交由 LocationSign 决定是否收紧抖动重试）
+    if (raw.startsWith('errorLocation')) {
+      const distStr = raw.split('_')[1];
+      const dist = distStr !== undefined ? Number(distStr) : NaN;
+      return {
+        ok: false,
+        raw,
+        status: 'error_location',
+        captchaSolved,
+        deviceCodeReset,
+        faceMutatedRetried,
+        faceFailConfirmedRetried: faceFailRetried,
+        errorLocationDistance: Number.isFinite(dist) ? dist : null,
+      };
+    }
+
+    return {
+      ok: false,
+      raw,
+      status: raw.startsWith('[face]') || raw.startsWith('checkFace_') || raw.startsWith('faceFail_') ? 'face_failed' : 'failed',
+      captchaSolved,
+      deviceCodeReset,
+      faceMutatedRetried,
+      faceFailConfirmedRetried: faceFailRetried,
+    };
+  }
+
+  return {
+    ok: false,
+    raw: '超过最大自愈重试次数',
+    status: 'failed',
+    captchaSolved,
+    deviceCodeReset,
+    faceMutatedRetried,
+    faceFailConfirmedRetried: faceFailRetried,
+  };
 }

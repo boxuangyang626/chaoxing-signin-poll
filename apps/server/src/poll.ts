@@ -3,12 +3,27 @@ import { blue, green, red, yellow } from 'kolorist';
 import path from 'path';
 import prompts from 'prompts';
 import { PromptsOptions, addressPrompts } from './configs/prompts';
-import { getActivity, getPPTActiveInfo, getSignType, preSign } from './functions/activity';
+import {
+  checkQRCodeExpired,
+  checkSignCode,
+  getActivity,
+  getPPTActiveInfo,
+  getSignType,
+  preSign,
+} from './functions/activity';
 import { GeneralSign, GestureSign } from './functions/general';
 import { ActivityCenterLocation, LocationSign, validateLocationCoords } from './functions/location';
-import { getObjectIdFromcxPan, PhotoSign, uploadPhoto } from './functions/photo';
-import { QRCodeSign } from './functions/qrcode';
-import { getAccountInfo, getCourses, getLocalUsers, getPanToken, userLogin } from './functions/user';
+import { getObjectIdFromcxPan, PhotoSign, resolveFaceImageForSign, uploadPhoto } from './functions/photo';
+import { ParsedChaoxingQRCode, QRCodeSign } from './functions/qrcode';
+import {
+  getAccountInfo,
+  getCourses,
+  getLocalUsers,
+  getPanToken,
+  syncUserIdentitySso,
+  userLogin,
+} from './functions/user';
+import { FaceSignContext } from './utils/faceHelper';
 import { getJsonObject, getStoredUser, storeUser } from './utils/file';
 import { delay } from './utils/helper';
 import { SignHelperServer } from './utils/helperServer';
@@ -365,7 +380,12 @@ async function handleActivity(
 
     const signType = getSignType({ otherId, ifphoto });
     const title = activity.name || '签到活动';
-    console.log(green(`[${formatTime()}] 检测到新签到：${title} | activeId=${activeId} | 类型=${signType}`));
+    const needFace = Number(pptInfo?.openCheckFaceFlag) === 1;
+    console.log(
+      green(
+        `[${formatTime()}] 检测到新签到：${title} | activeId=${activeId} | 类型=${signType}${needFace ? ' [含人脸校验]' : ''}`
+      )
+    );
     if (otherId === 4) {
       const locInfo = formatLocationActivityInfo(pptInfo);
       if (locInfo) {
@@ -373,48 +393,98 @@ async function handleActivity(
       }
     }
 
-    // 2. 二维码签到：创建一次性同学代签链接，立刻邮件发给本人转发
+    const activityCenter: ActivityCenterLocation | null =
+      pptInfo && (pptInfo.locationLatitude || pptInfo.locationLongitude)
+        ? {
+          lat: pptInfo.locationLatitude,
+          lon: pptInfo.locationLongitude,
+          address: pptInfo.locationText || '',
+          ifopenAddress: pptInfo.ifopenAddress,
+        }
+        : null;
+    const hasValidCenter =
+      activityCenter !== null &&
+      validateLocationCoords({
+        lon: String(activityCenter.lon ?? ''),
+        lat: String(activityCenter.lat ?? ''),
+      }) === null;
+
+    const preferredLoc = hasValidCenter
+      ? {
+        lon: String(activityCenter!.lon),
+        lat: String(activityCenter!.lat),
+        address: String(activityCenter!.address || '') || getDefaultLocationForQr(config).address || '签到位置',
+      }
+      : getDefaultLocationForQr(config);
+
+    // 2. 二维码签到：优先用活动中心坐标，支持 SIGNIN/URL/静态码解析 + 动态码过期检查 + 可选人脸凭据
     if (otherId === 2) {
       if (helperServer.isStarted() && !helperServer.getPublicEndpoint().isPublic) {
         await helperServer.startCpolarTunnel(15000);
       }
-      const loc = getDefaultLocationForQr(config);
       const taskInfo = helperServer.isStarted()
         ? helperServer.createTask({
           kind: 'qr',
           activeId,
           title,
           signType,
-          onSignQR: async (enc: string) => {
+          onSignQR: async (enc: string, parsed?: ParsedChaoxingQRCode) => {
+            const targetActiveId = parsed?.aid || activeId;
+            // 若扫码内容含动态 code 参数，提交前实时检查是否已过期
+            if (parsed?.code && !parsed.isStaticQRCode) {
+              const expired = await checkQRCodeExpired({
+                activeId: targetActiveId,
+                code: parsed.code,
+                ...params,
+              });
+              if (expired === true) {
+                return {
+                  ok: false,
+                  message: '[二维码]当前动态二维码已过期，请对准大屏刷新后的新二维码重试',
+                };
+              }
+            }
+
             await preSign({
-              activeId,
+              activeId: targetActiveId,
               courseId: activity.courseId,
               classId: activity.classId,
               ...params,
             });
+
+            let faceContext: FaceSignContext | null = null;
+            if (needFace) {
+              faceContext = await resolveFaceImageForSign(params);
+              if (!faceContext) {
+                console.log(yellow(`[${formatTime()}] [人脸] 未获取到官方人脸底照，将继续尝试提交`));
+              }
+            }
+
             const qrRes = await QRCodeSign({
               ...params,
-              activeId,
+              activeId: targetActiveId,
               courseId: activity.courseId,
               classId: activity.classId,
-              enc,
-              lat: loc.lat,
-              lon: loc.lon,
-              address: loc.address,
+              enc: enc || undefined,
+              lat: preferredLoc.lat,
+              lon: preferredLoc.lon,
+              address: preferredLoc.address,
               name: realname,
               altitude: '100',
+              faceContext,
             });
             const ok = qrRes.includes('成功') || qrRes.includes('已签到') || qrRes.includes('签到过了');
             console.log(
               ok
-                ? green(`[${formatTime()}] [同学代签成功] activeId=${activeId} | ${qrRes}`)
-                : yellow(`[${formatTime()}] [同学代签未成功] activeId=${activeId} | ${qrRes}`)
+                ? green(`[${formatTime()}] [同学代签成功] activeId=${targetActiveId} | ${qrRes}`)
+                : yellow(`[${formatTime()}] [同学代签未成功] activeId=${targetActiveId} | ${qrRes}`)
             );
             if (ok) {
               notifyEmail(config.mailing, {
-                aid: activeId,
+                aid: targetActiveId,
                 uid: params._uid,
                 realname,
+                level: 'success',
                 subject: `【代签成功】${signType}`,
                 status: `${title} (${signType}) - 同学已扫码完成：${qrRes}`,
               });
@@ -451,6 +521,98 @@ async function handleActivity(
       return updated;
     }
 
+    // 2.5 签到码签到（otherId === 5）：生成 cpolar 远程代填链接，提交前实时 checkSignCode 核对
+    if (otherId === 5) {
+      if (helperServer.isStarted() && !helperServer.getPublicEndpoint().isPublic) {
+        await helperServer.startCpolarTunnel(15000);
+      }
+      const codeLength = Number(pptInfo?.numberCount) > 0 ? Number(pptInfo.numberCount) : undefined;
+      const passwordLocation = Number(pptInfo?.ifopenAddress) === 1 ? preferredLoc : null;
+
+      const taskInfo = helperServer.isStarted()
+        ? helperServer.createTask({
+          kind: 'password',
+          activeId,
+          title,
+          signType,
+          codeLength,
+          onSignPassword: async (signCode: string) => {
+            const codeValid = await checkSignCode({
+              activeId,
+              signCode,
+              ...params,
+            });
+            if (!codeValid) {
+              return {
+                ok: false,
+                message: '[签到码]签到码校验不正确，请核对老师公布的数字后重新输入',
+              };
+            }
+
+            await preSign({
+              activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
+              ...params,
+            });
+
+            const pwdRes = await GeneralSign({
+              ...params,
+              name: realname,
+              activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
+              signCode,
+              location: passwordLocation,
+            });
+            const ok = isSignSuccessResult(pwdRes);
+            console.log(
+              ok
+                ? green(`[${formatTime()}] [签到码代填成功] activeId=${activeId} | ${pwdRes}`)
+                : yellow(`[${formatTime()}] [签到码代填未成功] activeId=${activeId} | ${pwdRes}`)
+            );
+            if (ok) {
+              notifyEmail(config.mailing, {
+                aid: activeId,
+                uid: params._uid,
+                realname,
+                level: 'success',
+                subject: `【代签成功】${signType}`,
+                status: `${title} (${signType}) - 签到码已完成提交：${pwdRes}`,
+              });
+            }
+            return { ok, message: pwdRes };
+          },
+        })
+        : null;
+
+      const msg = taskInfo
+        ? `[签到码]已生成一次性签到码代填链接${codeLength ? `（${codeLength}位）` : ''}，请尽快打开填入或转发给同学`
+        : '[签到码]轮询模式无法自动获取签到码，请尽快打开学习通手动输入';
+      console.log(yellow(`[${formatTime()}] ${msg}`));
+      if (taskInfo) {
+        console.log(blue(`[${formatTime()}] 签到码代填链接: ${taskInfo.url}`));
+      }
+
+      const updated = markSigned(signedStore, activeId, { status: 'fallback', result: msg });
+      notifyEmail(config.mailing, {
+        aid: activeId,
+        uid: params._uid,
+        realname,
+        level: 'warn',
+        subject: `【需填签到码】${signType}`,
+        status: `${title} (${signType}) - ${msg}`,
+        actionUrl: taskInfo?.url,
+        actionLabel: '打开签到码代填页',
+        actionHint: taskInfo
+          ? taskInfo.isPublic
+            ? `输入老师公布的${codeLength ? ` ${codeLength} 位` : ''}签到码即可自动校验并提交签到。`
+            : '注意：当前未检测到公网穿透（cpolar），此地址仅同 Wi-Fi 可访问。'
+          : undefined,
+      });
+      return updated;
+    }
+
     // 3. 执行配置的签到延时
     const delaySeconds = Number(config.monitor?.delay) || 0;
     if (delaySeconds > 0) {
@@ -475,21 +637,19 @@ async function handleActivity(
       result = '[预签]签到已截止';
       console.log(red(`[${formatTime()}] 预签检测到签到已截止`));
     } else {
-      const activityCenter: ActivityCenterLocation | null =
-        pptInfo && (pptInfo.locationLatitude || pptInfo.locationLongitude)
-          ? {
-            lat: pptInfo.locationLatitude,
-            lon: pptInfo.locationLongitude,
-            address: pptInfo.locationText || '',
-            ifopenAddress: pptInfo.ifopenAddress,
+      let faceContext: FaceSignContext | null = null;
+      if (needFace && otherId === 4) {
+        try {
+          faceContext = await resolveFaceImageForSign(params);
+          if (faceContext) {
+            console.log(blue(`[${formatTime()}] [人脸] 已加载人脸底照 (objectId=${faceContext.objectId}, source=${faceContext.source})`));
+          } else {
+            console.log(yellow(`[${formatTime()}] [人脸] 未能获取官方或本地人脸底照，将继续尝试常规提交`));
           }
-          : null;
-      const hasValidCenter =
-        activityCenter !== null &&
-        validateLocationCoords({
-          lon: String(activityCenter.lon ?? ''),
-          lat: String(activityCenter.lat ?? ''),
-        }) === null;
+        } catch (err: any) {
+          console.log(yellow(`[${formatTime()}] [人脸] 获取人脸底照异常: ${err?.message || err}`));
+        }
+      }
 
       switch (otherId) {
         case 4: {
@@ -503,6 +663,7 @@ async function handleActivity(
               courseId: activity.courseId,
               classId: activity.classId,
               activityCenter,
+              faceContext,
               ...params,
             });
           } else if (config.monitor?.lon !== undefined && config.monitor?.lat !== undefined) {
@@ -515,6 +676,7 @@ async function handleActivity(
               courseId: activity.courseId,
               classId: activity.classId,
               activityCenter,
+              faceContext,
               ...params,
             });
           } else if (hasValidCenter) {
@@ -525,6 +687,7 @@ async function handleActivity(
               courseId: activity.courseId,
               classId: activity.classId,
               activityCenter,
+              faceContext,
               ...params,
             });
           } else {
@@ -535,33 +698,13 @@ async function handleActivity(
         }
         case 3: {
           // 手势签到：自动从微信端扣取老师设定的手势码（活动开启定位时顺带提交坐标）
-          const gestureLoc =
-            Number(pptInfo?.ifopenAddress) === 1
-              ? hasValidCenter
-                ? {
-                  lat: String(activityCenter!.lat),
-                  lon: String(activityCenter!.lon),
-                  address: String(activityCenter!.address || ''),
-                }
-                : getDefaultLocationForQr(config)
-              : null;
+          const gestureLoc = Number(pptInfo?.ifopenAddress) === 1 ? preferredLoc : null;
           result = await GestureSign({
             name: realname,
             activeId,
             courseId: activity.courseId,
             classId: activity.classId,
             location: gestureLoc,
-            ...params,
-          });
-          break;
-        }
-        case 5: {
-          // 签到码签到
-          result = await GeneralSign({
-            name: realname,
-            activeId,
-            courseId: activity.courseId,
-            classId: activity.classId,
             ...params,
           });
           break;
@@ -771,6 +914,19 @@ process.on('SIGINT', () => {
     } else {
       const user = getJsonObject('configs/storage.json').users[userItem];
       params = { ...user.params, phone: user.phone };
+    }
+
+    // 启动静默同步 SSO 设备指纹，使旧缓存账号无需重新登录也能获取 clientId 与真实 fid（绝不修改 storage.json）
+    try {
+      const ssoInfo = await syncUserIdentitySso(params, params._uid || params.phone);
+      if (ssoInfo?.fid && (!params.fid || params.fid === '-1')) {
+        params.fid = ssoInfo.fid;
+      }
+      if (ssoInfo?.clientId) {
+        console.log(blue('[设备档案] 已自动同步 clientId 与学校 fid（支持人脸校验签名）'));
+      }
+    } catch {
+      // 静默跳过，不阻断启动
     }
 
     config = await configure(params.phone as string);
