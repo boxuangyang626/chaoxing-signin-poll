@@ -91,7 +91,7 @@ export const monitorPromptsQuestions: Array<prompts.PromptObject> = [
     initial: 'xxxxxxxxx@qq.com',
   },
   {
-    type: (prev) => (prev ? 'text' : null),
+    type: (prev) => (prev ? 'password' : null),
     name: 'pass',
     message: '授权码(密码)',
   },

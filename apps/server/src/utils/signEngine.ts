@@ -13,6 +13,7 @@ import {
   FaceSignContext,
   mutateImageForAntiDuplication,
 } from './faceHelper';
+import { maskSecret } from './redact';
 import { cookieSerialize, request } from './request';
 
 export interface SignSubmitOptions {
@@ -52,6 +53,8 @@ function isHtmlPage(raw: string): boolean {
 
 export function isRawSignSuccess(raw: string): boolean {
   const text = String(raw || '').trim();
+  if (!text) return false;
+  if (text.includes('未成功') || text.includes('失败') || text.includes('异常')) return false;
   return text === 'success' || text.includes('已签到') || text.includes('签到过了');
 }
 
@@ -129,6 +132,8 @@ export async function checkFaceResultAndGetEnc(params: {
 export async function executeSignSubmit(
   options: SignSubmitOptions
 ): Promise<SignSubmitResult> {
+  // eslint-disable-next-line turbo/no-undeclared-env-vars
+  const envCaptchaEnabled = process.env.CHAOXING_AUTO_CAPTCHA !== '0';
   const {
     cookies,
     activeId,
@@ -136,7 +141,7 @@ export async function executeSignSubmit(
     classId,
     formFields,
     faceContext,
-    enableCaptchaAutoSolve = true,
+    enableCaptchaAutoSolve = envCaptchaEnabled,
     enableDeviceResetRetry = true,
     customUrl,
   } = options;
@@ -312,7 +317,7 @@ export async function executeSignSubmit(
                 }
                 currentFields.faceFailConfirmed = '0';
                 delete currentFields.faceFailCode;
-                console.log(`[自愈] 变异人脸图已上传 (newObjectId=${newObjectId})，正在重发签到...`);
+                console.log(`[自愈] 变异人脸图已上传 (newObjectId=${maskSecret(newObjectId)})，正在重发签到...`);
                 continue;
               }
             }

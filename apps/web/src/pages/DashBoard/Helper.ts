@@ -110,9 +110,9 @@ export const parseEnc = (file: File): Promise<string> => {
     qrcode
       .scan(img.src)
       .then((result: any) => {
-        const enc_start = result.data.indexOf('enc=') + 4;
-        const rs = result.data.substring(enc_start, result.data.indexOf('&', enc_start));
-        resolve(rs);
+        const text = String(result?.data || '');
+        const match = text.match(/(?:^|[?&])enc=([^&#\s]+)/i);
+        resolve(match?.[1] || '识别失败');
       })
       .catch((reason: any) => {
         console.log(reason);

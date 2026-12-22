@@ -6,6 +6,7 @@ import { CLOUD_SHARED_IMAGE, FACE_PROFILE_PHOTO } from '../configs/api';
 import { getPanToken } from '../functions/user';
 import { uploadPhoto } from '../functions/photo';
 import { cookieSerialize, request } from './request';
+import { getDataDir } from './storagePath';
 
 export interface FaceSignContext {
   objectId: string;
@@ -13,23 +14,42 @@ export interface FaceSignContext {
   source?: 'local_file' | 'profile_cache' | 'profile_remote';
 }
 
-const FACE_IMAGES_DIR =
-  path.basename(path.resolve(__dirname, '..')) === 'build'
-    ? path.resolve(__dirname, '../configs/face_images')
-    : path.resolve(__dirname, '../../build/configs/face_images');
+const FACE_OBJECT_ID_PATTERN = /^[a-zA-Z0-9_-]{6,128}$/;
+const MAX_PNG_INFLATE_BYTES = 16 * 1024 * 1024;
+const MAX_PNG_DIMENSION = 4096;
 
-let faceMemoryOnlyMode = false;
+// 默认纯内存模式，不在磁盘落盘明文生物特征底照（如需落盘缓存可设 CHAOXING_FACE_DISK_CACHE=1）
+// eslint-disable-next-line turbo/no-undeclared-env-vars
+let faceMemoryOnlyMode = process.env.CHAOXING_FACE_DISK_CACHE !== '1';
 
 export function setFaceCacheMemoryOnly(enabled: boolean): void {
   faceMemoryOnlyMode = enabled;
 }
 
 export function getFaceImagesDir(): string {
-  return FACE_IMAGES_DIR;
+  return path.join(getDataDir(), 'face_images');
+}
+
+export function isValidFaceObjectId(objectId: string): boolean {
+  return FACE_OBJECT_ID_PATTERN.test(String(objectId || '').trim());
+}
+
+export function resolveSafeFaceCachePath(objectId: string): string | null {
+  const cleanId = String(objectId || '').trim();
+  if (!isValidFaceObjectId(cleanId)) return null;
+  const baseDir = path.resolve(getFaceImagesDir());
+  const resolved = path.resolve(baseDir, `${cleanId}.jpg`);
+  const prefix = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+  if (!resolved.startsWith(prefix)) return null;
+  return resolved;
 }
 
 export function buildSharedFaceImageUrl(objectId: string): string {
-  return CLOUD_SHARED_IMAGE.URL_TEMPLATE.replace('%s', encodeURIComponent(objectId));
+  const cleanId = String(objectId || '').trim();
+  if (!isValidFaceObjectId(cleanId)) {
+    throw new Error('非法的人脸图片 objectId');
+  }
+  return CLOUD_SHARED_IMAGE.URL_TEMPLATE.replace('%s', encodeURIComponent(cleanId));
 }
 
 /**
@@ -49,7 +69,7 @@ export async function getUserProfileFaceObjectId(
   try {
     const parsed = JSON.parse(res.data);
     const oldObjectId = String(parsed?.data?.oldObjectId || '').trim();
-    return oldObjectId || null;
+    return isValidFaceObjectId(oldObjectId) ? oldObjectId : null;
   } catch {
     return null;
   }
@@ -62,8 +82,13 @@ export async function downloadFaceImageByObjectId(
   objectId: string,
   userKey?: string
 ): Promise<Buffer | null> {
-  const cachePath = path.join(FACE_IMAGES_DIR, `${objectId}.jpg`);
-  if (!faceMemoryOnlyMode && fs.existsSync(cachePath)) {
+  const cleanId = String(objectId || '').trim();
+  if (!isValidFaceObjectId(cleanId)) {
+    return null;
+  }
+
+  const cachePath = resolveSafeFaceCachePath(cleanId);
+  if (!faceMemoryOnlyMode && cachePath && fs.existsSync(cachePath)) {
     try {
       const cached = fs.readFileSync(cachePath);
       if (cached.length > 0) return cached;
@@ -73,17 +98,17 @@ export async function downloadFaceImageByObjectId(
   }
 
   try {
-    const res = await request(buildSharedFaceImageUrl(objectId), {
+    const res = await request(buildSharedFaceImageUrl(cleanId), {
       method: 'GET',
       responseType: 'buffer',
       userKey,
       disableSignRoute: true,
     });
     if (Buffer.isBuffer(res.data) && res.data.length > 0) {
-      if (!faceMemoryOnlyMode) {
+      if (!faceMemoryOnlyMode && cachePath) {
         try {
-          fs.mkdirSync(FACE_IMAGES_DIR, { recursive: true });
-          fs.writeFileSync(cachePath, res.data);
+          fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+          fs.writeFileSync(cachePath, res.data, { mode: 0o600 });
         } catch {
           // 缓存写入失败不阻断流程
         }
@@ -97,13 +122,14 @@ export async function downloadFaceImageByObjectId(
 }
 
 /**
- * 扫描本地 build/configs/face_images 目录，检查用户是否放置了自定义人脸照（如 <uid>.jpg / face.jpg）
+ * 扫描本地 face_images 目录，检查用户是否放置了自定义人脸照（如 <uid>.jpg / face.jpg）
  */
 function findLocalCustomFaceFile(uid: string): string | null {
-  if (faceMemoryOnlyMode || !fs.existsSync(FACE_IMAGES_DIR)) return null;
+  const faceDir = getFaceImagesDir();
+  if (faceMemoryOnlyMode || !fs.existsSync(faceDir)) return null;
   try {
     const files = fs
-      .readdirSync(FACE_IMAGES_DIR)
+      .readdirSync(faceDir)
       .filter((f) => /\.(jpe?g|png)$/i.test(f) && !f.startsWith('.'));
     if (files.length === 0) return null;
 
@@ -111,7 +137,11 @@ function findLocalCustomFaceFile(uid: string): string | null {
     const preferred =
       files.find((f) => f.startsWith(`${uid}.`) || f.startsWith(`${uid}_`)) ||
       files.find((f) => /^face[_.-]?/i.test(f));
-    return preferred ? path.join(FACE_IMAGES_DIR, preferred) : null;
+    if (!preferred) return null;
+    const baseDir = path.resolve(faceDir);
+    const resolved = path.resolve(baseDir, preferred);
+    const prefix = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
+    return resolved.startsWith(prefix) ? resolved : null;
   } catch {
     return null;
   }
@@ -119,8 +149,8 @@ function findLocalCustomFaceFile(uid: string): string | null {
 
 /**
  * 自动获取可用于人脸签到的底照与 objectId：
- * 1. 若本地 build/configs/face_images 存在自定义底照（<uid>.jpg / face.jpg），读取并上传获取 objectId
- * 2. 否则调用官方 /v2/apis/sign/collectionfilephotoEnc 获取 oldObjectId 并拉取缓存底图
+ * 1. 若本地 face_images 存在自定义底照（<uid>.jpg / face.jpg），读取并上传获取 objectId
+ * 2. 否则调用官方 /v2/apis/sign/collectionfilephotoEnc 获取 oldObjectId 并拉取底图
  */
 export async function resolveFaceImageForSign(
   cookies: BasicCookie & { fid?: string }
@@ -136,7 +166,7 @@ export async function resolveFaceImageForSign(
         if (token) {
           const uploadRaw = await uploadPhoto({ ...cookies, token, buffer: imageBuffer });
           const objectId = String(JSON.parse(uploadRaw)?.objectId || '').trim();
-          if (objectId) {
+          if (isValidFaceObjectId(objectId)) {
             return { objectId, imageBuffer, source: 'local_file' };
           }
         }
@@ -149,8 +179,8 @@ export async function resolveFaceImageForSign(
   const profileObjectId = await getUserProfileFaceObjectId(cookies);
   if (!profileObjectId) return null;
 
-  const cachePath = path.join(FACE_IMAGES_DIR, `${profileObjectId}.jpg`);
-  const existed = !faceMemoryOnlyMode && fs.existsSync(cachePath);
+  const cachePath = resolveSafeFaceCachePath(profileObjectId);
+  const existed = !faceMemoryOnlyMode && Boolean(cachePath && fs.existsSync(cachePath));
   const imageBuffer = await downloadFaceImageByObjectId(profileObjectId, uid);
   return {
     objectId: profileObjectId,
@@ -233,13 +263,21 @@ function mutatePngBuffer(buf: Buffer): Buffer | null {
       offset = dataEnd + 4;
     }
 
-    if (!width || !height || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
+    if (
+      !width ||
+      !height ||
+      width > MAX_PNG_DIMENSION ||
+      height > MAX_PNG_DIMENSION ||
+      bitDepth !== 8 ||
+      interlace !== 0 ||
+      idatChunks.length === 0
+    ) {
       return null;
     }
     const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0;
     if (!channels) return null;
 
-    const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+    const inflated = zlib.inflateSync(Buffer.concat(idatChunks), { maxOutputLength: MAX_PNG_INFLATE_BYTES });
     const stride = width * channels;
     if (inflated.length < height * (stride + 1)) return null;
 

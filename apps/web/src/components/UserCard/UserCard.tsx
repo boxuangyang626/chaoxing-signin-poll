@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import { fetch as Fetch } from '../../utils/request';
-import enc from 'crypto-js/enc';
 import Delete from '@mui/icons-material/Delete';
 import SettingsIcon from '@mui/icons-material/Settings';
 import Typography from '@mui/material/Typography';
@@ -17,6 +16,15 @@ import { useLongPress } from '../../hooks/useLongPress';
 import { DialogChoice } from '../../pages/Start/Start';
 import { monitor_stop_api, monitor_start_api } from '../../config/api';
 import styles from './UserCard.module.css';
+
+function utf8ToBase64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
 
 interface UserCardProps {
   indb: IDBDatabase;
@@ -97,14 +105,13 @@ function UserCard(props: UserCardProps) {
         return user;
       });
     });
-    // 同时要将状态写入数据库
+    // 同时要将状态写入数据库（严禁持久化明文密码）
     const request = props.indb!.transaction(['user'], 'readwrite')
       .objectStore('user')
       .put({
         phone: target.phone,
         fid: target.fid,
         vc3: target.vc3,
-        password: target.password,
         _uid: target._uid,
         _d: target._d,
         uf: target.uf,
@@ -138,11 +145,11 @@ function UserCard(props: UserCardProps) {
         },
         config: { ...props.user.config }
       });
-      reqData = enc.Utf8.parse(payload).toString(enc.Base64);
+      reqData = utf8ToBase64(payload);
     }
 
     const result = await Fetch(`${reqAPI}/${props.user.phone}`, { method: 'POST', body: reqData });
-    switch (result.code) {
+    switch (result?.code) {
       case 200: {
         setMonitorState(props.user, true); break;
       }

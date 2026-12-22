@@ -8,6 +8,7 @@ import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import {
+  ACTIVELIST,
   CAPTCHA_CONF,
   CAPTCHA_IMAGE,
   CAPTCHA_RESULT,
@@ -25,10 +26,17 @@ import {
   USER_INFO_SSO,
   WEIXIN_PRESIGN,
 } from './configs/api';
-import { checkQRCodeExpired, checkSignCode, getSignType, preSign } from './functions/activity';
+import {
+  checkQRCodeExpired,
+  checkSignCode,
+  getCourseActivities,
+  getSignType,
+  preSign,
+} from './functions/activity';
 import { GeneralSign, GestureSign } from './functions/general';
 import { LocationSign, parsePresetAddressInput, validateLocationCoords } from './functions/location';
 import {
+  buildMultipartBuffer,
   getObjectIdFromcxPan,
   mutateImageForAntiDuplication,
   PhotoSign,
@@ -39,6 +47,7 @@ import { parseChaoxingQRCode, QRCodeSign } from './functions/qrcode';
 import { getPanToken, syncUserIdentitySso } from './functions/user';
 import {
   getOnnxAcceleratorStatus,
+  isAllowedCaptchaImageUrl,
   predictSliderXOffset,
   runYoloSliderPostprocess,
   setOnnxAcceleratorOverridesForTest,
@@ -56,17 +65,23 @@ import {
   setDeviceInfoPublicKeyPemForTest,
   setDeviceProfileMemoryOnly,
 } from './utils/chaoxingProtocol';
-import { setFaceCacheMemoryOnly } from './utils/faceHelper';
+import {
+  isValidFaceObjectId,
+  resolveSafeFaceCachePath,
+  setFaceCacheMemoryOnly,
+} from './utils/faceHelper';
 import { getJsonObject } from './utils/file';
 import { resolveHelperBaseUrl, SignHelperServer } from './utils/helperServer';
 import { renderEmailPayload, sendEmail } from './utils/mailer';
-import { clearAccountCookieJar, getAccountCookieJarSnapshot } from './utils/request';
+import { clearAccountCookieJar, getAccountCookieJarSnapshot, request } from './utils/request';
 import {
   buildEmailSubject,
+  classifySignOutcome,
   diagnoseSignFailure,
   formatLocationActivityInfo,
   isSignSuccessResult,
 } from './utils/signFeedback';
+import { atomicWriteFileSync, backupCorruptFileSync } from './utils/storagePath';
 
 // 1x1 透明 PNG，用于模拟同学拍照上传二进制图片
 const TINY_PNG_BASE64 =
@@ -241,7 +256,7 @@ function readRawBody(req: IncomingMessage): Promise<Buffer> {
 function httpRequest(
   url: string,
   options: { method?: string; headers?: Record<string, string>; body?: string } = {}
-): Promise<{ statusCode: number; body: string }> {
+): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const req = http.request(
@@ -258,6 +273,7 @@ function httpRequest(
         res.on('end', () => {
           resolve({
             statusCode: res.statusCode || 0,
+            headers: res.headers,
             body: Buffer.concat(chunks).toString('utf8'),
           });
         });
@@ -276,6 +292,7 @@ function httpRequest(
   clearAccountCookieJar();
 
   const originalUrls = {
+    ACTIVELIST: ACTIVELIST.URL,
     PPTSIGN: PPTSIGN.URL,
     PRESIGN: PRESIGN.URL,
     WEIXIN_PRESIGN: WEIXIN_PRESIGN.URL,
@@ -550,6 +567,54 @@ function httpRequest(
       return;
     }
 
+    if (u.pathname === '/active/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ data: { activeList: [] } }));
+      return;
+    }
+
+    if (u.pathname === '/net/deflate') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Encoding': 'deflate',
+      });
+      res.end(zlib.deflateSync(Buffer.from('DEFLATE_OK_PAYLOAD', 'utf8')));
+      return;
+    }
+
+    if (u.pathname === '/net/br') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Encoding': 'br',
+      });
+      res.end(zlib.brotliCompressSync(Buffer.from('BROTLI_OK_PAYLOAD', 'utf8')));
+      return;
+    }
+
+    if (u.pathname === '/net/oversize') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('A'.repeat(4096));
+      return;
+    }
+
+    if (u.pathname === '/net/set-secure-cookie') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Set-Cookie': [
+          'SEC_ONLY=SECRET_HTTPS_VAL; Path=/; Secure',
+          'EVIL_CROSS=BAD; Domain=evil.com; Path=/',
+        ],
+      });
+      res.end('ok');
+      return;
+    }
+
+    if (u.pathname === '/net/echo-cookie') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(String(req.headers.cookie || ''));
+      return;
+    }
+
     res.writeHead(404);
     res.end('Not Found');
   });
@@ -563,6 +628,7 @@ function httpRequest(
     mockBase = `http://127.0.0.1:${addr.port}`;
 
     // 在内存中将超星接口重定向到本地 Mock 服务，绝不发送真实超星请求
+    ACTIVELIST.URL = `${mockBase}/active/list`;
     PPTSIGN.URL = `${mockBase}/pptSign/stuSignajax`;
     PRESIGN.URL = `${mockBase}/newsign/preSign`;
     WEIXIN_PRESIGN.URL = `${mockBase}/weixin/preSign`;
@@ -598,7 +664,7 @@ function httpRequest(
       assert.ok(call.deviceCode.length >= 40, '缺少有效虚拟 deviceCode');
     };
 
-    console.log(blue('\n=== 开始 10 大场景全链路本地模拟演练（零真实签到 / 不动 storage.json 与 signed.json）===\n'));
+    console.log(blue('\n=== 开始 12 大场景全链路本地模拟演练（零真实签到 / 不动 storage.json 与 signed.json）===\n'));
 
     // 1. 协议层、加解密与动态 CookieJar 跨请求透传 + 启动同步 clientId
     {
@@ -642,7 +708,7 @@ function httpRequest(
       preSignResponseHtml = '<html><body>下次早点哦</body></html>';
       assert.strictEqual(await preSign({ activeId: 'SIM_PRE_3', courseId: '100', classId: '200', ...mockCookies }), 'EXPIRED');
 
-      console.log(green('✔ [1/10] 协议加密 + SSO 同步 clientId + 动态 CookieJar 跨请求保存通过'));
+      console.log(green('✔ [1/12] 协议加密 + SSO 同步 clientId + 动态 CookieJar 跨请求保存通过'));
     }
 
     // 2. 普通签到（POST + CookieJar 自动透传验证 + 成功绿卡 + 失败红卡）
@@ -696,7 +762,7 @@ function httpRequest(
       });
       assert.strictEqual(failMail.level, 'error');
       assert.ok(failMail.html.includes('签到失败 · 请立即手动补签'));
-      console.log(green('✔ [2/10] 普通签到模拟通过（POST + CookieJar 透传 + 成功绿卡 + 失败红卡）'));
+      console.log(green('✔ [2/12] 普通签到模拟通过（POST + CookieJar 透传 + 成功绿卡 + 失败红卡）'));
     }
 
     // 3. 手势签到（自动从微信页扣取 signCode + POST 提交）
@@ -722,7 +788,7 @@ function httpRequest(
 
       const failRes = await GestureSign({ name: '测试同学', activeId: 'SIM_GESTURE_FAIL', ...mockCookies });
       assert.strictEqual(isSignSuccessResult(failRes), false);
-      console.log(green('✔ [3/10] 手势签到模拟通过（微信页自动扣取 signCode=12369 + POST 提交）'));
+      console.log(green('✔ [3/12] 手势签到模拟通过（微信页自动扣取 signCode=12369 + POST 提交）'));
     }
 
     // 4. 拍照签到（云盘 0.jpg 直签 + 缺图转同学拍照代签闭环 + 幂等防重）
@@ -781,9 +847,8 @@ function httpRequest(
       const callsBeforeSubmit = signCalls.length;
       const submitRes = await httpRequest(`http://127.0.0.1:${helperPort}/api/submit`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Helper-Token': task.token },
         body: JSON.stringify({
-          token: task.token,
           imageBase64: `data:image/png;base64,${TINY_PNG_BASE64}`,
         }),
       });
@@ -795,9 +860,8 @@ function httpRequest(
 
       const dupRes = await httpRequest(`http://127.0.0.1:${helperPort}/api/submit`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Helper-Token': task.token },
         body: JSON.stringify({
-          token: task.token,
           imageBase64: `data:image/png;base64,${TINY_PNG_BASE64}`,
         }),
       });
@@ -806,7 +870,7 @@ function httpRequest(
 
       helperServer.stop();
       helperServer = null;
-      console.log(green('✔ [4/10] 拍照签到模拟通过（POST 直签 + 缺图同学代签上传闭环 + 幂等防重）'));
+      console.log(green('✔ [4/12] 拍照签到模拟通过（POST 直签 + 缺图同学代签上传闭环 + 幂等防重）'));
     }
 
     // 5. 位置签到（POST + locationResult.mockData + 抖动/收紧 + 中心点优先 + LCR007 + 坐标自检）
@@ -939,7 +1003,7 @@ function httpRequest(
 
       console.log(
         green(
-          `✔ [5/10] 位置签到模拟通过（POST + locationResult.mockData + 老师中心点优先 + errorLocation 收紧 + 本地 ${localPresetCount} 个预设正常）`
+          `✔ [5/12] 位置签到模拟通过（POST + locationResult.mockData + 老师中心点优先 + errorLocation 收紧 + 本地 ${localPresetCount} 个预设正常）`
         )
       );
 
@@ -962,10 +1026,10 @@ function httpRequest(
 
     // 6. 二维码签到增强（SIGNIN/URL/静态码解析 + 动态码过期检查 + 活动中心坐标 POST）
     {
-      const p1 = parseChaoxingQRCode('SIGNIN:aid=556677&source=15&Code=VALID_QR_CODE_100&enc=ENC_ABC_123-extra');
+      const p1 = parseChaoxingQRCode('SIGNIN:aid=556677&source=15&Code=AB-12&enc=ENC-ABC-123');
       assert.strictEqual(p1?.aid, '556677');
-      assert.strictEqual(p1?.code, 'VALID_QR_CODE_100');
-      assert.strictEqual(p1?.enc, 'ENC_ABC_123');
+      assert.strictEqual(p1?.code, 'AB-12', '含连字符的 Code 不得被截断');
+      assert.strictEqual(p1?.enc, 'ENC-ABC-123', '含连字符的 enc 不得被截断');
       assert.strictEqual(p1?.isStaticQRCode, false);
 
       const pStatic = parseChaoxingQRCode('SIGNIN:aid=556677&c=STATIC_CODE_9');
@@ -1010,7 +1074,7 @@ function httpRequest(
       assert.strictEqual(qrCall.enc, 'MOCK_QR_ENC_888');
       assert.strictEqual(JSON.parse(qrCall.location).result, 1);
       assert.strictEqual(JSON.parse(qrCall.locationResult).mockData.probability, -1);
-      console.log(green('✔ [6/10] 二维码增强模拟通过（SIGNIN/URL/静态码解析 + 过期检查 + POST locationResult）'));
+      console.log(green('✔ [6/12] 二维码增强模拟通过（SIGNIN/URL/静态码解析 + 过期检查 + POST locationResult）'));
     }
 
     // 7. 签到码签到 cpolar 远程代填闭环（kind: 'password' + checkSignCode 核对 + POST 带 signCode & 位置）
@@ -1083,7 +1147,7 @@ function httpRequest(
 
       helperServer.stop();
       helperServer = null;
-      console.log(green('✔ [7/10] 签到码远程代填闭环模拟通过（位数校验 + checkSignCode 拦截错码 + 正确码带坐标 POST）'));
+      console.log(green('✔ [7/12] 签到码远程代填闭环模拟通过（位数校验 + checkSignCode 拦截错码 + 正确码带坐标 POST）'));
     }
 
     // 8. 人脸识别签到全链路 + 防复用图像变异重传 + faceFailConfirmed=1 强确认
@@ -1135,7 +1199,7 @@ function httpRequest(
       assert.ok(faceCheckCalls.length >= 2 && faceCheckCalls.every((c) => c.signTokenValid), '人脸 signToken 验签必须全通过');
       assert.ok(lastUploadedRawBody.length > 0);
       setDeviceInfoPublicKeyPemForTest(null);
-      console.log(green('✔ [8/10] 人脸签到全链路通过（拉底照 + RSA解clientId算signToken换faceEnc + 复用风控变异重传 + faceFailConfirmed=1）'));
+      console.log(green('✔ [8/12] 人脸签到全链路通过（拉底照 + RSA解clientId算signToken换faceEnc + 复用风控变异重传 + faceFailConfirmed=1）'));
     }
 
     // 9. 滑块可选 ONNX 高精加速插口（默认静默回落 + Mock ONNX 640x640/NMS 端到端验证）
@@ -1180,7 +1244,7 @@ function httpRequest(
       assert.strictEqual(onnxX, 168);
       assert.deepStrictEqual(capturedDims, [1, 3, 640, 640]);
       setOnnxAcceleratorOverridesForTest(null);
-      console.log(green('✔ [9/10] 滑块可选 ONNX 高精加速插口通过（无模型静默回落 + 640x640 NCHW + NMS 推理验证）'));
+      console.log(green('✔ [9/12] 滑块可选 ONNX 高精加速插口通过（无模型静默回落 + 640x640 NCHW + NMS 推理验证）'));
     }
 
     // 10. 通用风控自愈闭环（同设备重复签到自动换 deviceCode + 合成 PNG 滑块过 validate_<enc2>）
@@ -1227,15 +1291,184 @@ function httpRequest(
       assert.strictEqual(signCalls[signCalls.length - 1].validate, 'MOCK_VALIDATE_PASS_999');
       assert.strictEqual(signCalls[signCalls.length - 1].enc2, 'MOCK_ENC2_TOKEN');
       console.log(
-        green(`✔ [10/10] 通用风控自愈闭环通过（同设备换 deviceCode + 纯 TS 滑块 x=${directOffset} 自动过 validate_<enc2>）`)
+        green(`✔ [10/12] 通用风控自愈闭环通过（同设备换 deviceCode + 纯 TS 滑块 x=${directOffset} 自动过 validate_<enc2>）`)
       );
+    }
+
+    // 11. P0 安全防线验证（helperServer 鉴权/大包拦截/魔数校验/安全头/500脱敏 + faceHelper路径穿越 + captcha域名白名单）
+    {
+      const secPort = await getFreePort();
+      helperServer = new SignHelperServer(secPort);
+      assert.strictEqual(helperServer.getHost(), '127.0.0.1', 'helperServer 默认必须仅监听 127.0.0.1');
+      assert.strictEqual(await helperServer.start(), true);
+
+      let expiredReason = '';
+      const photoTask = helperServer.createTask({
+        kind: 'photo',
+        activeId: 'SIM_SEC_PHOTO',
+        title: '安全演练拍照任务',
+        signType: '拍照签到',
+        onSignPhoto: async () => {
+          throw new Error('SECRET_INTERNAL_STACK_LEAK_TOKEN');
+        },
+        onExpireOrExhaust: (reason) => {
+          expiredReason = reason;
+        },
+      });
+      assert.strictEqual(photoTask.token.length, 64, 'Token 必须为 256-bit (64位hex)');
+
+      // 安全响应头验证
+      const pageRes = await httpRequest(`http://127.0.0.1:${secPort}/help?token=${photoTask.token}`);
+      assert.strictEqual(pageRes.statusCode, 200);
+      assert.strictEqual(pageRes.headers['x-frame-options'], 'DENY');
+      assert.ok(String(pageRes.headers['content-security-policy'] || '').includes('nonce-'), '必须返回带 nonce 的 CSP 头');
+      assert.ok(String(pageRes.headers['permissions-policy'] || '').includes('camera=(self)'));
+
+      // 未带 X-Helper-Token 发送 >64KB 大包必须直接 401 拒绝（防未认证内存 DoS）
+      const hugeBody = JSON.stringify({ token: photoTask.token, pad: 'x'.repeat(70 * 1024) });
+      const unauthHugeRes = await httpRequest(`http://127.0.0.1:${secPort}/api/submit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(hugeBody)),
+        },
+        body: hugeBody,
+      });
+      assert.strictEqual(unauthHugeRes.statusCode, 401, '未带 X-Helper-Token 的大包必须被 401 拦截');
+
+      // 非法图片魔数必须被 400 拒绝
+      const fakeImgRes = await httpRequest(`http://127.0.0.1:${secPort}/api/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Helper-Token': photoTask.token },
+        body: JSON.stringify({
+          imageBase64: Buffer.from('THIS_IS_NOT_A_VALID_IMAGE_FILE').toString('base64'),
+        }),
+      });
+      assert.strictEqual(fakeImgRes.statusCode, 400, '伪造图片魔数必须被拒绝');
+
+      // 500 内部异常不得泄漏原始错误消息
+      const err500Res = await httpRequest(`http://127.0.0.1:${secPort}/api/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Helper-Token': photoTask.token },
+        body: JSON.stringify({
+          imageBase64: `data:image/png;base64,${TINY_PNG_BASE64}`,
+        }),
+      });
+      assert.strictEqual(err500Res.statusCode, 500);
+      assert.ok(!err500Res.body.includes('SECRET_INTERNAL_STACK_LEAK_TOKEN'), '500 响应严禁泄露内部错误详情');
+
+      // 任务过期回调验证
+      const shortTask = helperServer.createTask({
+        kind: 'password',
+        activeId: 'SIM_SEC_EXPIRE',
+        title: '超时回调演练',
+        signType: '签到码签到',
+        ttlMs: 20,
+        onSignPassword: async () => ({ ok: false, message: 'err' }),
+        onExpireOrExhaust: (reason) => {
+          expiredReason = reason;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const expRes = await httpRequest(`http://127.0.0.1:${secPort}/api/task`, {
+        headers: { 'X-Helper-Token': shortTask.token },
+      });
+      assert.strictEqual(expRes.statusCode, 410);
+      assert.strictEqual(expiredReason, 'expired', '超时任务必须触发 onExpireOrExhaust 回调');
+
+      // faceHelper 路径穿越与非法 ID 拦截
+      assert.strictEqual(isValidFaceObjectId('../evil'), false);
+      assert.strictEqual(resolveSafeFaceCachePath('../../etc/passwd'), null);
+      assert.strictEqual(isValidFaceObjectId('VALID_OBJ_123456'), true);
+
+      // captcha 域名白名单校验
+      assert.strictEqual(isAllowedCaptchaImageUrl('https://evil.example.com/x.png'), false);
+      assert.strictEqual(isAllowedCaptchaImageUrl('http://captcha.chaoxing.com/x.png'), false);
+      assert.strictEqual(isAllowedCaptchaImageUrl('https://captcha.chaoxing.com/x.png'), true);
+      assert.strictEqual(isAllowedCaptchaImageUrl('http://127.0.0.1:8080/shade.png'), true);
+
+      helperServer.stop();
+      helperServer = null;
+      console.log(green('✔ [11/12] P0 安全防线验证通过（256-bit Token + X-Helper-Token大包拦截 + 魔数 + CSP + 500脱敏 + 路径穿越/SSRF拦截）'));
+    }
+
+    // 12. P1 可靠性、网络层、原子持久化与便携打包产物验证
+    {
+      // 结构化结果分类与否定词防误判
+      assert.strictEqual(isSignSuccessResult('签到未成功'), false, '「未成功」绝不可判为成功');
+      assert.strictEqual(isSignSuccessResult('无法成功提交'), false, '「无法成功」绝不可判为成功');
+      assert.strictEqual(isSignSuccessResult('[位置]签到成功'), true);
+      assert.strictEqual(isSignSuccessResult('[预签]您已签到过了'), true);
+      assert.strictEqual(classifySignOutcome('请求超时 timeout'), 'RETRYABLE_FAILURE');
+      assert.strictEqual(classifySignOutcome('[预签]签到已截止'), 'EXPIRED');
+      assert.strictEqual(classifySignOutcome('[位置]locationAuthError_LCR007'), 'FINAL_FAILURE');
+
+      // request.ts 自动解压 deflate & br + maxResponseBytes 上限
+      const defRes = await request(`${mockBase}/net/deflate`, { disableSignRoute: true });
+      assert.strictEqual(defRes.data, 'DEFLATE_OK_PAYLOAD', '应自动解压 deflate 响应');
+      const brRes = await request(`${mockBase}/net/br`, { disableSignRoute: true });
+      assert.strictEqual(brRes.data, 'BROTLI_OK_PAYLOAD', '应自动解压 br 响应');
+      let oversizeRejected = false;
+      try {
+        await request(`${mockBase}/net/oversize`, { disableSignRoute: true, maxResponseBytes: 1024 });
+      } catch {
+        oversizeRejected = true;
+      }
+      assert.strictEqual(oversizeRejected, true, '超出 maxResponseBytes 必须拒绝响应');
+
+      // CookieJar Secure 标志（明文 HTTP 不发送 Secure Cookie）与跨站 Domain 拒绝
+      const cookieUser = 'MOCK_COOKIE_SEC_USER';
+      clearAccountCookieJar(cookieUser);
+      await request(`${mockBase}/net/set-secure-cookie`, { userKey: cookieUser, disableSignRoute: true });
+      const echoRes = await request(`${mockBase}/net/echo-cookie`, { userKey: cookieUser, disableSignRoute: true });
+      assert.ok(!String(echoRes.data).includes('SEC_ONLY=SECRET_HTTPS_VAL'), 'Secure Cookie 严禁通过明文 HTTP 发出');
+
+      // getCourseActivities 空活动列表不抛异常
+      const emptyAct = await getCourseActivities({
+        course: { courseId: '100', classId: '200' },
+        ...mockCookies,
+      });
+      assert.strictEqual(emptyAct.status, 'empty');
+      assert.strictEqual(emptyAct.activities.length, 0);
+
+      // 原生 Buffer multipart 构造校验（零 form-data 依赖、零临时磁盘文件）
+      const mp = buildMultipartBuffer({
+        fileBuffer: Buffer.from(TINY_PNG_BASE64, 'base64'),
+        puid: 'MOCK_UID_1001',
+      });
+      assert.ok(mp.body.includes(Buffer.from('name="file"; filename="1.png"')));
+      assert.ok(mp.body.includes(Buffer.from('MOCK_UID_1001')));
+
+      // 原子写入与损坏 JSON 备份恢复验证（使用独立临时目录，绝不碰用户真实数据）
+      const tmpStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-atomic-test-'));
+      try {
+        const tmpFile = path.join(tmpStoreDir, 'state.json');
+        atomicWriteFileSync(tmpFile, JSON.stringify({ ok: true }));
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(tmpFile, 'utf8')), { ok: true });
+        fs.writeFileSync(tmpFile, '{bad-json', 'utf8');
+        const bakPath = backupCorruptFileSync(tmpFile);
+        assert.ok(bakPath && fs.existsSync(bakPath), '损坏文件必须生成 .corrupt.*.bak 备份');
+      } finally {
+        fs.rmSync(tmpStoreDir, { recursive: true, force: true });
+      }
+
+      // 校验构建产物中 configs/api.js 与 configs/prompts.js 完好存在
+      const buildConfigsDir =
+        path.basename(__dirname) === 'build'
+          ? path.join(__dirname, 'configs')
+          : path.resolve(__dirname, '../build/configs');
+      assert.ok(fs.existsSync(path.join(buildConfigsDir, 'api.js')), 'build/configs/api.js 必须存在');
+      assert.ok(fs.existsSync(path.join(buildConfigsDir, 'prompts.js')), 'build/configs/prompts.js 必须存在');
+
+      console.log(green('✔ [12/12] P1 状态机、网络解压/安全Cookie、原生Multipart、原子持久化与打包产物校验全部通过'));
     }
 
     if (!sendRealMail) {
       console.log(blue('\n提示：如需往 QQ 邮箱发送红/绿卡片演练邮件看真机效果，关节点后运行：pnpm test-sim -- --mail'));
     }
-    console.log(green('\n=== 全部 10 大场景全链路模拟演练通过！ ===\n'));
+    console.log(green('\n=== 全部 12 大场景全链路模拟演练通过！ ===\n'));
   } finally {
+    ACTIVELIST.URL = originalUrls.ACTIVELIST;
     PPTSIGN.URL = originalUrls.PPTSIGN;
     PRESIGN.URL = originalUrls.PRESIGN;
     WEIXIN_PRESIGN.URL = originalUrls.WEIXIN_PRESIGN;

@@ -7,7 +7,7 @@ import { fetch as Fetch } from '../../utils/request';
 import Box from '@mui/material/Box';
 import React, { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import { activity_api, login_api } from '../../config/api';
+import { activity_api } from '../../config/api';
 import './DashBoard.css';
 import { generalSign, getuvToken, locationSign, parseEnc, photoSign, qrcodeSign, showResultWithTransition, uploadFile } from './Helper';
 
@@ -74,6 +74,7 @@ function DashBoard() {
     setProgress(false);
     switch (activity) {
       case 'NoActivity': setSign({ activity: { name: '无签到活动' }, status: '' }); break;
+      case 'AuthFailed':
       case 'AuthRequired': setSign({ activity: { name: '需重新登录' }, status: '' }); break;
       case 'NoCourse': setSign({ activity: { name: '无课程' }, status: '' }); break;
       default: setSign({ activity: (activity as Activity), status: '' });
@@ -151,13 +152,14 @@ function DashBoard() {
     showResultWithTransition(setStatus, res);
   };
   const setEncByQRCodeImage = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const image = event.target.files![0];
+    const image = event.target.files?.[0];
+    if (!image) return;
     setScanProgress(true);
     // 对图片文件进行解析获得enc
     const enc = await parseEnc(image);
-    values['enc'] = enc;
-    const encInput = document.getElementById('input-enc');
-    encInput?.setAttribute('value', enc);
+    updateValue('enc', enc);
+    const encInput = document.getElementById('input-enc') as HTMLInputElement | null;
+    if (encInput) encInput.value = enc;
     setScanProgress(false);
   };
   const onSign_4 = async () => {
@@ -179,43 +181,21 @@ function DashBoard() {
       const request_IDBGET = db.transaction('user', 'readwrite')
         .objectStore('user')
         .get(params.phone as string);
-      request_IDBGET.onsuccess = async () => {
-        // 数据读取成功
-        setUserParams(request_IDBGET.result);
-        // 身份过期自动重新登陆
-        if (Date.now() - request_IDBGET.result.date > 432000000) {
-          const user = await Fetch(login_api, {
-            method: 'POST',
-            body: {
-              phone: request_IDBGET.result.phone,
-              password: request_IDBGET.result.password
-            }
-          });
-          if (user === 'AuthFailed') {
-            setAlert({ msg: '重新登录失败', show: true, severity: 'error' });
-          } else {
-            const userParam: UserParamsType = {
-              phone: request_IDBGET.result.phone,
-              fid: user.fid,
-              vc3: user.vc3,
-              password: request_IDBGET.result.password,
-              _uid: user._uid,
-              _d: user._d,
-              uf: user.uf,
-              name: user.name,
-              date: new Date(),
-              lv: user.lv,
-              monitor: false,
-              config: user.config
-            };
-            setUserParams(userParam);
-            // 登陆成功将新信息写入数据库
-            db.transaction('user', 'readwrite')
-              .objectStore('user').put(userParam)
-              .onsuccess = () => {
-                setAlert({ msg: '凭证已自动更新', show: true, severity: 'success' });
-              };
-          }
+      request_IDBGET.onsuccess = () => {
+        const stored = request_IDBGET.result;
+        if (!stored) return;
+        // 若旧版本曾残留明文密码，读取时主动剥离并保留原 config
+        if (stored.password !== undefined) {
+          const sanitized = { ...stored };
+          delete sanitized.password;
+          db.transaction('user', 'readwrite').objectStore('user').put(sanitized);
+          setUserParams(sanitized);
+        } else {
+          setUserParams(stored);
+        }
+        // 凭证超过 5 天提示用户返回首页重新登录（不保存明文密码自动登录）
+        if (stored.date && Date.now() - new Date(stored.date).getTime() > 432000000) {
+          setAlert({ msg: '本地登录凭证已超过 5 天，请返回首页重新登录刷新凭证', show: true, severity: 'warning' });
         }
       };
     };
@@ -372,12 +352,10 @@ function DashBoard() {
             <input id='input-latlon' className='input-area' placeholder='例: 116.417492,39.920912' type='text'
               onChange={(e) => {
                 updateValue('latlon', e.target.value);
-                console.log(values);
               }} />
             <input id='input-address' className='input-area' placeholder='如: 河南省郑州市x区x大学' type='text'
               onChange={(e) => {
                 updateValue('address', e.target.value);
-                console.log(values);
               }} />
             <br />
             <ButtonBase

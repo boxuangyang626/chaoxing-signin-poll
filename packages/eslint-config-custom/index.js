@@ -22,6 +22,11 @@ module.exports = {
     'react',
     '@typescript-eslint'
   ],
+  'settings': {
+    'react': {
+      'version': '18.2'
+    }
+  },
   'rules': {
     'semi-style': ['error', 'last'],
     'switch-colon-spacing': ['error', { 'after': true, 'before': false }],

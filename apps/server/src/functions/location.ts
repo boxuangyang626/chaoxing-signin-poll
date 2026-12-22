@@ -247,6 +247,7 @@ export const LocationSign: LocationSignType = async (args): Promise<string> => {
   }
 
   let msg = '';
+  let succeeded = false;
   const attempts: string[] = [];
 
   for (let i = 0; i < candidates.length; i++) {
@@ -300,6 +301,7 @@ export const LocationSign: LocationSignType = async (args): Promise<string> => {
     msg = formatLocationResponse(submitRes.raw);
 
     if (submitRes.ok || isLocationSignSuccess(submitRes.raw)) {
+      succeeded = true;
       break;
     }
 
@@ -308,7 +310,7 @@ export const LocationSign: LocationSignType = async (args): Promise<string> => {
     }
   }
 
-  if (!isLocationSignSuccess(msg.replace(/^\[位置\]/, '')) && attempts.length > 1 && !msg.includes('成功')) {
+  if (!succeeded && attempts.length > 1) {
     msg = `${msg}（已依次尝试 ${attempts.length} 个位置点均未通过）`;
   }
 

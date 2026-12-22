@@ -23,7 +23,7 @@ export function parseChaoxingQRCode(rawText: string): ParsedChaoxingQRCode | nul
   if (!text) return null;
 
   if (text.toUpperCase().startsWith(SIGNIN_PREFIX)) {
-    const body = text.slice(SIGNIN_PREFIX.length).split('-')[0];
+    const body = text.slice(SIGNIN_PREFIX.length).trim();
     const params: Record<string, string> = {};
     for (const seg of body.split('&')) {
       const eq = seg.indexOf('=');

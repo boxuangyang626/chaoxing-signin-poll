@@ -69,22 +69,26 @@ export const syncUserIdentitySso = async (
 
 export const userLogin = async (uname: string, password: string): Promise<string | UserCookieType> => {
   // 对齐 ChaoxingHttpClient.kt：AES/CBC/PKCS5Padding（key=iv=u2oh6Vu^HWe4_AES）同时加密账号与密码
-  const encryptedUname = encryptLoginFieldAES(uname).replace(/\+/g, '%2B');
-  const encryptedPassword = encryptLoginFieldAES(password)
-    .replace(/\+/g, '%2B')
-    .replace(/%20/g, '%2B')
-    .replace(/ /g, '%2B');
-
-  const formdata =
-    `fid=-1&uname=${encryptedUname}&password=${encryptedPassword}` +
-    '&refer=https%3A%2F%2Fi.chaoxing.com&t=true&forbidotherlogin=0&validate=&doubleFactorLogin=0&independentId=0&independentNameId=0';
+  // 使用 URLSearchParams 完整编码 Base64 中的 + / = 等字符
+  const formdata = new URLSearchParams({
+    fid: '-1',
+    uname: encryptLoginFieldAES(uname),
+    password: encryptLoginFieldAES(password),
+    refer: 'https://i.chaoxing.com',
+    t: 'true',
+    forbidotherlogin: '0',
+    validate: '',
+    doubleFactorLogin: '0',
+    independentId: '0',
+    independentNameId: '0',
+  }).toString();
 
   const result = await request(
     LOGIN.URL,
     {
       method: LOGIN.METHOD,
       headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
         'X-Requested-With': 'XMLHttpRequest',
       },
       userKey: uname,
@@ -93,7 +97,13 @@ export const userLogin = async (uname: string, password: string): Promise<string
     formdata
   );
 
-  const parsed = JSON.parse(result.data);
+  let parsed: any;
+  try {
+    parsed = JSON.parse(result.data);
+  } catch {
+    console.log('登录接口返回非 JSON 响应，请稍后重试');
+    return 'AuthFailed';
+  }
   if (parsed?.status) {
     const cookies = result.headers['set-cookie'];
     if (!cookies || cookies.length === 0) {
@@ -157,17 +167,15 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
     return 'AuthFailed';
   }
 
-  // 从 HTML 页面内容，解析出所有 courseId 和 classId，填充到数组返回
-  const data = result.data;
+  // 从 HTML 页面内容安全解析出所有 courseId 和 classId（避免 indexOf === -1 负切片）
+  const data = String(result.data || '');
   const arr: CourseType[] = [];
-  let endOfCourseId;
-  for (let i = 1; ; i++) {
-    i = data.indexOf('course_', i);
-    if (i === -1) break;
-    endOfCourseId = data.indexOf('_', i + 7);
+  const courseRegex = /course_(\d+)_(\d+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = courseRegex.exec(data)) !== null) {
     arr.push({
-      courseId: data.slice(i + 7, endOfCourseId),
-      classId: data.slice(endOfCourseId + 1, data.indexOf('"', i + 1)),
+      courseId: match[1],
+      classId: match[2],
     });
   }
 
@@ -188,10 +196,17 @@ export const getAccountInfo = async (cookies: BasicCookie): Promise<string> => {
     userKey: cookies._uid,
     disableSignRoute: true,
   });
-  const data = result.data;
-  const endOfMessageName = data.indexOf('messageName') + 20;
-  const name = data.slice(endOfMessageName, data.indexOf('"', endOfMessageName));
-  return name;
+  const data = String(result.data || '');
+  const match = data.match(/id="messageName"[^>]*value="([^"]*)"|messageName[^"]*value="([^"]*)"/i);
+  if (match) {
+    return (match[1] || match[2] || '').trim();
+  }
+  const idx = data.indexOf('messageName');
+  if (idx < 0) return '';
+  const start = idx + 20;
+  const end = data.indexOf('"', start);
+  if (end < 0) return '';
+  return data.slice(start, end).trim();
 };
 
 // 获取用户鉴权token
@@ -240,17 +255,22 @@ export const getIMParams = async (cookies: BasicCookie): Promise<IMParamsType | 
     userKey: cookies._uid,
     disableSignRoute: true,
   });
-  const data = result.data;
+  const data = String(result.data || '');
   if (data === '') {
     console.log('身份凭证似乎过期，请手动登录');
     return 'AuthFailed';
   }
-  let index = data.indexOf('id="myName"');
-  params.myName = data.slice(index + 35, data.indexOf('<', index + 35));
-  index = data.indexOf('id="myToken"');
-  params.myToken = data.slice(index + 36, data.indexOf('<', index + 36));
-  index = data.indexOf('id="myTuid"');
-  params.myTuid = data.slice(index + 35, data.indexOf('<', index + 35));
+  const extractTagContent = (id: string): string => {
+    const m = data.match(new RegExp(`id="${id}"[^>]*>([^<]*)<`, 'i'));
+    return m?.[1] ? m[1].trim() : '';
+  };
+  params.myName = extractTagContent('myName');
+  params.myToken = extractTagContent('myToken');
+  params.myTuid = extractTagContent('myTuid');
+  if (!params.myToken || !params.myTuid) {
+    console.log('未能解析到有效的 WebIM 参数，凭证可能已失效');
+    return 'AuthFailed';
+  }
   params.myPuid = cookies._uid;
 
   return { ...params };

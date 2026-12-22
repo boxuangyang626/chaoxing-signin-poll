@@ -26,6 +26,8 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # local env files
+.env
+.env.*
 .env.local
 .env.development.local
 .env.test.local
@@ -38,14 +40,16 @@ yarn-error.log*
 /*.http
 
 # runtime configs & secrets (prevent leaking personal credentials)
+data/
+apps/server/data/
 apps/server/build/configs/storage.json
 apps/server/build/configs/signed.json
 apps/server/build/configs/helper.json
 apps/server/build/configs/device-profile.json
 apps/server/build/configs/face_images/
 apps/server/build/configs/captcha.ort
-apps/server/build/configs/cpolar.log
-**/cpolar.log
+apps/server/build/configs/cpolar.log*
+**/cpolar.log*
 **/signed.json
 **/helper.json
 **/device-profile.json

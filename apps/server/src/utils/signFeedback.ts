@@ -1,7 +1,125 @@
+export type SignOutcomeCategory =
+  | 'SUCCESS'
+  | 'ALREADY_SIGNED'
+  | 'RETRYABLE_FAILURE'
+  | 'MANUAL_ACTION_REQUIRED'
+  | 'EXPIRED'
+  | 'FINAL_FAILURE';
+
+const NEGATIVE_KEYWORDS = [
+  '未成功',
+  '不成功',
+  '无法成功',
+  '未能成功',
+  '没有成功',
+  '失败',
+  '异常',
+  '错误',
+  '超时',
+  '过期',
+  '截止',
+  '结束',
+  '未通过',
+  '拒绝',
+  '无权',
+  '未配置',
+  '未找到',
+  '暂不支持',
+];
+
+const RETRYABLE_PATTERNS = [
+  /timeout/i,
+  /timed\s*out/i,
+  /econn/i,
+  /ehostunreach/i,
+  /enetunreach/i,
+  /socket\s*hang\s*up/i,
+  /aborted/i,
+  /prematurely/i,
+  /too\s*frequent/i,
+  /请求频繁/,
+  /系统繁忙/,
+  /服务器繁忙/,
+  /请稍后/,
+  /空响应/,
+  /\b502\b/,
+  /\b503\b/,
+  /\b504\b/,
+];
+
+const EXPIRED_PATTERNS = [
+  /success2/i,
+  /签到已截止/,
+  /已截止/,
+  /已结束/,
+  /下次早点哦/,
+  /活动已过期/,
+];
+
+const MANUAL_ACTION_PATTERNS = [
+  /\[二维码\]/,
+  /\[签到码\]/,
+  /\[face\]/i,
+  /checkface/i,
+  /facefail/i,
+  /validate/i,
+  /fail-need-qrcode/i,
+  /未配置位置/,
+  /0\.jpg/,
+  /人脸/,
+];
+
+function stripTypePrefix(raw: string): string {
+  return String(raw || '').trim().replace(/^\[[^\]]+\]/, '').trim();
+}
+
+/**
+ * 严格判定签到是否成功：彻底杜绝「未成功 / 无法成功」被 includes('成功') 误判为成功。
+ */
 export function isSignSuccessResult(result: string | null): boolean {
-  const text = String(result || '').trim();
-  if (!text) return false;
-  return text.includes('成功') || text.includes('已签到') || text.includes('签到过了');
+  const full = String(result || '').trim();
+  if (!full) return false;
+  if (NEGATIVE_KEYWORDS.some((kw) => full.includes(kw))) {
+    return false;
+  }
+  const core = stripTypePrefix(full);
+  if (
+    core === 'success' ||
+    core === '签到成功' ||
+    core === '代签成功' ||
+    core.startsWith('签到成功') ||
+    core.endsWith('签到成功') ||
+    core.includes('您已签到') ||
+    core.includes('已签到') ||
+    core.includes('签到过了')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function classifySignOutcome(result: string | null): SignOutcomeCategory {
+  const full = String(result || '').trim();
+  if (!full) return 'RETRYABLE_FAILURE';
+
+  if (isSignSuccessResult(full)) {
+    const core = stripTypePrefix(full);
+    if (core.includes('已签到') || core.includes('签到过了')) {
+      return 'ALREADY_SIGNED';
+    }
+    return 'SUCCESS';
+  }
+
+  if (EXPIRED_PATTERNS.some((p) => p.test(full))) {
+    return 'EXPIRED';
+  }
+  if (RETRYABLE_PATTERNS.some((p) => p.test(full))) {
+    return 'RETRYABLE_FAILURE';
+  }
+  if (MANUAL_ACTION_PATTERNS.some((p) => p.test(full))) {
+    return 'MANUAL_ACTION_REQUIRED';
+  }
+  return 'FINAL_FAILURE';
 }
 
 export function buildEmailSubject(signType: string, result: string | null): string {
@@ -29,8 +147,8 @@ export function diagnoseSignFailure(signType: string, result: string | null): st
   if (text.includes('同一设备不允许重复签到')) {
     return '超星提示同一设备不允许重复签到，自动切换虚拟 deviceCode 重试后仍受限，请立即打开学习通手动补签！';
   }
-  if (lower.includes('checkface') || lower.includes('[face]') || lower.includes('facefail')) {
-    return '本次签到活动开启了人脸识别校验，自动脚本无法替代活体刷脸，请立即打开手机学习通完成人脸签到！';
+  if (lower.includes('checkface') || lower.includes('[face]') || lower.includes('facefail') || text.includes('人脸')) {
+    return '本次签到活动开启了人脸识别校验，自动流程未能通过或已关闭自动人脸提交，请立即打开手机学习通完成人脸签到！';
   }
   if (lower.includes('success2') || text.includes('签到已截止') || text.includes('已结束')) {
     return '本次签到已截止或记为迟到状态（success2），请打开学习通确认考勤记录！';
@@ -38,8 +156,8 @@ export function diagnoseSignFailure(signType: string, result: string | null): st
   if (lower.includes('fail-need-qrcode')) {
     return '服务端要求提交有效动态二维码参数（enc），请让教室同学重新扫描最新二维码或手动签到！';
   }
-  if (text.includes('登录态已失效') || text.includes('凭证')) {
-    return '超星登录凭证可能已失效，请先在手机学习通手动补签，随后重启脚本并选择“手动登录”刷新凭证。';
+  if (text.includes('登录态已失效') || text.includes('凭证') || text.includes('无权')) {
+    return '超星登录凭证可能已失效或无该活动权限，请先在手机学习通手动补签，随后重启脚本并选择“手动登录”刷新凭证。';
   }
   if (text.includes('未配置位置')) {
     return '本地尚未配置位置签到预设坐标且活动未下发中心点，请立即打开学习通手动补签，并在重配时补充预设位置。';

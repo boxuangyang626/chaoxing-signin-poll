@@ -62,15 +62,14 @@ function Start() {
         password: password
       }
     });
-    // 登陆成功
-    if (user !== 'AuthFailed') {
+    // 登陆成功（严禁在 IndexedDB 中保存明文密码）
+    if (user && user !== 'AuthFailed') {
       setOpen(false);
       // 写入数据库
       const request = indb!.transaction(['user'], 'readwrite')
         .objectStore('user')
         .put({
           phone,
-          password,
           name: user.name, // 姓名
           _uid: user._uid,
           uf: user.uf,
@@ -109,7 +108,6 @@ function Start() {
       .objectStore('user')
       .put({
         phone: target.phone,
-        password: target.password,
         name: target.name,
         _uid: target._uid,
         uf: target.uf,
@@ -169,7 +167,7 @@ function Start() {
     // 是否创建数据表
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains('ui')) {
+      if (!db.objectStoreNames.contains('user')) {
         db.createObjectStore('user', { keyPath: 'phone' });
         console.log('数据表已创建');
       }

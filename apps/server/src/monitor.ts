@@ -1,7 +1,5 @@
-import fs from 'fs';
-import jsdom from 'jsdom';
 import { blue, red } from 'kolorist';
-import path from 'path';
+import jsdom from 'jsdom';
 import prompts from 'prompts';
 import WebSocket from 'ws';
 import { getPPTActiveInfo, getSignType, preSign, preSign2, speculateType } from './functions/activity';
@@ -100,18 +98,14 @@ async function configure(phone: string) {
     config!.mailing = mailing;
     config!.cqserver = cqserver;
 
-    const data = getJsonObject('configs/storage.json');
-    for (let i = 0; i < data.users.length; i++) {
-      if (data.users[i].phone === phone) {
-        data.users[i].monitor = monitor;
-        data.users[i].mailing = mailing;
-        data.users[i].cqserver = cqserver;
-        break;
-      }
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-empty-function
-    fs.writeFile(path.join(__dirname, './configs/storage.json'), JSON.stringify(data), 'utf8', () => { });
+    const existing = getStoredUser(phone);
+    storeUser(phone, {
+      ...(existing || {}),
+      phone,
+      monitor,
+      mailing,
+      cqserver,
+    });
   }
 
   return JSON.parse(JSON.stringify({ mailing: config!.mailing, monitor: config!.monitor, cqserver: config!.cqserver }));
@@ -242,17 +236,38 @@ async function handleMsg(this: CQ, data: string) {
   }
 }
 
-process.on('SIGINT', () => {
+const exitGracefully = () => {
   process.exit(0);
-});
+};
+process.on('SIGINT', exitGracefully);
+process.on('SIGTERM', exitGracefully);
+process.on('SIGBREAK', exitGracefully);
+
+function waitIpcInitPayload(timeoutMs = 10000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('IPC init timeout')), timeoutMs);
+    const onMessage = (msg: any) => {
+      if (msg && msg.type === 'init' && typeof msg.payload === 'string') {
+        clearTimeout(timer);
+        process.off('message', onMessage);
+        resolve(msg.payload);
+      }
+    };
+    process.on('message', onMessage);
+  });
+}
 
 // 开始运行
 (async () => {
   let params: any = {};
   let config: any = {};
-  // 若凭证由命令参数传来，直接解析赋值；否则，直接用户名密码登录获取凭证
-  if (process.argv[2] === '--auth') {
-    const auth_config = JSON.parse(Buffer.from(process.argv[4], 'base64').toString('utf8'));
+  // 优先支持通过 IPC 接收加密配置（不暴露于 argv），向下兼容旧版 --auth 参数
+  if (process.argv[2] === '--auth-ipc' || process.argv[2] === '--auth') {
+    const rawPayload =
+      process.argv[2] === '--auth-ipc'
+        ? await waitIpcInitPayload()
+        : process.argv[4];
+    const auth_config = JSON.parse(Buffer.from(rawPayload, 'base64').toString('utf8'));
     params.phone = auth_config.credentials.phone;
     params.uf = auth_config.credentials.uf;
     params._d = auth_config.credentials._d;

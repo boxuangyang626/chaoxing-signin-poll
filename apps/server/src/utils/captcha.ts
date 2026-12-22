@@ -15,6 +15,32 @@ const ONNX_MODEL_INPUT_SIZE = 640;
 const ONNX_SCORE_THRESHOLD = 0.25;
 const ONNX_NMS_IOU_THRESHOLD = 0.45;
 const ONNX_EDGE_OFFSET = 4;
+const MAX_PNG_INFLATE_BYTES = 16 * 1024 * 1024;
+const MAX_CAPTCHA_IMAGE_DIMENSION = 4096;
+
+const ALLOWED_CAPTCHA_IMAGE_HOST_SUFFIXES = [
+  '.chaoxing.com',
+  '.aichaoxing.com',
+  '.cldisk.com',
+  '.chaoxing.cc',
+];
+
+export function isAllowedCaptchaImageUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+      return true;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    return ALLOWED_CAPTCHA_IMAGE_HOST_SUFFIXES.some(
+      (suffix) => host === suffix.slice(1) || host.endsWith(suffix)
+    );
+  } catch {
+    return false;
+  }
+}
 
 const DEFAULT_ONNX_MODEL_PATH =
   path.basename(path.resolve(__dirname, '..')) === 'build'
@@ -73,10 +99,10 @@ function tryLoadOptionalOnnxRuntime(): OptionalOnnxRuntimeLike | null {
     return onnxTestOverride.ortLoader();
   }
   try {
-    // 动态加载，避免未安装 onnxruntime-node 时阻塞 TypeScript 编译与运行
+    // 静态安全加载可选依赖，杜绝 new Function / eval
+    const pkgName = 'onnxruntime-node';
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const dynamicRequire = Function('m', 'return require(m)') as (m: string) => any;
-    const mod = dynamicRequire('onnxruntime-node');
+    const mod = require(pkgName);
     if (mod?.InferenceSession && mod?.Tensor) {
       return mod as OptionalOnnxRuntimeLike;
     }
@@ -91,7 +117,7 @@ export function getOnnxAcceleratorStatus(): {
   modelExists: boolean;
   runtimeAvailable: boolean;
   ready: boolean;
-} {
+  } {
   const modelPath = onnxTestOverride?.modelPath || DEFAULT_ONNX_MODEL_PATH;
   const modelExists = fs.existsSync(modelPath);
   const runtimeAvailable = Boolean(tryLoadOptionalOnnxRuntime());
@@ -290,7 +316,15 @@ export function decodePngToGrayAndAlpha(buf: Buffer): DecodedGrayImage | null {
     offset = dataEnd + 4;
   }
 
-  if (!width || !height || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
+  if (
+    !width ||
+    !height ||
+    width > MAX_CAPTCHA_IMAGE_DIMENSION ||
+    height > MAX_CAPTCHA_IMAGE_DIMENSION ||
+    bitDepth !== 8 ||
+    interlace !== 0 ||
+    idatChunks.length === 0
+  ) {
     return null;
   }
 
@@ -301,7 +335,12 @@ export function decodePngToGrayAndAlpha(buf: Buffer): DecodedGrayImage | null {
   else if (colorType === 6) channels = 4;
   else return null;
 
-  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  let inflated: Buffer;
+  try {
+    inflated = zlib.inflateSync(Buffer.concat(idatChunks), { maxOutputLength: MAX_PNG_INFLATE_BYTES });
+  } catch {
+    return null;
+  }
   const stride = width * channels;
   if (inflated.length < height * (stride + 1)) return null;
 
@@ -549,7 +588,7 @@ export function decodeBaselineJpegToGray(buf: Buffer): DecodedGrayImage | null {
     const readBit = (): number => {
       if (bitCount === 0) {
         if (byteOffset >= buf.length) return 0;
-        let b = buf[byteOffset++];
+        const b = buf[byteOffset++];
         if (b === 0xff) {
           if (byteOffset < buf.length && buf[byteOffset] === 0x00) {
             byteOffset++;
@@ -998,6 +1037,9 @@ export async function solveChaoxingSlideCaptcha(params: {
           userKey: params.userKey,
         });
       } else {
+        if (!isAllowedCaptchaImageUrl(dataEntity.shadeImage)) {
+          throw new Error('已拦截非白名单域名的验证码底图链接');
+        }
         const shadeRes = await request(dataEntity.shadeImage, {
           method: 'GET',
           responseType: 'buffer',
@@ -1011,6 +1053,9 @@ export async function solveChaoxingSlideCaptcha(params: {
           if (predictedX === null) {
             let cutoutBuf: Buffer | null = null;
             if (dataEntity.cutoutImage) {
+              if (!isAllowedCaptchaImageUrl(dataEntity.cutoutImage)) {
+                throw new Error('已拦截非白名单域名的验证码滑块图链接');
+              }
               const cutoutRes = await request(dataEntity.cutoutImage, {
                 method: 'GET',
                 responseType: 'buffer',

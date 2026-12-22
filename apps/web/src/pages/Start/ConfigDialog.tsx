@@ -117,21 +117,18 @@ export const RenderConfig: renderConfigType = (props) => {
   };
 
   const addPresetAddress = () => {
-    setPresetAddress(prev => {
-      prev.push({
+    setPresetAddress((prev) => [
+      ...prev,
+      {
         lon: '',
         lat: '',
         address: ''
-      });
-      return [...prev];
-    });
+      }
+    ]);
   };
 
   const removePresetAddress = (i: number) => {
-    setPresetAddress(prev => {
-      prev.splice(i, 1);
-      return [...prev];
-    });
+    setPresetAddress((prev) => prev.filter((_, idx) => idx !== i));
   };
 
   return (
@@ -174,10 +171,10 @@ export const RenderConfig: renderConfigType = (props) => {
                         type="text"
                         value={preset.lon}
                         onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                          setPresetAddress(prev => {
-                            prev[i].lon = event.target.value;
-                            return [...prev];
-                          });
+                          const val = event.target.value;
+                          setPresetAddress((prev) =>
+                            prev.map((item, idx) => (idx === i ? { ...item, lon: val } : item))
+                          );
                         }}
                       />
                       <TextField
@@ -188,10 +185,10 @@ export const RenderConfig: renderConfigType = (props) => {
                         type="text"
                         value={preset.lat}
                         onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                          setPresetAddress(prev => {
-                            prev[i].lat = event.target.value;
-                            return [...prev];
-                          });
+                          const val = event.target.value;
+                          setPresetAddress((prev) =>
+                            prev.map((item, idx) => (idx === i ? { ...item, lat: val } : item))
+                          );
                         }}
                       />
                     </Box>
@@ -201,10 +198,10 @@ export const RenderConfig: renderConfigType = (props) => {
                       type="text"
                       value={preset.address}
                       onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                        setPresetAddress(prev => {
-                          prev[i].address = event.target.value;
-                          return [...prev];
-                        });
+                        const val = event.target.value;
+                        setPresetAddress((prev) =>
+                          prev.map((item, idx) => (idx === i ? { ...item, address: val } : item))
+                        );
                       }}
                       fullWidth
                       variant="outlined"
@@ -309,7 +306,7 @@ export const RenderConfig: renderConfigType = (props) => {
             margin="dense"
             id="pass"
             label="密钥"
-            type="text"
+            type="password"
             value={config.mailing.pass}
             onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
               setConfig(prev => {

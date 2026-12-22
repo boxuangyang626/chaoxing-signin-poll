@@ -18,6 +18,7 @@ export interface RequestOptions {
   method?: RequestMethodType;
   gzip?: boolean;
   timeout?: number;
+  maxResponseBytes?: number;
   responseType?: 'text' | 'buffer';
   userKey?: string;
   disableSignRoute?: boolean;
@@ -37,15 +38,50 @@ interface StoredCookie {
   domain: string;
   hostOnly: boolean;
   path: string;
+  secure: boolean;
   expiresAt: number; // Infinity 表示会话 Cookie
+  updatedAt: number;
 }
 
-// 按账号隔离的内存 CookieJar（复刻 ChaoxingHttpCookieJar.kt 域名归一化行为）
+const MAX_COOKIES_PER_ACCOUNT = 200;
+const MAX_COOKIE_ACCOUNTS = 50;
+const DEFAULT_MAX_TEXT_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_BUFFER_BYTES = 15 * 1024 * 1024;
+const SIGN_ROUTE_FAILURE_THRESHOLD = 3;
+const SIGN_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
+
+// 按账号隔离的内存 CookieJar（复刻 ChaoxingHttpCookieJar.kt 域名归一化行为 + RFC 安全约束）
 const accountCookieJars = new Map<string, Map<string, StoredCookie>>();
+
+// 域前置熔断器状态（连续连接失败后冷却直连，避免每次请求白等超时）
+const signRouteBreaker = {
+  consecutiveFailures: 0,
+  openUntil: 0,
+};
+
+export function resetSignRouteCircuitBreakerForTest(): void {
+  signRouteBreaker.consecutiveFailures = 0;
+  signRouteBreaker.openUntil = 0;
+}
+
+export function getSignRouteCircuitState(): { consecutiveFailures: number; openUntil: number; isOpen: boolean } {
+  return {
+    consecutiveFailures: signRouteBreaker.consecutiveFailures,
+    openUntil: signRouteBreaker.openUntil,
+    isOpen: Date.now() < signRouteBreaker.openUntil,
+  };
+}
 
 function canonicalCookieHost(hostname: string): string {
   const lower = hostname.toLowerCase();
   return lower === SIGN_HOSTS.DATA_XXT ? SIGN_HOSTS.ORIGIN : lower;
+}
+
+function isDomainAllowedForReqHost(cookieDomain: string, reqHost: string): boolean {
+  const normalizedDomain = canonicalCookieHost(cookieDomain);
+  const normalizedReq = canonicalCookieHost(reqHost);
+  if (!normalizedDomain || !normalizedDomain.includes('.')) return false;
+  return normalizedReq === normalizedDomain || normalizedReq.endsWith(`.${normalizedDomain}`);
 }
 
 function cookieMatchesHost(cookie: StoredCookie, reqHost: string): boolean {
@@ -77,6 +113,7 @@ function parseSetCookieHeader(rawHeader: string, reqHost: string): StoredCookie 
   let domain = canonicalCookieHost(reqHost);
   let hostOnly = true;
   let cookiePath = '/';
+  let secure = false;
   let expiresAt = Number.POSITIVE_INFINITY;
 
   for (let i = 1; i < parts.length; i++) {
@@ -87,12 +124,15 @@ function parseSetCookieHeader(rawHeader: string, reqHost: string): StoredCookie 
 
     if (attrName === 'domain' && attrVal) {
       const normalized = attrVal.replace(/^\.+/, '').toLowerCase();
-      if (normalized) {
+      // 严守 RFC 6265：只允许设置当前主机或其合法父域，拒绝跨站伪造域或单段 TLD
+      if (normalized && isDomainAllowedForReqHost(normalized, reqHost)) {
         domain = canonicalCookieHost(normalized);
         hostOnly = false;
       }
     } else if (attrName === 'path' && attrVal) {
       cookiePath = attrVal;
+    } else if (attrName === 'secure') {
+      secure = true;
     } else if (attrName === 'max-age' && attrVal !== '') {
       const sec = Number(attrVal);
       if (Number.isFinite(sec)) {
@@ -112,8 +152,25 @@ function parseSetCookieHeader(rawHeader: string, reqHost: string): StoredCookie 
     domain,
     hostOnly,
     path: cookiePath,
+    secure,
     expiresAt,
+    updatedAt: Date.now(),
   };
+}
+
+function evictCookieJarIfNeeded(jar: Map<string, StoredCookie>, now: number): void {
+  if (jar.size <= MAX_COOKIES_PER_ACCOUNT) return;
+  for (const [key, item] of jar.entries()) {
+    if (item.expiresAt <= now) {
+      jar.delete(key);
+    }
+  }
+  if (jar.size <= MAX_COOKIES_PER_ACCOUNT) return;
+  const sorted = Array.from(jar.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  const removeCount = jar.size - MAX_COOKIES_PER_ACCOUNT;
+  for (let i = 0; i < removeCount; i++) {
+    jar.delete(sorted[i][0]);
+  }
 }
 
 function saveResponseCookies(
@@ -127,6 +184,10 @@ function saveResponseCookies(
 
   let jar = accountCookieJars.get(userKey);
   if (!jar) {
+    if (accountCookieJars.size >= MAX_COOKIE_ACCOUNTS) {
+      const oldestKey = accountCookieJars.keys().next().value;
+      if (oldestKey) accountCookieJars.delete(oldestKey);
+    }
     jar = new Map<string, StoredCookie>();
     accountCookieJars.set(userKey, jar);
   }
@@ -142,6 +203,7 @@ function saveResponseCookies(
       jar.set(storageKey, parsed);
     }
   }
+  evictCookieJarIfNeeded(jar, now);
 }
 
 function parseCookieStringToMap(cookieHeader: string): Map<string, string> {
@@ -168,6 +230,7 @@ function mergeCookiesWithJar(
 ): string | undefined {
   const merged = parseCookieStringToMap(existingCookieHeader || '');
   const jar = accountCookieJars.get(userKey);
+  const isHttps = targetUrl.protocol === 'https:';
   if (jar && jar.size > 0) {
     const now = Date.now();
     const reqHost = canonicalCookieHost(targetUrl.hostname);
@@ -177,6 +240,9 @@ function mergeCookiesWithJar(
     for (const [storageKey, cookie] of jar.entries()) {
       if (cookie.expiresAt <= now) {
         jar.delete(storageKey);
+        continue;
+      }
+      if (cookie.secure && !isHttps) {
         continue;
       }
       if (cookieMatchesHost(cookie, reqHost) && cookieMatchesPath(cookie, reqPath)) {
@@ -282,6 +348,24 @@ function isLocalhost(hostname: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1';
 }
 
+function isTrustedCookieScope(hostname: string): boolean {
+  return isChaoxingDomain(hostname) || isLocalhost(hostname);
+}
+
+interface SingleRequestError extends Error {
+  phase?: 'connect' | 'response';
+  code?: string;
+}
+
+function createDecompressor(contentEncoding: string): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null {
+  const enc = String(contentEncoding || '').trim().toLowerCase();
+  if (!enc || enc === 'identity') return null;
+  if (enc.includes('br')) return zlib.createBrotliDecompress();
+  if (enc.includes('gzip') || enc.includes('x-gzip')) return zlib.createGunzip();
+  if (enc.includes('deflate')) return zlib.createInflate();
+  return null;
+}
+
 function sendSingleRequest(
   targetUrl: URL,
   options: {
@@ -289,6 +373,7 @@ function sendSingleRequest(
     headers: Record<string, any>;
     gzip?: boolean;
     timeout: number;
+    maxResponseBytes: number;
     responseType: 'text' | 'buffer';
     overrideConnectHost?: string;
     routedVia?: string;
@@ -314,11 +399,22 @@ function sendSingleRequest(
 
   return new Promise<ResponseType>((resolve, reject) => {
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let settled = false;
+    let responseReceived = false;
+    let wallTimer: NodeJS.Timeout | null = null;
+
+    const cleanupTimers = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = null;
+      }
+    };
 
     const safeResolve = (value: ResponseType) => {
       if (!settled) {
         settled = true;
+        cleanupTimers();
         resolve(value);
       }
     };
@@ -326,12 +422,31 @@ function sendSingleRequest(
     const safeReject = (err: unknown) => {
       if (!settled) {
         settled = true;
-        reject(err);
+        cleanupTimers();
+        const wrapped = (err instanceof Error ? err : new Error(String(err))) as SingleRequestError;
+        if (!wrapped.phase) {
+          wrapped.phase = responseReceived ? 'response' : 'connect';
+        }
+        reject(wrapped);
       }
     };
 
     const req = protocol.request(reqOpts, (res) => {
+      responseReceived = true;
       const contentEncoding = String(res.headers['content-encoding'] || '').toLowerCase();
+      const decompressor = createDecompressor(contentEncoding);
+
+      const pushChunk = (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > options.maxResponseBytes) {
+          req.destroy();
+          safeReject(new Error(`Response exceeded maxResponseBytes (${options.maxResponseBytes}): ${targetUrl.pathname}`));
+          return;
+        }
+        chunks.push(buf);
+      };
+
       const finish = () => {
         const merged = Buffer.concat(chunks);
         const data = options.responseType === 'buffer' ? merged : merged.toString('utf8');
@@ -343,19 +458,30 @@ function sendSingleRequest(
         });
       };
 
-      if (options.gzip && contentEncoding.includes('gzip')) {
-        const gunzip = zlib.createGunzip();
+      res.on('aborted', () => safeReject(new Error('Response aborted before completion')));
+      res.on('close', () => {
+        if (!res.complete && !settled) {
+          safeReject(new Error('Response connection closed prematurely'));
+        }
+      });
+
+      if (decompressor) {
+        let rawBytes = 0;
+        res.on('data', (rawChunk: Buffer) => {
+          rawBytes += rawChunk.length;
+          if (rawBytes > options.maxResponseBytes) {
+            req.destroy();
+            decompressor.destroy();
+            safeReject(new Error(`Compressed response exceeded limit (${options.maxResponseBytes})`));
+          }
+        });
         res.on('error', safeReject);
-        gunzip.on('error', safeReject);
-        res.pipe(gunzip);
-        gunzip.on('data', (chunk: Buffer) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
-        gunzip.on('end', finish);
+        decompressor.on('error', safeReject);
+        decompressor.on('data', pushChunk);
+        decompressor.on('end', finish);
+        res.pipe(decompressor);
       } else {
-        res.on('data', (chunk: Buffer | string) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
+        res.on('data', pushChunk);
         res.on('end', finish);
         res.on('error', safeReject);
       }
@@ -365,8 +491,18 @@ function sendSingleRequest(
 
     if (options.timeout > 0) {
       req.setTimeout(options.timeout, () => {
-        req.destroy(new Error(`Request timeout (${options.timeout}ms): ${targetUrl.toString()}`));
+        const timeoutErr = new Error(`Request idle timeout (${options.timeout}ms): ${targetUrl.hostname}${targetUrl.pathname}`) as SingleRequestError;
+        timeoutErr.code = 'ETIMEDOUT';
+        req.destroy(timeoutErr);
       });
+      // 总墙钟上限（防止慢速滴流响应永久阻塞轮询）
+      const wallTimeoutMs = Math.max(options.timeout * 2, options.timeout + 10000);
+      wallTimer = setTimeout(() => {
+        const wallErr = new Error(`Request total deadline exceeded (${wallTimeoutMs}ms): ${targetUrl.hostname}${targetUrl.pathname}`) as SingleRequestError;
+        wallErr.code = 'ETIMEDOUT';
+        req.destroy(wallErr);
+        safeReject(wallErr);
+      }, wallTimeoutMs);
     }
 
     try {
@@ -388,11 +524,10 @@ function sendSingleRequest(
 
 /**
  * 统一 HTTP/HTTPS 请求引擎：
- * 1. 自动注入带官方 schild 签名的学习通 Android User-Agent
- * 2. 按账号隔离的动态内存 CookieJar（归一化 data-xxt.aichaoxing.com 与 mobilelearn.chaoxing.com），
- *    自动保存 Set-Cookie 并透传到后续 stuSignajax 与验证码请求
- * 3. 发往 mobilelearn.chaoxing.com 的请求自动域前置到 data-xxt.aichaoxing.com，异常或 404 自动回落原域名
- * 4. 支持文本与二进制 Buffer 两种响应模式
+ * 1. 自动注入带官方 schild 签名的学习通 Android User-Agent（仅限超星/本地测试域名）
+ * 2. 按账号隔离的动态内存 CookieJar（归一化 data-xxt 与 mobilelearn，校验 Domain/Secure 与容量上限）
+ * 3. 自动解压 gzip / deflate / br 响应，强制响应体大小上限与总超时截止
+ * 4. 发往 mobilelearn.chaoxing.com 的请求自动域前置到 data-xxt.aichaoxing.com，带熔断冷却与非幂等 POST 防重投保护
  */
 const request = async (
   url: string,
@@ -402,20 +537,20 @@ const request = async (
   const method = String(options.method || 'GET').toUpperCase();
   const timeout = options.timeout ?? 15000;
   const responseType = options.responseType || 'text';
+  const maxResponseBytes =
+    options.maxResponseBytes ?? (responseType === 'buffer' ? DEFAULT_MAX_BUFFER_BYTES : DEFAULT_MAX_TEXT_BYTES);
   const userKey = String(options.userKey || 'default');
   const parsedUrl = new URL(url);
+  const trustedScope = isTrustedCookieScope(parsedUrl.hostname);
 
   const baseHeaders: Record<string, any> = { ...(options.headers || {}) };
-  if (
-    (isChaoxingDomain(parsedUrl.hostname) || isLocalhost(parsedUrl.hostname)) &&
-    !hasHeaderCaseInsensitive(baseHeaders, 'User-Agent')
-  ) {
+  if (trustedScope && !hasHeaderCaseInsensitive(baseHeaders, 'User-Agent')) {
     const profile = getOrCreateDeviceProfile(userKey);
     baseHeaders['User-Agent'] = buildChaoxingUserAgent(profile);
   }
 
-  // 自动合并内存 CookieJar
-  if (!options.disableCookieJar) {
+  // 自动合并内存 CookieJar（仅限超星及本地测试域，绝不向第三方泄漏）
+  if (!options.disableCookieJar && trustedScope) {
     const existingCookie = getHeaderCaseInsensitive(baseHeaders, 'Cookie');
     const mergedCookie = mergeCookiesWithJar(userKey, parsedUrl, existingCookie);
     if (mergedCookie) {
@@ -423,9 +558,11 @@ const request = async (
     }
   }
 
-  // 复刻 ChaoxingSignRoute：仅针对 HTTPS 的 mobilelearn.chaoxing.com 启用 data-xxt 域前置
+  // 复刻 ChaoxingSignRoute：仅针对 HTTPS 的 mobilelearn.chaoxing.com 启用 data-xxt 域前置（熔断冷却期内跳过）
+  const circuitOpen = Date.now() < signRouteBreaker.openUntil;
   const shouldUseSignRoute =
     !options.disableSignRoute &&
+    !circuitOpen &&
     parsedUrl.protocol === 'https:' &&
     parsedUrl.hostname.toLowerCase() === SIGN_HOSTS.ORIGIN;
 
@@ -442,20 +579,37 @@ const request = async (
           headers: routedHeaders,
           gzip: options.gzip,
           timeout,
+          maxResponseBytes,
           responseType,
           overrideConnectHost: SIGN_HOSTS.DATA_XXT,
           routedVia: SIGN_HOSTS.DATA_XXT,
         },
         payload
       );
+      signRouteBreaker.consecutiveFailures = 0;
+      signRouteBreaker.openUntil = 0;
       if (routedRes.statusCode !== 404) {
-        if (!options.disableCookieJar) {
+        if (!options.disableCookieJar && trustedScope) {
           saveResponseCookies(userKey, parsedUrl.hostname, routedRes.headers['set-cookie']);
         }
         return routedRes;
       }
-    } catch {
-      // 域前置通道异常时自动回落直连原域名
+    } catch (err: any) {
+      const singleErr = err as SingleRequestError;
+      signRouteBreaker.consecutiveFailures += 1;
+      if (signRouteBreaker.consecutiveFailures >= SIGN_ROUTE_FAILURE_THRESHOLD) {
+        signRouteBreaker.openUntil = Date.now() + SIGN_ROUTE_COOLDOWN_MS;
+      }
+      // 非幂等写请求在已发送/等待响应阶段超时或断开时，禁止盲目向原域名二次提交
+      const isNonIdempotent = method === 'POST' || method === 'PUT' || method === 'PATCH';
+      const isPreConnectFail =
+        singleErr?.code === 'ECONNREFUSED' ||
+        singleErr?.code === 'ENOTFOUND' ||
+        singleErr?.code === 'EHOSTUNREACH' ||
+        singleErr?.code === 'ENETUNREACH';
+      if (isNonIdempotent && !isPreConnectFail) {
+        throw err;
+      }
     }
   }
 
@@ -471,12 +625,13 @@ const request = async (
       headers: directHeaders,
       gzip: options.gzip,
       timeout,
+      maxResponseBytes,
       responseType,
       routedVia: parsedUrl.hostname,
     },
     payload
   );
-  if (!options.disableCookieJar) {
+  if (!options.disableCookieJar && trustedScope) {
     saveResponseCookies(userKey, parsedUrl.hostname, directRes.headers['set-cookie']);
   }
   return directRes;

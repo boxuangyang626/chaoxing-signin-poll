@@ -1,7 +1,12 @@
 import crypto from 'crypto';
 import fs from 'fs';
-import path from 'path';
 import { SIGN_HOSTS } from '../configs/api';
+import {
+  atomicWriteFileSync,
+  backupCorruptFileSync,
+  resolveRuntimeReadPath,
+  resolveRuntimeWritePath,
+} from './storagePath';
 
 // 超星学习通官方协议常量（与 ChaoxingSignFaker 6.7.5 客户端对齐）
 export const CHAOXING_LOGIN_AES_KEY = 'u2oh6Vu^HWe4_AES';
@@ -41,12 +46,6 @@ export interface DeviceProfile {
 }
 
 type DeviceProfileStore = Record<string, DeviceProfile>;
-
-// 无论从 build/utils 还是 src/utils 启动，统一落盘到 apps/server/build/configs/device-profile.json
-const DEVICE_PROFILE_PATH =
-  path.basename(path.resolve(__dirname, '..')) === 'build'
-    ? path.resolve(__dirname, '../configs/device-profile.json')
-    : path.resolve(__dirname, '../../build/configs/device-profile.json');
 
 let memoryProfileStore: DeviceProfileStore | null = null;
 let memoryOnlyMode = false;
@@ -93,9 +92,10 @@ function loadProfileStore(): DeviceProfileStore {
     memoryProfileStore = {};
     return memoryProfileStore;
   }
+  const readPath = resolveRuntimeReadPath('device-profile.json');
   try {
-    if (fs.existsSync(DEVICE_PROFILE_PATH)) {
-      const raw = fs.readFileSync(DEVICE_PROFILE_PATH, 'utf8').trim();
+    if (fs.existsSync(readPath)) {
+      const raw = fs.readFileSync(readPath, 'utf8').trim();
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
@@ -105,7 +105,7 @@ function loadProfileStore(): DeviceProfileStore {
       }
     }
   } catch {
-    // 档案损坏时重新初始化
+    backupCorruptFileSync(readPath);
   }
   memoryProfileStore = {};
   return memoryProfileStore;
@@ -115,8 +115,8 @@ function saveProfileStore(store: DeviceProfileStore): void {
   memoryProfileStore = store;
   if (memoryOnlyMode) return;
   try {
-    fs.mkdirSync(path.dirname(DEVICE_PROFILE_PATH), { recursive: true });
-    fs.writeFileSync(DEVICE_PROFILE_PATH, JSON.stringify(store, null, 2), 'utf8');
+    const writePath = resolveRuntimeWritePath('device-profile.json');
+    atomicWriteFileSync(writePath, JSON.stringify(store, null, 2));
   } catch {
     // 写入失败不阻断签到主流程
   }

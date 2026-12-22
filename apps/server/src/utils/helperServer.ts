@@ -6,8 +6,11 @@ import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import { parseChaoxingQRCode, ParsedChaoxingQRCode } from '../functions/qrcode';
+import { sanitizeCpolarLogLine } from './redact';
+import { getDataDir, resolveRuntimeReadPath } from './storagePath';
 
 export type HelperTaskKind = 'qr' | 'photo' | 'password';
+export type HelperTunnelMode = 'always' | 'on-demand';
 
 export interface HelperSignResult {
   ok: boolean;
@@ -25,6 +28,7 @@ export interface CreateHelperTaskInput {
   onSignQR?: (enc: string, parsed?: ParsedChaoxingQRCode) => Promise<HelperSignResult>;
   onSignPhoto?: (buffer: Buffer) => Promise<HelperSignResult>;
   onSignPassword?: (signCode: string) => Promise<HelperSignResult>;
+  onExpireOrExhaust?: (reason: 'expired' | 'exhausted', taskMeta: { activeId: string; title: string; signType: string }) => void;
 }
 
 interface HelperTask extends CreateHelperTaskInput {
@@ -36,18 +40,28 @@ interface HelperTask extends CreateHelperTaskInput {
   attempts: number;
   maxAttempts: number;
   resultMessage: string | null;
+  terminalNotified: boolean;
 }
 
 interface HelperFileConfig {
   port?: number;
+  host?: string;
   publicUrl?: string;
+  tunnelMode?: HelperTunnelMode;
 }
 
 const DEFAULT_HELPER_PORT = 5055;
+const DEFAULT_HELPER_HOST = '127.0.0.1';
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
 const MAX_QR_BODY_BYTES = 64 * 1024;
-const MAX_PHOTO_BODY_BYTES = 6 * 1024 * 1024;
+const MAX_PHOTO_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_PREAUTH_BODY_BYTES = 64 * 1024;
+const BODY_READ_TIMEOUT_MS = 15000;
 const CPOLAR_LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const CPOLAR_MAX_RECONNECTS = 5;
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_MAX_GENERAL = 120;
+const RATE_LIMIT_MAX_SUBMIT = 25;
 
 function getBuildBaseDir(): string {
   const parentDir = path.basename(path.dirname(__dirname));
@@ -57,8 +71,35 @@ function getBuildBaseDir(): string {
   return path.resolve(__dirname, '../../build');
 }
 
-export const HELPER_CONFIG_PATH = path.join(getBuildBaseDir(), 'configs', 'helper.json');
-export const CPOLAR_LOG_PATH = path.join(getBuildBaseDir(), 'configs', 'cpolar.log');
+export const HELPER_CONFIG_PATH = path.join(getDataDir(), 'helper.json');
+export const CPOLAR_LOG_PATH = path.join(getDataDir(), 'cpolar.log');
+
+export function isValidImageMagicBytes(buf: Buffer): boolean {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return false;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return true;
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function getQrDecoderAssetPath(): string {
   const candidates = [
@@ -81,8 +122,9 @@ export { parseChaoxingQRCode, ParsedChaoxingQRCode };
 
 function readHelperFileConfig(): HelperFileConfig {
   try {
-    if (!fs.existsSync(HELPER_CONFIG_PATH)) return {};
-    const raw = fs.readFileSync(HELPER_CONFIG_PATH, 'utf8').trim();
+    const cfgPath = resolveRuntimeReadPath('helper.json');
+    if (!fs.existsSync(cfgPath)) return {};
+    const raw = fs.readFileSync(cfgPath, 'utf8').trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -109,10 +151,11 @@ export function extractCpolarHttpsUrl(text: string): string | null {
 
 export function readCpolarPublicUrl(): string | null {
   try {
-    if (!fs.existsSync(CPOLAR_LOG_PATH)) return null;
-    const stat = fs.statSync(CPOLAR_LOG_PATH);
+    const logPath = resolveRuntimeReadPath('cpolar.log');
+    if (!fs.existsSync(logPath)) return null;
+    const stat = fs.statSync(logPath);
     if (Date.now() - stat.mtimeMs > CPOLAR_LOG_MAX_AGE_MS) return null;
-    const content = fs.readFileSync(CPOLAR_LOG_PATH, 'utf8');
+    const content = fs.readFileSync(logPath, 'utf8');
     return extractCpolarHttpsUrl(content);
   } catch {
     return null;
@@ -181,60 +224,104 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function buildCommonSecurityHeaders(cspNonce?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
+  };
+  if (cspNonce) {
+    headers['Content-Security-Policy'] =
+      `default-src 'self'; script-src 'self' 'nonce-${cspNonce}'; style-src 'self' 'nonce-${cspNonce}'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+  } else {
+    headers['Content-Security-Policy'] = 'default-src \'none\'; frame-ancestors \'none\'';
+  }
+  return headers;
+}
+
 function sendJson(res: ServerResponse, statusCode: number, data: Record<string, any>) {
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
+    ...buildCommonSecurityHeaders(),
   });
   res.end(body);
 }
 
-function sendHtml(res: ServerResponse, statusCode: number, html: string) {
+function sendHtml(res: ServerResponse, statusCode: number, html: string, cspNonce?: string) {
   res.writeHead(statusCode, {
     'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
+    ...buildCommonSecurityHeaders(cspNonce),
   });
   res.end(html);
+}
+
+class BodyTooLargeError extends Error {
+  public readonly statusCode = 413;
+  constructor(message = '请求数据过大') {
+    super(message);
+  }
+}
+
+class BadJsonBodyError extends Error {
+  public readonly statusCode = 400;
+  constructor(message = '请求体格式错误') {
+    super(message);
+  }
 }
 
 function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<any> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finishReject(new BadJsonBodyError('请求体读取超时'));
+    }, BODY_READ_TIMEOUT_MS);
 
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > maxBytes) {
         req.destroy();
-        reject(new Error('请求数据过大'));
+        finishReject(new BodyTooLargeError('请求数据过大'));
         return;
       }
       chunks.push(chunk);
     });
 
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       try {
         const text = Buffer.concat(chunks).toString('utf8').trim();
         resolve(text ? JSON.parse(text) : {});
       } catch {
-        reject(new Error('请求体格式错误'));
+        reject(new BadJsonBodyError('请求体格式错误'));
       }
     });
 
-    req.on('error', (err) => reject(err));
+    req.on('aborted', () => finishReject(new BadJsonBodyError('请求连接已中断')));
+    req.on('error', (err) => finishReject(err));
   });
 }
 
 const HELPER_FAVICON_SVG =
-  "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'><rect x='6' y='6' width='108' height='108' rx='26' fill='#141418' stroke='rgba(255,255,255,0.16)' stroke-width='2'/><g fill='none' stroke='#F5F5F7' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'><path d='M30 44V33q0-3 3-3h11'/><path d='M76 30h11q3 0 3 3v11'/><path d='M90 76v11q0 3-3 3H76'/><path d='M44 90H33q-3 0-3-3V76'/></g><path d='M46 61.5 55.5 71 75.5 49.5' fill='none' stroke='#FF5500' stroke-width='7.5' stroke-linecap='round' stroke-linejoin='round'/><circle cx='96' cy='24' r='4' fill='#FF5500'/></svg>";
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect x="6" y="6" width="108" height="108" rx="26" fill="#141418" stroke="rgba(255,255,255,0.16)" stroke-width="2"/><g fill="none" stroke="#F5F5F7" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"><path d="M30 44V33q0-3 3-3h11"/><path d="M76 30h11q3 0 3 3v11"/><path d="M90 76v11q0 3-3 3H76"/><path d="M44 90H33q-3 0-3-3V76"/></g><path d="M46 61.5 55.5 71 75.5 49.5" fill="none" stroke="#FF5500" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="96" cy="24" r="4" fill="#FF5500"/></svg>';
 const HELPER_FAVICON_TAG = `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,${encodeURIComponent(HELPER_FAVICON_SVG)}" />`;
 
-function renderInvalidPageHtml(message: string): string {
+function renderInvalidPageHtml(message: string, nonce: string): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -242,7 +329,7 @@ function renderInvalidPageHtml(message: string): string {
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   ${HELPER_FAVICON_TAG}
   <title>代签助手</title>
-  <style>
+  <style nonce="${nonce}">
     :root {
       --bg: #ffffff;
       --surface: #f5f5f7;
@@ -292,7 +379,7 @@ function renderInvalidPageHtml(message: string): string {
 </html>`;
 }
 
-function renderHelperPageHtml(task: HelperTask): string {
+function renderHelperPageHtml(task: HelperTask, nonce: string): string {
   const safeToken = JSON.stringify(task.token);
   const safeKind = JSON.stringify(task.kind);
   const safeCodeLength = Number.isFinite(Number(task.codeLength)) && Number(task.codeLength) > 0
@@ -371,7 +458,7 @@ function renderHelperPageHtml(task: HelperTask): string {
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   ${HELPER_FAVICON_TAG}
   <title>代签助手 · ${safeSignType}</title>
-  <style>
+  <style nonce="${nonce}">
     :root {
       --bg: #ffffff;
       --surface: #f5f5f7;
@@ -710,12 +797,15 @@ function renderHelperPageHtml(task: HelperTask): string {
     </section>
   </main>
 
-  <canvas id="workCanvas" style="display:none;"></canvas>
+  <canvas id="workCanvas" hidden></canvas>
   <script src="/assets/qr-decoder.min.js?v=2"></script>
-  <script>
+  <script nonce="${nonce}">
     (function () {
       const TOKEN = ${safeToken};
       const KIND = ${safeKind};
+      if (window.history && window.history.replaceState) {
+        try { window.history.replaceState({}, document.title, '/help'); } catch (e) {}
+      }
       let expiresAt = ${task.expiresAt};
       let stream = null;
       let scanTimer = null;
@@ -766,7 +856,10 @@ function renderHelperPageHtml(task: HelperTask): string {
 
       async function syncTaskStatus() {
         try {
-          const res = await fetch('/api/task?token=' + encodeURIComponent(TOKEN), { cache: 'no-store' });
+          const res = await fetch('/api/task', {
+            cache: 'no-store',
+            headers: { 'X-Helper-Token': TOKEN },
+          });
           const data = await res.json();
           if (!data.ok) {
             setStatus(data.message || '链接无效或已过期', 'err');
@@ -893,8 +986,8 @@ function renderHelperPageHtml(task: HelperTask): string {
         try {
           const res = await fetch('/api/submit', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token: TOKEN, qrText: clean }),
+            headers: { 'Content-Type': 'application/json', 'X-Helper-Token': TOKEN },
+            body: JSON.stringify({ qrText: clean }),
           });
           const data = await res.json();
           if (data.ok) {
@@ -1023,8 +1116,8 @@ function renderHelperPageHtml(task: HelperTask): string {
           try {
             const res = await fetch('/api/submit', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ token: TOKEN, signCode: code }),
+              headers: { 'Content-Type': 'application/json', 'X-Helper-Token': TOKEN },
+              body: JSON.stringify({ signCode: code }),
             });
             const data = await res.json();
             if (data.ok) {
@@ -1091,8 +1184,8 @@ function renderHelperPageHtml(task: HelperTask): string {
           try {
             const res = await fetch('/api/submit', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ token: TOKEN, imageBase64: selectedPhotoDataUrl }),
+              headers: { 'Content-Type': 'application/json', 'X-Helper-Token': TOKEN },
+              body: JSON.stringify({ imageBase64: selectedPhotoDataUrl }),
             });
             const data = await res.json();
             if (data.ok) {
@@ -1115,7 +1208,7 @@ function renderHelperPageHtml(task: HelperTask): string {
 </html>`;
 }
 
-function renderDemoQrPageHtml(initialEnc: string): string {
+function renderDemoQrPageHtml(initialEnc: string, nonce: string): string {
   const safeEnc = JSON.stringify(initialEnc);
   return `<!doctype html>
 <html lang="zh-CN">
@@ -1124,7 +1217,7 @@ function renderDemoQrPageHtml(initialEnc: string): string {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   ${HELPER_FAVICON_TAG}
   <title>代签联调 · 模拟教室二维码</title>
-  <style>
+  <style nonce="${nonce}">
     body {
       margin: 0;
       min-height: 100vh;
@@ -1184,7 +1277,7 @@ function renderDemoQrPageHtml(initialEnc: string): string {
     <button type="button" id="refreshBtn">换一个动态 enc</button>
   </main>
   <script src="/assets/qr-decoder.min.js?v=2"></script>
-  <script>
+  <script nonce="${nonce}">
     (function () {
       const qrImg = document.getElementById('qrImg');
       const encLabel = document.getElementById('encLabel');
@@ -1214,26 +1307,47 @@ export class SignHelperServer {
   private server: http.Server | null = null;
   private tasks = new Map<string, HelperTask>();
   private port: number;
+  private host: string;
+  private tunnelMode: HelperTunnelMode;
   private started = false;
   private stopping = false;
   private assetCache: Buffer | null = null;
   private assetGzipCache: Buffer | null = null;
   private cpolarProcess: ChildProcess | null = null;
   private cpolarRestartTimer: NodeJS.Timeout | null = null;
+  private cpolarReconnectCount = 0;
+  private cpolarFatalBlocked = false;
+  private expirySweepTimer: NodeJS.Timeout | null = null;
   private exitHookRegistered = false;
   private livePublicUrl: string | null = null;
   private managedCpolarStarted = false;
   private publicUrlWaiters: Array<(url: string | null) => void> = [];
+  private ipRateBuckets = new Map<string, { general: number[]; submit: number[] }>();
 
-  constructor(port?: number) {
+  constructor(port?: number, options?: { host?: string; tunnelMode?: HelperTunnelMode }) {
     const fileConfig = readHelperFileConfig();
     // eslint-disable-next-line turbo/no-undeclared-env-vars
     const envPort = Number(process.env.HELPER_PORT);
     this.port = port || (Number.isFinite(envPort) && envPort > 0 ? envPort : fileConfig.port || DEFAULT_HELPER_PORT);
+    // eslint-disable-next-line turbo/no-undeclared-env-vars
+    const envHost = String(process.env.HELPER_HOST || '').trim();
+    this.host = options?.host || envHost || fileConfig.host || DEFAULT_HELPER_HOST;
+    // eslint-disable-next-line turbo/no-undeclared-env-vars
+    const envMode = String(process.env.HELPER_TUNNEL_MODE || '').trim().toLowerCase();
+    const rawMode = options?.tunnelMode || (envMode === 'on-demand' || envMode === 'always' ? envMode : fileConfig.tunnelMode);
+    this.tunnelMode = rawMode === 'on-demand' ? 'on-demand' : 'always';
   }
 
   public getPort(): number {
     return this.port;
+  }
+
+  public getHost(): string {
+    return this.host;
+  }
+
+  public getTunnelMode(): HelperTunnelMode {
+    return this.tunnelMode;
   }
 
   public isStarted(): boolean {
@@ -1255,6 +1369,10 @@ export class SignHelperServer {
       return Promise.resolve(this.livePublicUrl);
     }
 
+    if (this.cpolarFatalBlocked) {
+      return Promise.resolve(null);
+    }
+
     this.stopping = false;
     this.spawnCpolarProcess();
 
@@ -1268,6 +1386,10 @@ export class SignHelperServer {
         if (!done) {
           done = true;
           clearTimeout(timer);
+          const idx = this.publicUrlWaiters.indexOf(finish);
+          if (idx >= 0) {
+            this.publicUrlWaiters.splice(idx, 1);
+          }
           resolve(url);
         }
       };
@@ -1277,7 +1399,7 @@ export class SignHelperServer {
   }
 
   private spawnCpolarProcess(): void {
-    if (this.cpolarProcess || this.stopping) return;
+    if (this.cpolarProcess || this.stopping || this.cpolarFatalBlocked) return;
 
     let child: ChildProcess;
     try {
@@ -1302,22 +1424,26 @@ export class SignHelperServer {
       const foundUrl = extractCpolarHttpsUrl(text);
       if (foundUrl && foundUrl !== this.livePublicUrl) {
         this.livePublicUrl = foundUrl;
+        this.cpolarReconnectCount = 0;
         console.log(`[代签穿透] cpolar 公网 HTTPS 已就绪: ${foundUrl}`);
         const waiters = this.publicUrlWaiters.splice(0);
         for (const cb of waiters) cb(foundUrl);
       }
 
-      // 只输出 cpolar 的关键错误/拦截提示（忽略正常 debug 噪声，避免刷屏）
+      // 只输出 cpolar 的关键错误/拦截提示（忽略正常 debug 噪声，并脱敏所有凭据字段）
       const lines = text.split(/\r?\n/);
       for (const rawLine of lines) {
         const line = rawLine.trim();
         if (!line) continue;
+        if (/(authtoken.*invalid|invalid authtoken|未实名|实名认证)/i.test(line)) {
+          this.cpolarFatalBlocked = true;
+        }
         const isDebug = /level=debug/i.test(line);
         const isError =
           /level=(error|warn|fatal)/i.test(line) ||
           /(实名|unauthorized|authtoken.*invalid|tunnel.*limit|too many)/i.test(line);
         if (!isError || (isDebug && !/(实名|unauthorized|limit)/i.test(line))) continue;
-        const safeLine = line.replace(/("User"\\?:\\?")[^"\\]+/gi, '$1***');
+        const safeLine = sanitizeCpolarLogLine(line);
         console.log(`[cpolar] ${safeLine}`);
       }
     };
@@ -1328,6 +1454,7 @@ export class SignHelperServer {
     child.on('error', (err: any) => {
       this.cpolarProcess = null;
       if (err?.code === 'ENOENT') {
+        this.cpolarFatalBlocked = true;
         console.log('[代签穿透] 未检测到 cpolar 命令，代签链接暂仅支持局域网访问');
       } else {
         console.log(`[代签穿透] cpolar 启动异常: ${err?.message || err}`);
@@ -1339,13 +1466,21 @@ export class SignHelperServer {
     child.on('exit', () => {
       this.cpolarProcess = null;
       this.livePublicUrl = null;
-      if (!this.stopping) {
-        console.log('[代签穿透] cpolar 隧道已断开，10 秒后自动重连...');
+      if (!this.stopping && !this.cpolarFatalBlocked) {
+        if (this.cpolarReconnectCount >= CPOLAR_MAX_RECONNECTS) {
+          console.log(`[代签穿透] cpolar 连续重连已达上限 (${CPOLAR_MAX_RECONNECTS} 次)，暂停自动重连`);
+          return;
+        }
+        const backoffMs = Math.min(160000, 10000 * Math.pow(2, this.cpolarReconnectCount));
+        this.cpolarReconnectCount += 1;
+        console.log(
+          `[代签穿透] cpolar 隧道已断开，${Math.round(backoffMs / 1000)} 秒后第 ${this.cpolarReconnectCount}/${CPOLAR_MAX_RECONNECTS} 次重连...`
+        );
         if (this.cpolarRestartTimer) clearTimeout(this.cpolarRestartTimer);
         this.cpolarRestartTimer = setTimeout(() => {
           this.cpolarRestartTimer = null;
           this.spawnCpolarProcess();
-        }, 10000);
+        }, backoffMs);
       }
     });
   }
@@ -1356,11 +1491,23 @@ export class SignHelperServer {
     return new Promise((resolve) => {
       const server = http.createServer((req, res) => {
         this.handleRequest(req, res).catch((err: any) => {
+          if (err instanceof BodyTooLargeError) {
+            if (!res.headersSent) sendJson(res, 413, { ok: false, message: '请求数据过大' });
+            return;
+          }
+          if (err instanceof BadJsonBodyError) {
+            if (!res.headersSent) sendJson(res, 400, { ok: false, message: err.message });
+            return;
+          }
+          console.error('[代签服务内部异常]', err?.message || err);
           if (!res.headersSent) {
-            sendJson(res, 500, { ok: false, message: err?.message || '服务器内部异常' });
+            sendJson(res, 500, { ok: false, message: '服务端处理异常，请稍后重试' });
           }
         });
       });
+
+      server.requestTimeout = 30000;
+      server.headersTimeout = 10000;
 
       server.on('error', (err: any) => {
         if (!this.started) {
@@ -1371,9 +1518,13 @@ export class SignHelperServer {
         }
       });
 
-      server.listen(this.port, '0.0.0.0', () => {
+      server.listen(this.port, this.host, () => {
         this.server = server;
         this.started = true;
+        if (!this.expirySweepTimer) {
+          this.expirySweepTimer = setInterval(() => this.cleanupExpiredTasks(), 15000);
+          this.expirySweepTimer.unref?.();
+        }
         resolve(true);
       });
     });
@@ -1387,6 +1538,12 @@ export class SignHelperServer {
       clearTimeout(this.cpolarRestartTimer);
       this.cpolarRestartTimer = null;
     }
+    if (this.expirySweepTimer) {
+      clearInterval(this.expirySweepTimer);
+      this.expirySweepTimer = null;
+    }
+    const waiters = this.publicUrlWaiters.splice(0);
+    for (const cb of waiters) cb(null);
     if (this.cpolarProcess) {
       try {
         this.cpolarProcess.kill();
@@ -1411,7 +1568,8 @@ export class SignHelperServer {
     expiresAt: number;
   } {
     this.cleanupExpiredTasks();
-    const token = randomBytes(16).toString('hex');
+    // 256-bit 随机令牌，杜绝暴力枚举
+    const token = randomBytes(32).toString('hex');
     const now = Date.now();
     const expiresAt = now + (input.ttlMs || DEFAULT_TTL_MS);
 
@@ -1425,6 +1583,7 @@ export class SignHelperServer {
       attempts: 0,
       maxAttempts: 15,
       resultMessage: null,
+      terminalNotified: false,
     };
     this.tasks.set(token, task);
 
@@ -1439,14 +1598,75 @@ export class SignHelperServer {
     };
   }
 
+  private notifyTaskTerminal(task: HelperTask, reason: 'expired' | 'exhausted'): void {
+    if (task.terminalNotified || task.used || task.isDemo) return;
+    task.terminalNotified = true;
+    try {
+      task.onExpireOrExhaust?.(reason, {
+        activeId: task.activeId,
+        title: task.title,
+        signType: task.signType,
+      });
+    } catch {
+      // 通知回调异常不影响主服务
+    }
+  }
+
   private cleanupExpiredTasks(): void {
     const now = Date.now();
     for (const [token, task] of this.tasks.entries()) {
+      if (now > task.expiresAt && !task.used) {
+        this.notifyTaskTerminal(task, 'expired');
+      }
       // 过期 10 分钟后彻底清理内存
       if (now > task.expiresAt + 10 * 60 * 1000) {
         this.tasks.delete(token);
       }
     }
+  }
+
+  private getClientIp(req: IncomingMessage): string {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      return xff.split(',')[0].trim();
+    }
+    return req.socket?.remoteAddress || 'unknown';
+  }
+
+  private checkRateLimit(req: IncomingMessage, isSubmit: boolean): boolean {
+    const ip = this.getClientIp(req);
+    const now = Date.now();
+    let bucket = this.ipRateBuckets.get(ip);
+    if (!bucket) {
+      if (this.ipRateBuckets.size > 2000) {
+        this.ipRateBuckets.clear();
+      }
+      bucket = { general: [], submit: [] };
+      this.ipRateBuckets.set(ip, bucket);
+    }
+    bucket.general = bucket.general.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    bucket.submit = bucket.submit.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+
+    if (bucket.general.length >= RATE_LIMIT_MAX_GENERAL) {
+      return false;
+    }
+    bucket.general.push(now);
+
+    if (isSubmit) {
+      if (bucket.submit.length >= RATE_LIMIT_MAX_SUBMIT) {
+        return false;
+      }
+      bucket.submit.push(now);
+    }
+    return true;
+  }
+
+  private extractHeaderOrQueryToken(req: IncomingMessage, urlObj: URL): string {
+    const headerVal = req.headers['x-helper-token'];
+    if (typeof headerVal === 'string' && headerVal.trim()) {
+      return headerVal.trim();
+    }
+    return (urlObj.searchParams.get('token') || '').trim();
   }
 
   private serveQrAsset(req: IncomingMessage, res: ServerResponse): void {
@@ -1485,6 +1705,12 @@ export class SignHelperServer {
     this.cleanupExpiredTasks();
     const urlObj = new URL(req.url || '/', `http://127.0.0.1:${this.port}`);
     const pathname = urlObj.pathname;
+    const isSubmitRoute = req.method === 'POST' && pathname === '/api/submit';
+
+    if (!this.checkRateLimit(req, isSubmitRoute)) {
+      sendJson(res, 429, { ok: false, message: '请求过于频繁，请稍后再试' });
+      return;
+    }
 
     if (req.method === 'GET' && pathname === '/health') {
       sendJson(res, 200, { ok: true, status: 'running' });
@@ -1496,42 +1722,59 @@ export class SignHelperServer {
       return;
     }
 
+    const pageNonce = randomBytes(16).toString('base64');
+
     if (req.method === 'GET' && pathname === '/help') {
-      const token = urlObj.searchParams.get('token') || '';
+      const token = this.extractHeaderOrQueryToken(req, urlObj);
       const task = this.tasks.get(token);
       if (!task) {
-        sendHtml(res, 404, renderInvalidPageHtml('未找到对应的签到任务，链接可能已过期或程序已重启。'));
+        sendHtml(res, 404, renderInvalidPageHtml('未找到对应的签到任务，链接可能已过期或程序已重启。', pageNonce), pageNonce);
         return;
       }
       if (Date.now() > task.expiresAt) {
-        sendHtml(res, 410, renderInvalidPageHtml('本次代签链接已超过有效时间，请联系同学重新获取。'));
+        this.notifyTaskTerminal(task, 'expired');
+        sendHtml(res, 410, renderInvalidPageHtml('本次代签链接已超过有效时间，请联系同学重新获取。', pageNonce), pageNonce);
         return;
       }
-      sendHtml(res, 200, renderHelperPageHtml(task));
+      sendHtml(res, 200, renderHelperPageHtml(task, pageNonce), pageNonce);
       return;
     }
 
     if (req.method === 'GET' && pathname === '/demo-qr') {
-      const token = urlObj.searchParams.get('token') || '';
+      const token = this.extractHeaderOrQueryToken(req, urlObj);
       const task = this.tasks.get(token);
       if (!task || !task.isDemo) {
-        sendHtml(res, 404, renderInvalidPageHtml('仅联调演练模式可用。'));
+        sendHtml(res, 404, renderInvalidPageHtml('仅联调演练模式可用。', pageNonce), pageNonce);
+        return;
+      }
+      if (Date.now() > task.expiresAt) {
+        sendHtml(res, 410, renderInvalidPageHtml('演练链接已过期，请重新生成。', pageNonce), pageNonce);
         return;
       }
       const enc = `DEMO_${randomBytes(4).toString('hex').toUpperCase()}`;
-      sendHtml(res, 200, renderDemoQrPageHtml(enc));
+      sendHtml(res, 200, renderDemoQrPageHtml(enc, pageNonce), pageNonce);
       return;
     }
 
     if (req.method === 'GET' && pathname === '/api/task') {
-      const token = urlObj.searchParams.get('token') || '';
+      const token = this.extractHeaderOrQueryToken(req, urlObj);
       const task = this.tasks.get(token);
       if (!task) {
         sendJson(res, 404, { ok: false, message: '链接无效或已过期' });
         return;
       }
       if (Date.now() > task.expiresAt) {
+        this.notifyTaskTerminal(task, 'expired');
         sendJson(res, 410, { ok: false, message: '链接已过期' });
+        return;
+      }
+      if (task.used) {
+        sendJson(res, 200, {
+          ok: true,
+          used: true,
+          expiresAt: task.expiresAt,
+          resultMessage: '已完成签到，本次链接已失效。',
+        });
         return;
       }
       sendJson(res, 200, {
@@ -1541,47 +1784,99 @@ export class SignHelperServer {
         signType: task.signType,
         codeLength: task.codeLength || null,
         expiresAt: task.expiresAt,
-        used: task.used,
-        resultMessage: task.resultMessage,
+        used: false,
+        resultMessage: null,
         isDemo: Boolean(task.isDemo),
       });
       return;
     }
 
-    if (req.method === 'POST' && pathname === '/api/submit') {
-      const body = await readJsonBody(req, MAX_PHOTO_BODY_BYTES);
-      const token = String(body.token || '');
-      const task = this.tasks.get(token);
+    if (isSubmitRoute) {
+      // 安全优先：先通过 X-Helper-Token / URL token 校验任务，再按 kind 限额读取请求体（防止未认证大包内存 DoS）
+      const headerToken = this.extractHeaderOrQueryToken(req, urlObj);
+      let task: HelperTask | undefined;
+      let body: any;
 
-      if (!task) {
-        sendJson(res, 404, { ok: false, message: '链接无效或已过期' });
-        return;
-      }
-      if (task.used) {
-        sendJson(res, 200, { ok: true, used: true, message: task.resultMessage || '已经完成签到，无需重复提交' });
-        return;
-      }
-      if (Date.now() > task.expiresAt) {
-        sendJson(res, 410, { ok: false, message: '本次代签链接已过期' });
-        return;
-      }
-      if (task.attempts >= task.maxAttempts) {
-        sendJson(res, 429, { ok: false, message: '尝试次数过多，本次链接已暂停使用' });
-        return;
-      }
-      if (task.submitting) {
-        sendJson(res, 409, { ok: false, message: '正在提交签到，请稍等 1 秒…' });
-        return;
-      }
+      if (headerToken) {
+        task = this.tasks.get(headerToken);
+        if (!task) {
+          sendJson(res, 404, { ok: false, message: '链接无效或已过期' });
+          return;
+        }
+        if (task.used) {
+          sendJson(res, 200, { ok: true, used: true, message: '已经完成签到，无需重复提交' });
+          return;
+        }
+        if (Date.now() > task.expiresAt) {
+          this.notifyTaskTerminal(task, 'expired');
+          sendJson(res, 410, { ok: false, message: '本次代签链接已过期' });
+          return;
+        }
+        if (task.attempts >= task.maxAttempts) {
+          this.notifyTaskTerminal(task, 'exhausted');
+          sendJson(res, 429, { ok: false, message: '尝试次数过多，本次链接已暂停使用' });
+          return;
+        }
+        if (task.submitting) {
+          sendJson(res, 409, { ok: false, message: '正在提交签到，请稍等 1 秒…' });
+          return;
+        }
 
-      if (task.kind === 'qr') {
-        if (JSON.stringify(body).length > MAX_QR_BODY_BYTES) {
+        const kindLimit = task.kind === 'photo' ? MAX_PHOTO_BODY_BYTES : MAX_QR_BODY_BYTES;
+        const contentLen = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(contentLen) && contentLen > kindLimit) {
           sendJson(res, 413, { ok: false, message: '请求数据过大' });
           return;
         }
+        body = await readJsonBody(req, kindLimit);
+      } else {
+        // 未带 X-Helper-Token 时禁止读取大请求体（拒绝未认证大包）
+        const contentLen = Number(req.headers['content-length'] || 0);
+        if (Number.isFinite(contentLen) && contentLen > MAX_PREAUTH_BODY_BYTES) {
+          sendJson(res, 401, { ok: false, message: '大请求体必须通过 X-Helper-Token 请求头进行身份校验' });
+          return;
+        }
+        body = await readJsonBody(req, MAX_PREAUTH_BODY_BYTES);
+        const bodyToken = String(body.token || '').trim();
+        task = this.tasks.get(bodyToken);
+        if (!task) {
+          sendJson(res, 404, { ok: false, message: '链接无效或已过期' });
+          return;
+        }
+        if (task.used) {
+          sendJson(res, 200, { ok: true, used: true, message: '已经完成签到，无需重复提交' });
+          return;
+        }
+        if (Date.now() > task.expiresAt) {
+          this.notifyTaskTerminal(task, 'expired');
+          sendJson(res, 410, { ok: false, message: '本次代签链接已过期' });
+          return;
+        }
+        if (task.attempts >= task.maxAttempts) {
+          this.notifyTaskTerminal(task, 'exhausted');
+          sendJson(res, 429, { ok: false, message: '尝试次数过多，本次链接已暂停使用' });
+          return;
+        }
+        if (task.submitting) {
+          sendJson(res, 409, { ok: false, message: '正在提交签到，请稍等 1 秒…' });
+          return;
+        }
+      }
+
+      const bumpAttemptAndCheckExhaust = (): boolean => {
+        task!.attempts += 1;
+        if (task!.attempts >= task!.maxAttempts && !task!.used) {
+          this.notifyTaskTerminal(task!, 'exhausted');
+          return true;
+        }
+        return false;
+      };
+
+      if (task.kind === 'qr') {
         const rawInput = String(body.qrText || body.enc || '');
         const parsedQr = parseChaoxingQRCode(rawInput);
         if (!parsedQr || (!parsedQr.enc && !parsedQr.code)) {
+          bumpAttemptAndCheckExhaust();
           sendJson(res, 400, { ok: false, message: '未识别到有效签到参数（enc / code），请对准超星签到二维码重试' });
           return;
         }
@@ -1597,10 +1892,16 @@ export class SignHelperServer {
           if (signRes.ok) {
             task.used = true;
             task.resultMessage = signRes.message;
+          } else if (task.attempts >= task.maxAttempts) {
+            this.notifyTaskTerminal(task, 'exhausted');
           }
           sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
         } catch (err: any) {
-          sendJson(res, 500, { ok: false, message: `提交签到失败: ${err?.message || err}` });
+          console.error('[代签服务][二维码提交异常]', err?.message || err);
+          if (task.attempts >= task.maxAttempts) {
+            this.notifyTaskTerminal(task, 'exhausted');
+          }
+          sendJson(res, 500, { ok: false, message: '二维码签到提交失败，请重试或手动补签' });
         } finally {
           task.submitting = false;
         }
@@ -1608,16 +1909,14 @@ export class SignHelperServer {
       }
 
       if (task.kind === 'password') {
-        if (JSON.stringify(body).length > MAX_QR_BODY_BYTES) {
-          sendJson(res, 413, { ok: false, message: '请求数据过大' });
-          return;
-        }
         const signCode = String(body.signCode || body.code || '').trim();
         if (!signCode) {
+          bumpAttemptAndCheckExhaust();
           sendJson(res, 400, { ok: false, message: '签到码不能为空，请输入老师公布的签到码' });
           return;
         }
         if (task.codeLength && task.codeLength > 0 && signCode.length !== task.codeLength) {
+          bumpAttemptAndCheckExhaust();
           sendJson(res, 400, {
             ok: false,
             message: `签到码应为 ${task.codeLength} 位（当前输入了 ${signCode.length} 位），请核对后再提交`,
@@ -1636,10 +1935,16 @@ export class SignHelperServer {
           if (signRes.ok) {
             task.used = true;
             task.resultMessage = signRes.message;
+          } else if (task.attempts >= task.maxAttempts) {
+            this.notifyTaskTerminal(task, 'exhausted');
           }
           sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
         } catch (err: any) {
-          sendJson(res, 500, { ok: false, message: `签到码提交失败: ${err?.message || err}` });
+          console.error('[代签服务][签到码提交异常]', err?.message || err);
+          if (task.attempts >= task.maxAttempts) {
+            this.notifyTaskTerminal(task, 'exhausted');
+          }
+          sendJson(res, 500, { ok: false, message: '签到码提交失败，请核对后重试' });
         } finally {
           task.submitting = false;
         }
@@ -1650,12 +1955,19 @@ export class SignHelperServer {
         const rawBase64 = String(body.imageBase64 || '');
         const cleanBase64 = rawBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
         if (!cleanBase64) {
+          bumpAttemptAndCheckExhaust();
           sendJson(res, 400, { ok: false, message: '未收到有效照片数据' });
           return;
         }
         const buffer = Buffer.from(cleanBase64, 'base64');
         if (buffer.length === 0 || buffer.length > 4 * 1024 * 1024) {
+          bumpAttemptAndCheckExhaust();
           sendJson(res, 400, { ok: false, message: '照片大小异常，请重新拍摄' });
+          return;
+        }
+        if (!isValidImageMagicBytes(buffer)) {
+          bumpAttemptAndCheckExhaust();
+          sendJson(res, 400, { ok: false, message: '仅支持上传合法的 JPEG / PNG / WebP 图片文件' });
           return;
         }
         if (!task.onSignPhoto) {
@@ -1670,10 +1982,16 @@ export class SignHelperServer {
           if (signRes.ok) {
             task.used = true;
             task.resultMessage = signRes.message;
+          } else if (task.attempts >= task.maxAttempts) {
+            this.notifyTaskTerminal(task, 'exhausted');
           }
           sendJson(res, 200, { ok: signRes.ok, used: task.used, message: signRes.message });
         } catch (err: any) {
-          sendJson(res, 500, { ok: false, message: `拍照签到提交失败: ${err?.message || err}` });
+          console.error('[代签服务][拍照提交异常]', err?.message || err);
+          if (task.attempts >= task.maxAttempts) {
+            this.notifyTaskTerminal(task, 'exhausted');
+          }
+          sendJson(res, 500, { ok: false, message: '拍照签到提交失败，请重试或手动补签' });
         } finally {
           task.submitting = false;
         }
@@ -1681,6 +1999,6 @@ export class SignHelperServer {
       }
     }
 
-    sendHtml(res, 404, renderInvalidPageHtml('请通过邮件中的完整代签链接访问。'));
+    sendHtml(res, 404, renderInvalidPageHtml('请通过邮件中的完整代签链接访问。', pageNonce), pageNonce);
   }
 }
