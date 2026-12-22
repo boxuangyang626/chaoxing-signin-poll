@@ -41,9 +41,11 @@ yarn-error.log*
 apps/server/build/configs/storage.json
 apps/server/build/configs/signed.json
 apps/server/build/configs/helper.json
+apps/server/build/configs/device-profile.json
 apps/server/build/configs/cpolar.log
 **/cpolar.log
 **/signed.json
 **/helper.json
+**/device-profile.json
 *.bak
 

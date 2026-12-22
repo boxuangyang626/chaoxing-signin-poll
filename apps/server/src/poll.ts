@@ -4,8 +4,8 @@ import path from 'path';
 import prompts from 'prompts';
 import { PromptsOptions, addressPrompts } from './configs/prompts';
 import { getActivity, getPPTActiveInfo, getSignType, preSign } from './functions/activity';
-import { GeneralSign } from './functions/general';
-import { LocationSign, validateLocationCoords } from './functions/location';
+import { GeneralSign, GestureSign } from './functions/general';
+import { ActivityCenterLocation, LocationSign, validateLocationCoords } from './functions/location';
 import { getObjectIdFromcxPan, PhotoSign, uploadPhoto } from './functions/photo';
 import { QRCodeSign } from './functions/qrcode';
 import { getAccountInfo, getCourses, getLocalUsers, getPanToken, userLogin } from './functions/user';
@@ -395,6 +395,8 @@ async function handleActivity(
             const qrRes = await QRCodeSign({
               ...params,
               activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
               enc,
               lat: loc.lat,
               lon: loc.lon,
@@ -456,72 +458,148 @@ async function handleActivity(
       await delay(delaySeconds);
     }
 
-    // 4. 预签到
-    await preSign({
+    // 4. 预签到（新版 POST /newsign/preSign + 状态识别）
+    const preSignStatus = await preSign({
       activeId,
       courseId: activity.courseId,
       classId: activity.classId,
       ...params,
     });
 
-    // 5. 根据签到类型自动签到
+    // 5. 根据预签状态与签到类型自动签到
     let result: string | null = null;
-    switch (otherId) {
-      case 4: {
-        // 位置签到
-        const presetAddress = config.monitor?.presetAddress;
-        if (Array.isArray(presetAddress) && presetAddress.length > 0) {
-          result = await LocationSign({
-            name: realname,
-            presetAddress,
-            activeId,
-            ...params,
-          });
-        } else if (config.monitor?.lon !== undefined && config.monitor?.lat !== undefined) {
-          result = await LocationSign({
-            name: realname,
-            lon: String(config.monitor.lon),
-            lat: String(config.monitor.lat),
-            address: String(config.monitor.address || ''),
-            activeId,
-            ...params,
-          });
-        } else {
-          result = '[位置]未配置位置参数预设，无法完成位置签到';
-          console.log(red(`[${formatTime()}] ${result}`));
-        }
-        break;
-      }
-      case 3: {
-        // 手势签到
-        result = await GeneralSign({ name: realname, activeId, ...params });
-        break;
-      }
-      case 5: {
-        // 签到码签到
-        result = await GeneralSign({ name: realname, activeId, ...params });
-        break;
-      }
-      case 0: {
-        if (ifphoto === 1) {
-          // 拍照签到：读取超星云盘根目录 0.jpg / 0.png
-          const objectId = await getObjectIdFromcxPan(params);
-          if (objectId === null) {
-            result = '[拍照]超星云盘根目录未找到 0.jpg 或 0.png，拍照签到失败';
-            console.log(red(`[${formatTime()}] ${result}`));
-          } else {
-            result = await PhotoSign({ name: realname, activeId, objectId, ...params });
+    if (preSignStatus === 'ALREADY_SIGNED') {
+      result = '[预签]您已签到过了';
+      console.log(green(`[${formatTime()}] 预签检测到该活动已签到，无需重复提交`));
+    } else if (preSignStatus === 'EXPIRED') {
+      result = '[预签]签到已截止';
+      console.log(red(`[${formatTime()}] 预签检测到签到已截止`));
+    } else {
+      const activityCenter: ActivityCenterLocation | null =
+        pptInfo && (pptInfo.locationLatitude || pptInfo.locationLongitude)
+          ? {
+            lat: pptInfo.locationLatitude,
+            lon: pptInfo.locationLongitude,
+            address: pptInfo.locationText || '',
+            ifopenAddress: pptInfo.ifopenAddress,
           }
-        } else {
-          // 普通签到
-          result = await GeneralSign({ name: realname, activeId, ...params });
+          : null;
+      const hasValidCenter =
+        activityCenter !== null &&
+        validateLocationCoords({
+          lon: String(activityCenter.lon ?? ''),
+          lat: String(activityCenter.lat ?? ''),
+        }) === null;
+
+      switch (otherId) {
+        case 4: {
+          // 位置签到：若活动下发了合法中心坐标自动排首位优先尝试，本地预设点紧随兜底
+          const presetAddress = config.monitor?.presetAddress;
+          if (Array.isArray(presetAddress) && presetAddress.length > 0) {
+            result = await LocationSign({
+              name: realname,
+              presetAddress,
+              activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
+              activityCenter,
+              ...params,
+            });
+          } else if (config.monitor?.lon !== undefined && config.monitor?.lat !== undefined) {
+            result = await LocationSign({
+              name: realname,
+              lon: String(config.monitor.lon),
+              lat: String(config.monitor.lat),
+              address: String(config.monitor.address || ''),
+              activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
+              activityCenter,
+              ...params,
+            });
+          } else if (hasValidCenter) {
+            result = await LocationSign({
+              name: realname,
+              presetAddress: [],
+              activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
+              activityCenter,
+              ...params,
+            });
+          } else {
+            result = '[位置]未配置位置参数预设，无法完成位置签到';
+            console.log(red(`[${formatTime()}] ${result}`));
+          }
+          break;
         }
-        break;
-      }
-      default: {
-        result = `[未知]暂不支持的签到类型(otherId=${otherId})`;
-        console.log(yellow(`[${formatTime()}] ${result}`));
-        break;
+        case 3: {
+          // 手势签到：自动从微信端扣取老师设定的手势码（活动开启定位时顺带提交坐标）
+          const gestureLoc =
+            Number(pptInfo?.ifopenAddress) === 1
+              ? hasValidCenter
+                ? {
+                  lat: String(activityCenter!.lat),
+                  lon: String(activityCenter!.lon),
+                  address: String(activityCenter!.address || ''),
+                }
+                : getDefaultLocationForQr(config)
+              : null;
+          result = await GestureSign({
+            name: realname,
+            activeId,
+            courseId: activity.courseId,
+            classId: activity.classId,
+            location: gestureLoc,
+            ...params,
+          });
+          break;
+        }
+        case 5: {
+          // 签到码签到
+          result = await GeneralSign({
+            name: realname,
+            activeId,
+            courseId: activity.courseId,
+            classId: activity.classId,
+            ...params,
+          });
+          break;
+        }
+        case 0: {
+          if (ifphoto === 1) {
+            // 拍照签到：读取超星云盘根目录 0.jpg / 0.png
+            const objectId = await getObjectIdFromcxPan(params);
+            if (objectId === null) {
+              result = '[拍照]超星云盘根目录未找到 0.jpg 或 0.png，拍照签到失败';
+              console.log(red(`[${formatTime()}] ${result}`));
+            } else {
+              result = await PhotoSign({
+                name: realname,
+                activeId,
+                courseId: activity.courseId,
+                classId: activity.classId,
+                objectId,
+                ...params,
+              });
+            }
+          } else {
+            // 普通签到
+            result = await GeneralSign({
+              name: realname,
+              activeId,
+              courseId: activity.courseId,
+              classId: activity.classId,
+              ...params,
+            });
+          }
+          break;
+        }
+        default: {
+          result = `[未知]暂不支持的签到类型(otherId=${otherId})`;
+          console.log(yellow(`[${formatTime()}] ${result}`));
+          break;
+        }
       }
     }
 
@@ -559,6 +637,8 @@ async function handleActivity(
           const photoRes = await PhotoSign({
             name: realname,
             activeId,
+            courseId: activity.courseId,
+            classId: activity.classId,
             objectId: uploadRes.objectId,
             ...params,
           });

@@ -1,17 +1,31 @@
-import { ACTIVELIST, ANALYSIS, ANALYSIS2, CHAT_GROUP, PPTACTIVEINFO, PRESIGN } from '../configs/api';
+import {
+  ACTIVELIST,
+  CHAT_GROUP,
+  CHECK_SIGN_CODE,
+  PPTACTIVEINFO,
+  PRESIGN,
+  SIGN_DETAIL,
+  WEIXIN_PRESIGN,
+} from '../configs/api';
 import { cookieSerialize, request } from '../utils/request';
+
+export type PreSignStatus = 'READY' | 'ALREADY_SIGNED' | 'EXPIRED' | 'NO_PERMISSION';
+
+const SIGNED_STATUSES = new Set([1, 2, 3, 9]);
+const PRIMARY_ATTEND_STATUS_PATTERN = /"primaryAttend"\s*:\s*\{[^{}]*?"status"\s*:\s*(\d+)/;
+const SIGN_STATUS_PATTERN = /signstatus\s*=\s*(\d+)/;
+const WEIXIN_SIGN_CODE_PATTERN = /id="signCode"\s+value="([^"]+)"/;
 
 /**
  * 返回一个签到信息对象 {activeId, name, courseId, classId, otherId}
  * @param {{courseId:string, classId:string}[]} courses
  */
-export const traverseCourseActivity = async (args: BasicCookie & { courses: CourseType[]; }): Promise<string | Activity> => {
+export const traverseCourseActivity = async (args: BasicCookie & { courses: CourseType[] }): Promise<string | Activity> => {
   console.log('正在查询有效签到活动，等待时间视网络情况而定...');
   const { courses, ...cookies } = args;
   let i = 0;
   let tasks: Promise<any>[] = [];
 
-  // 特殊情况，只有一门课
   if (courses.length === 1) {
     try {
       return await getActivity({ course: courses[0], ...cookies });
@@ -22,17 +36,12 @@ export const traverseCourseActivity = async (args: BasicCookie & { courses: Cour
   }
 
   tasks.push(getActivity({ course: courses[0], ...cookies }));
-  // 一次请求五个，全部reject或有一个成功则进行下一次请求
   for (i = 1; i < courses.length; i++) {
-    // 课程请求加入任务数组
     tasks.push(getActivity({ course: courses[i], ...cookies }));
-    // 一轮提交5个，若处于最后一个且此轮还不够5个，提交此轮全部
     if (i % 5 === 0 || i === courses.length - 1) {
       try {
-        // 任务数组中任意一个成功就返回；否则，抛出异常
         return await Promise.any(tasks);
       } catch (error) { /* empty */ }
-      // 每轮请求任务组之后，清空任务数组供下轮使用
       tasks = [];
     }
   }
@@ -45,7 +54,7 @@ export const traverseCourseActivity = async (args: BasicCookie & { courses: Cour
  * @returns 签到信息对象
  */
 export const getActivity = async (
-  args: BasicCookie & { course: CourseType; skipActiveIds?: Set<string> | string[]; }
+  args: BasicCookie & { course: CourseType; skipActiveIds?: Set<string> | string[] }
 ): Promise<string | Activity> => {
   const { course, skipActiveIds, ...cookies } = args;
   const skipSet = skipActiveIds
@@ -58,11 +67,11 @@ export const getActivity = async (
       headers: {
         Cookie: cookieSerialize(cookies),
       },
+      userKey: cookies._uid,
     }
   );
 
   const data = JSON.parse(result.data);
-  // 判断是否请求成功
   if (data.data !== null) {
     const activeList: any[] = Array.isArray(data.data.activeList) ? data.data.activeList : [];
     const now = Date.now();
@@ -77,7 +86,6 @@ export const getActivity = async (
       if (item.startTime && (now - Number(item.startTime)) / 1000 >= 7200) continue;
 
       const activeId = String(item.id);
-      // 跳过已签过的活动，防止同课程旧签到挡住新签到
       if (skipSet?.has(activeId)) continue;
 
       console.log(`检测到活动：${item.nameOne}`);
@@ -93,71 +101,158 @@ export const getActivity = async (
     console.log('请求似乎有些频繁，获取数据为空!');
     return 'Too Frequent';
   }
-  // 此课程当前没有未处理的有效签到活动
   throw 'Not Available';
 };
 
 /**
  * 根据 activeId 请求获得签到信息
  */
-export const getPPTActiveInfo = async ({ activeId, ...cookies }: BasicCookie & { activeId: string; }) => {
+export const getPPTActiveInfo = async ({ activeId, ...cookies }: BasicCookie & { activeId: string }) => {
   const result = await request(`${PPTACTIVEINFO.URL}?activeId=${activeId}`, {
     headers: {
       Cookie: cookieSerialize(cookies),
     },
+    userKey: cookies._uid,
   });
 
   return JSON.parse(result.data).data;
 };
 
-// 预签到请求
-export const preSign = async (args: BasicCookie & { activeId: string; courseId: string; classId: string; }) => {
-  const { activeId, classId, courseId, ...cookies } = args;
-  await request(
-    `${PRESIGN.URL}?courseId=${courseId}&classId=${classId}&activePrimaryId=${activeId}&general=1&sys=1&ls=1&appType=15&&tid=&uid=${args._uid}&ut=s`,
+/**
+ * 新版预签到请求（对齐 ChaoxingSigner.kt）：
+ * 走 POST /newsign/preSign（由 request.ts 自动经 data-xxt.aichaoxing.com 域前置），
+ * 移除已被官方废弃的 analysis / analysis2 请求，并解析预签状态
+ */
+export const preSign = async (
+  args: BasicCookie & { activeId: string; courseId: string; classId: string; ext?: string }
+): Promise<PreSignStatus> => {
+  const { activeId, classId, courseId, ext = '', ...cookies } = args;
+  const query = new URLSearchParams({
+    courseId: String(courseId || '0'),
+    classId: String(classId || '0'),
+    activePrimaryId: String(activeId || ''),
+    general: '1',
+    sys: '1',
+    ls: '1',
+    appType: '15',
+    uid: String(cookies._uid || ''),
+    isTeacherViewOpen: '0',
+  });
+
+  const res = await request(
+    `${PRESIGN.URL}?${query.toString()}`,
     {
+      method: 'POST',
       headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
         Cookie: cookieSerialize(cookies),
       },
-    }
+      userKey: cookies._uid,
+    },
+    `ext=${encodeURIComponent(ext)}`
   );
-  console.log('[预签]已请求');
 
-  // analysis
-  const analysisResult = await request(
-    `${ANALYSIS.URL}?vs=1&DB_STRATEGY=RANDOM&aid=${activeId}`,
-    {
-      headers: {
-        Cookie: cookieSerialize(cookies),
-      },
-    }
-  );
-  let code: string = analysisResult.data;
-  const code_start = code.indexOf('code=\'+\'') + 8;
-  code = code.substring(code_start, code.length);
-  const code_end = code.indexOf('\'');
-  code = code.substring(0, code_end);
+  const body = String(res.data || '');
+  console.log(`[预签]已请求 (route=${res.routedVia || 'direct'}, code=${res.statusCode || 200})`);
 
-  // analysis2
-  const analysis2Result = await request(
-    `${ANALYSIS2.URL}?DB_STRATEGY=RANDOM&code=${code}`,
-    {
-      headers: {
-        Cookie: cookieSerialize(cookies),
-      },
-    }
-  );
-  console.log(`analysis 请求结果：${analysis2Result.data}`);
+  if (res.statusCode === 302 || body.includes('校验失败，未查询到活动数据')) {
+    return 'NO_PERMISSION';
+  }
+  if (body.includes('下次早点哦')) {
+    return 'EXPIRED';
+  }
 
-  // sleep for 500ms.
-  await new Promise<void>(resolve =>
-    setTimeout(async () => {
-      resolve();
-    }, 500),
-  );
+  const primaryMatch = body.match(PRIMARY_ATTEND_STATUS_PATTERN) || body.match(SIGN_STATUS_PATTERN);
+  if (primaryMatch && primaryMatch[1]) {
+    const statusNum = Number(primaryMatch[1]);
+    if (SIGNED_STATUSES.has(statusNum)) {
+      return 'ALREADY_SIGNED';
+    }
+  }
+
+  return 'READY';
 };
 
-export const preSign2 = async (args: BasicCookie & { activeId: string; chatId: string; _uid: string; tuid: string; }) => {
+/**
+ * 从微信端签到页自动提取手势签到码（复刻 ChaoxingGestureSigner.getGestureSignCode）
+ */
+export const getGestureSignCode = async (
+  args: BasicCookie & { activeId: string }
+): Promise<string | null> => {
+  const { activeId, ...cookies } = args;
+  const query = new URLSearchParams({
+    activeId: String(activeId),
+    puid: String(cookies._uid || ''),
+  });
+  const res = await request(`${WEIXIN_PRESIGN.URL}?${query.toString()}`, {
+    method: 'GET',
+    headers: {
+      Cookie: cookieSerialize(cookies),
+    },
+    userKey: cookies._uid,
+    disableSignRoute: true,
+  });
+  const body = String(res.data || '');
+  const match = body.match(WEIXIN_SIGN_CODE_PATTERN);
+  return match && match[1] ? match[1].trim() : null;
+};
+
+/**
+ * 校验手势码或签到码是否正确
+ */
+export const checkSignCode = async (
+  args: BasicCookie & { activeId: string; signCode: string }
+): Promise<boolean> => {
+  const { activeId, signCode, ...cookies } = args;
+  const query = new URLSearchParams({
+    activeId: String(activeId),
+    signCode: String(signCode),
+  });
+  const res = await request(`${CHECK_SIGN_CODE.URL}?${query.toString()}`, {
+    method: 'GET',
+    headers: {
+      Cookie: cookieSerialize(cookies),
+    },
+    userKey: cookies._uid,
+  });
+  try {
+    return Number(JSON.parse(res.data)?.result) === 1;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 检查动态二维码是否已过期（复刻 ChaoxingQRCodeSigner.isQRCodeExpired）
+ */
+export const checkQRCodeExpired = async (
+  args: BasicCookie & { activeId: string; code: string }
+): Promise<boolean | null> => {
+  const { activeId, code, ...cookies } = args;
+  if (!code) return null;
+  const query = new URLSearchParams({
+    activePrimaryId: String(activeId),
+    type: '1',
+    msg: String(code),
+  });
+  try {
+    const res = await request(`${SIGN_DETAIL.URL}?${query.toString()}`, {
+      method: 'GET',
+      headers: {
+        Cookie: cookieSerialize(cookies),
+      },
+      userKey: cookies._uid,
+    });
+    const json = JSON.parse(res.data);
+    return Number(json?.isOver) === 1 || String(json?.signCode || '') !== String(code);
+  } catch {
+    return null;
+  }
+};
+
+export const preSign2 = async (
+  args: BasicCookie & { activeId: string; chatId: string; _uid: string; tuid: string }
+) => {
   const { activeId, chatId, tuid, ...cookies } = args;
   const result = await request(
     `${CHAT_GROUP.PRESTUSIGN.URL}?activeId=${activeId}&code=&uid=${cookies._uid}&courseId=null&classId=0&general=0&chatId=${chatId}&appType=0&tid=${tuid}&atype=null&sys=0`,
@@ -165,6 +260,7 @@ export const preSign2 = async (args: BasicCookie & { activeId: string; chatId: s
       headers: {
         Cookie: cookieSerialize(cookies),
       },
+      userKey: cookies._uid,
     }
   );
   console.log('[预签]已请求');
@@ -182,7 +278,6 @@ export const speculateType = (text: string) => {
   } else if (text.includes('二维码')) {
     return 'qr';
   }
-  // 普通、手势
   return 'general';
 };
 

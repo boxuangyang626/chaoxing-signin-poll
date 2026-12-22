@@ -1,7 +1,7 @@
 import prompts from 'prompts';
 import { blue, red } from 'kolorist';
 import { getPPTActiveInfo, preSign, traverseCourseActivity } from './functions/activity';
-import { GeneralSign } from './functions/general';
+import { GeneralSign, GestureSign } from './functions/general';
 import { LocationSign, parsePresetAddressInput, presetAddressChoices } from './functions/location';
 import { getObjectIdFromcxPan, PhotoSign } from './functions/photo';
 import { QRCodeSign } from './functions/qrcode';
@@ -73,7 +73,18 @@ const PromptsOptions = {
       const { altitude } = await prompts({ type: 'text', name: 'altitude', message: '海拔', initial: '100' });
       const lat = lnglat.substring(lnglat.indexOf(',') + 1, lnglat.length);
       const lon = lnglat.substring(0, lnglat.indexOf(','));
-      await QRCodeSign({ ...params, activeId: activity.activeId, enc, lat, lon, address, name, altitude });
+      await QRCodeSign({
+        ...params,
+        activeId: activity.activeId,
+        courseId: activity.courseId,
+        classId: activity.classId,
+        enc,
+        lat,
+        lon,
+        address,
+        name,
+        altitude,
+      });
       break;
     }
     case 4: {
@@ -126,7 +137,7 @@ const PromptsOptions = {
     }
     case 3: {
       // 手势签到
-      await GeneralSign({ ...activity, ...params, name });
+      await GestureSign({ ...activity, ...params, name });
       break;
     }
     case 5: {
@@ -143,10 +154,23 @@ const PromptsOptions = {
         // 获取照片objectId
         const objectId = await getObjectIdFromcxPan(params);
         if (objectId === null) return null;
-        await PhotoSign({ ...params, activeId: activity.activeId, objectId, name });
+        await PhotoSign({
+          ...params,
+          activeId: activity.activeId,
+          courseId: activity.courseId,
+          classId: activity.classId,
+          objectId,
+          name,
+        });
       } else {
         // 普通签到
-        await GeneralSign({ ...params, activeId: activity.activeId, name });
+        await GeneralSign({
+          ...params,
+          activeId: activity.activeId,
+          courseId: activity.courseId,
+          classId: activity.classId,
+          name,
+        });
       }
     }
   }

@@ -1,6 +1,10 @@
-import cryptojs from 'crypto-js';
 import { blue } from 'kolorist';
-import { ACCOUNTMANAGE, COURSELIST, LOGIN, PANTOKEN, WEBIM } from '../configs/api';
+import { ACCOUNTMANAGE, COURSELIST, LOGIN, PANTOKEN, USER_INFO_SSO, WEBIM } from '../configs/api';
+import {
+  buildEncryptedDeviceInfo,
+  encryptLoginFieldAES,
+  updateDeviceProfile,
+} from '../utils/chaoxingProtocol';
 import { getJsonObject } from '../utils/file';
 import { cookieSerialize, request } from '../utils/request';
 
@@ -17,18 +21,64 @@ const DefaultParams: UserCookieType = {
   lv: '',
 };
 
+/**
+ * 向 sso.chaoxing.com 上报 RSA 加密的设备指纹，同步 clientId（供人脸签到签名与环境校验使用）
+ */
+export const syncUserIdentitySso = async (
+  cookies: BasicCookie & { fid?: string },
+  accountKey?: string
+): Promise<{ clientId?: string; fid?: string; name?: string; puid?: string } | null> => {
+  const key = String(accountKey || cookies._uid || 'default');
+  try {
+    const encryptedData = buildEncryptedDeviceInfo(key);
+    const body = new URLSearchParams({ data: encryptedData }).toString();
+    const res = await request(
+      USER_INFO_SSO.URL,
+      {
+        method: USER_INFO_SSO.METHOD,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Cookie: cookieSerialize(cookies),
+        },
+        userKey: key,
+        disableSignRoute: true,
+      },
+      body
+    );
+    const parsed = JSON.parse(res.data);
+    const msg = parsed?.msg;
+    if (!msg || typeof msg !== 'object') return null;
+
+    const clientId = msg.clientId ? String(msg.clientId) : undefined;
+    if (clientId) {
+      updateDeviceProfile(key, { clientId });
+      if (cookies._uid && String(cookies._uid) !== key) {
+        updateDeviceProfile(String(cookies._uid), { clientId });
+      }
+    }
+    return {
+      clientId,
+      fid: msg.fid !== undefined && msg.fid !== null ? String(msg.fid) : undefined,
+      name: msg.name ? String(msg.name) : undefined,
+      puid: msg.puid !== undefined && msg.puid !== null ? String(msg.puid) : undefined,
+    };
+  } catch {
+    return null;
+  }
+};
+
 export const userLogin = async (uname: string, password: string): Promise<string | UserCookieType> => {
-  // 密码加密
-  const wordArray = cryptojs.enc.Utf8.parse('u2oh6Vu^HWe40fj');
-  const encryptedPassword = cryptojs.DES.encrypt(password, wordArray, {
-    mode: cryptojs.mode.ECB,
-    padding: cryptojs.pad.Pkcs7,
-  });
-  password = encryptedPassword.ciphertext.toString();
+  // 对齐 ChaoxingHttpClient.kt：AES/CBC/PKCS5Padding（key=iv=u2oh6Vu^HWe4_AES）同时加密账号与密码
+  const encryptedUname = encryptLoginFieldAES(uname).replace(/\+/g, '%2B');
+  const encryptedPassword = encryptLoginFieldAES(password)
+    .replace(/\+/g, '%2B')
+    .replace(/%20/g, '%2B')
+    .replace(/ /g, '%2B');
 
-  const formdata = `uname=${uname}&password=${password}&fid=-1&t=true&refer=https%253A%252F%252Fi.chaoxing.com&forbidotherlogin=0&validate=`;
+  const formdata =
+    `fid=-1&uname=${encryptedUname}&password=${encryptedPassword}` +
+    '&refer=https%3A%2F%2Fi.chaoxing.com&t=true&forbidotherlogin=0&validate=&doubleFactorLogin=0&independentId=0&independentNameId=0';
 
-  // 发送请求
   const result = await request(
     LOGIN.URL,
     {
@@ -37,37 +87,47 @@ export const userLogin = async (uname: string, password: string): Promise<string
         'Content-Type': 'application/x-www-form-urlencoded',
         'X-Requested-With': 'XMLHttpRequest',
       },
+      userKey: uname,
+      disableSignRoute: true,
     },
     formdata
   );
 
-  // 获取结果
-  if (JSON.parse(result.data).status) {
+  const parsed = JSON.parse(result.data);
+  if (parsed?.status) {
     const cookies = result.headers['set-cookie'];
-    let c_equal, c_semi, itemName, itemValue;
-
-    // 将每一项 cookie 以键值对形式存入 Map，再转为对象，合并到默认参数中
-    const map = new Map();
-    if (!cookies) {
+    if (!cookies || cookies.length === 0) {
       console.log('网络异常，换个环境重试');
       return 'AuthFailed';
     }
 
-    for (let i = 0; i < cookies!.length; i++) {
-      c_equal = cookies![i].indexOf('=');
-      c_semi = cookies![i].indexOf(';');
-      itemName = cookies![i].substring(0, c_equal);
-      itemValue = cookies![i].substring(c_equal + 1, c_semi);
+    const map = new Map<string, string>();
+    for (let i = 0; i < cookies.length; i++) {
+      const cEqual = cookies[i].indexOf('=');
+      if (cEqual < 0) continue;
+      const cSemi = cookies[i].indexOf(';');
+      const itemName = cookies[i].substring(0, cEqual);
+      const itemValue = cSemi >= 0 ? cookies[i].substring(cEqual + 1, cSemi) : cookies[i].substring(cEqual + 1);
       map.set(itemName, itemValue);
     }
-    const rt_cookies = Object.fromEntries(map.entries());
+    const rtCookies = Object.fromEntries(map.entries());
 
     console.log('登陆成功');
-    const loginResult = Object.assign({ ...DefaultParams }, rt_cookies);
+    const loginResult: UserCookieType = Object.assign({ ...DefaultParams }, rtCookies);
+    if (!loginResult._uid && loginResult.UID) {
+      loginResult._uid = loginResult.UID;
+    }
+
+    // 静默同步 SSO 设备指纹与 clientId（不影响主登录流程）
+    const ssoInfo = await syncUserIdentitySso(loginResult, loginResult._uid || uname);
+    if (ssoInfo?.fid && (!loginResult.fid || loginResult.fid === '-1')) {
+      loginResult.fid = ssoInfo.fid;
+    }
+
     return loginResult;
   }
 
-  console.log('登陆失败');
+  console.log(`登陆失败${parsed?.msg2 ? `: ${parsed.msg2}` : ''}`);
   return 'AuthFailed';
 };
 
@@ -84,8 +144,10 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
         'Accept-Encoding': 'gzip, deflate',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8;',
-        Cookie: `_uid=${_uid}; _d=${_d}; vc3=${vc3}`,
+        Cookie: `_uid=${_uid}; UID=${_uid}; _d=${_d}; vc3=${vc3}`,
       },
+      userKey: _uid,
+      disableSignRoute: true,
     },
     formdata
   );
@@ -95,17 +157,17 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
     return 'AuthFailed';
   }
 
-  // 从 HTMl 页面内容，解析出所有 courseId 和 classId，填充到数组返回
+  // 从 HTML 页面内容，解析出所有 courseId 和 classId，填充到数组返回
   const data = result.data;
   const arr: CourseType[] = [];
-  let end_of_courseid;
+  let endOfCourseId;
   for (let i = 1; ; i++) {
     i = data.indexOf('course_', i);
     if (i === -1) break;
-    end_of_courseid = data.indexOf('_', i + 7);
+    endOfCourseId = data.indexOf('_', i + 7);
     arr.push({
-      courseId: data.slice(i + 7, end_of_courseid),
-      classId: data.slice(end_of_courseid + 1, data.indexOf('"', i + 1)),
+      courseId: data.slice(i + 7, endOfCourseId),
+      classId: data.slice(endOfCourseId + 1, data.indexOf('"', i + 1)),
     });
   }
 
@@ -123,10 +185,12 @@ export const getAccountInfo = async (cookies: BasicCookie): Promise<string> => {
     headers: {
       Cookie: cookieSerialize(cookies),
     },
+    userKey: cookies._uid,
+    disableSignRoute: true,
   });
   const data = result.data;
-  const end_of_messageName = data.indexOf('messageName') + 20;
-  const name = data.slice(end_of_messageName, data.indexOf('"', end_of_messageName));
+  const endOfMessageName = data.indexOf('messageName') + 20;
+  const name = data.slice(endOfMessageName, data.indexOf('"', endOfMessageName));
   return name;
 };
 
@@ -136,6 +200,8 @@ export const getPanToken = async (cookies: BasicCookie) => {
     headers: {
       Cookie: cookieSerialize(cookies),
     },
+    userKey: cookies._uid,
+    disableSignRoute: true,
   });
   return result.data;
 };
@@ -158,7 +224,7 @@ export const getLocalUsers = () => {
 };
 
 /**
- * @returns \{ myName, myToken, myTuid, myPuid \}
+ * @returns { myName, myToken, myTuid, myPuid }
  */
 export const getIMParams = async (cookies: BasicCookie): Promise<IMParamsType | 'AuthFailed'> => {
   const params = {
@@ -171,6 +237,8 @@ export const getIMParams = async (cookies: BasicCookie): Promise<IMParamsType | 
     headers: {
       Cookie: cookieSerialize(cookies),
     },
+    userKey: cookies._uid,
+    disableSignRoute: true,
   });
   const data = result.data;
   if (data === '') {

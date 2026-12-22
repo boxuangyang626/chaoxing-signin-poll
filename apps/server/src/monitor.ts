@@ -6,7 +6,7 @@ import prompts from 'prompts';
 import WebSocket from 'ws';
 import { getPPTActiveInfo, getSignType, preSign, preSign2, speculateType } from './functions/activity';
 import CQ from './functions/cq';
-import { GeneralSign, GeneralSign_2 } from './functions/general';
+import { GeneralSign, GeneralSign_2, GestureSign } from './functions/general';
 import { LocationSign, LocationSign_2 } from './functions/location';
 import { getObjectIdFromcxPan, PhotoSign, PhotoSign_2 } from './functions/photo';
 import { QRCodeSign } from './functions/qrcode';
@@ -167,28 +167,55 @@ async function Sign(realname: string, params: UserCookieType & { tuid: string; }
         name: realname,
         presetAddress: config.presetAddress,
         activeId: activity.activeId,
+        courseId: activity.courseId,
+        classId: activity.classId,
         ...params,
       });
       break;
     }
     case 3: {
       // 手势签到
-      result = await GeneralSign({ name: realname, activeId: activity.activeId, ...params });
+      result = await GestureSign({
+        name: realname,
+        activeId: activity.activeId,
+        courseId: activity.courseId,
+        classId: activity.classId,
+        ...params,
+      });
       break;
     }
     case 5: {
       // 签到码签到
-      result = await GeneralSign({ name: realname, activeId: activity.activeId, ...params });
+      result = await GeneralSign({
+        name: realname,
+        activeId: activity.activeId,
+        courseId: activity.courseId,
+        classId: activity.classId,
+        ...params,
+      });
       break;
     }
     case 0: {
       if (activity.ifphoto === 0) {
-        result = await GeneralSign({ name: realname, activeId: activity.activeId, ...params });
+        result = await GeneralSign({
+          name: realname,
+          activeId: activity.activeId,
+          courseId: activity.courseId,
+          classId: activity.classId,
+          ...params,
+        });
         break;
       } else {
         const objectId = await getObjectIdFromcxPan(params);
         if (objectId === null) return null;
-        result = await PhotoSign({ name: realname, activeId: activity.activeId, objectId, ...params });
+        result = await PhotoSign({
+          name: realname,
+          activeId: activity.activeId,
+          courseId: activity.courseId,
+          classId: activity.classId,
+          objectId,
+          ...params,
+        });
         break;
       }
     }

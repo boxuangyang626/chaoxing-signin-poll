@@ -1,6 +1,6 @@
 {
   "name": "server",
-  "version": "4.3.7",
+  "version": "4.4.0",
   "description": "超星学习通签到项目",
   "scripts": {
     "build": "tsc && node ./src/scripts/cplibs.js",
