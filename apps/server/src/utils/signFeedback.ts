@@ -64,6 +64,9 @@ const MANUAL_ACTION_PATTERNS = [
   /facefail/i,
   /validate/i,
   /fail-need-qrcode/i,
+  /签到失败，请重新扫描/,
+  /\bforbidden\b/i,
+  /\b403\b/,
   /未配置位置/,
   /0\.jpg/,
   /人脸/,
@@ -151,10 +154,13 @@ export function diagnoseSignFailure(signType: string, result: string | null): st
     return '本次签到活动开启了人脸识别校验，自动流程未能通过或已关闭自动人脸提交，请立即打开手机学习通完成人脸签到！';
   }
   if (lower.includes('success2') || text.includes('签到已截止') || text.includes('已结束')) {
-    return '本次签到已截止或记为迟到状态（success2），请打开学习通确认考勤记录！';
+    return '迟到或签到已结束，请打开学习通核对考勤记录！';
   }
-  if (lower.includes('fail-need-qrcode')) {
-    return '服务端要求提交有效动态二维码参数（enc），请让教室同学重新扫描最新二维码或手动签到！';
+  if (lower.includes('fail-need-qrcode') || text.includes('签到失败，请重新扫描')) {
+    return '服务端拒绝当前二维码参数（动态码已刷新或缺少有效 enc），请让教室同学重新扫描最新二维码或手动补签！';
+  }
+  if (lower.includes('forbidden') || /\b403\b/.test(text)) {
+    return '超星服务端返回 403 FORBIDDEN（请求被拒或会话触发风控），请先打开手机学习通手动补签，并检查/刷新登录凭证！';
   }
   if (text.includes('登录态已失效') || text.includes('凭证') || text.includes('无权')) {
     return '超星登录凭证可能已失效或无该活动权限，请先在手机学习通手动补签，随后重启脚本并选择“手动登录”刷新凭证。';

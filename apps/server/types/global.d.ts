@@ -31,6 +31,7 @@ interface cqServerConfig {
 
 interface BasicCookie {
   _uid: string;
+  UID?: string;
   _d: string;
   uf: string;
   vc3: string;

@@ -1,4 +1,3 @@
-import fs from 'fs';
 import { blue, green, red, yellow } from 'kolorist';
 import prompts from 'prompts';
 import { PromptsOptions, addressPrompts } from './configs/prompts';
@@ -6,13 +5,22 @@ import {
   checkQRCodeExpired,
   checkSignCode,
   getCourseActivities,
+  getGestureSignCode,
   getPPTActiveInfo,
   getSignType,
   preSign,
+  PreSignStatus,
 } from './functions/activity';
 import { GeneralSign, GestureSign } from './functions/general';
 import { ActivityCenterLocation, LocationSign, validateLocationCoords } from './functions/location';
-import { getObjectIdFromcxPan, PhotoSign, resolveFaceImageForSign, uploadPhoto } from './functions/photo';
+import {
+  PhotoSign,
+  resolveFaceImageForSign,
+  resolvePhotoForSign,
+  UploadedImageMeta,
+  uploadImageV2,
+  uploadPhoto,
+} from './functions/photo';
 import { ParsedChaoxingQRCode, QRCodeSign } from './functions/qrcode';
 import {
   getAccountInfo,
@@ -22,12 +30,14 @@ import {
   syncUserIdentitySso,
   userLogin,
 } from './functions/user';
+import { getOrCreateDeviceProfile, resolveAccountKey } from './utils/chaoxingProtocol';
 import { FaceSignContext } from './utils/faceHelper';
 import { getJsonObject, getStoredUser, storeUser } from './utils/file';
 import { delay } from './utils/helper';
-import { SignHelperServer } from './utils/helperServer';
+import { HelperSignResult, HelperTaskKind, SignHelperServer } from './utils/helperServer';
 import { MailAlertLevel, sendEmail } from './utils/mailer';
 import { maskPhone, maskSecret, maskUrlToken } from './utils/redact';
+import { clearAccountCookieJar } from './utils/request';
 import {
   buildEmailSubject,
   classifySignOutcome,
@@ -35,19 +45,12 @@ import {
   formatLocationActivityInfo,
   isSignSuccessResult,
 } from './utils/signFeedback';
-import {
-  atomicWriteFileSync,
-  backupCorruptFileSync,
-  resolveRuntimeReadPath,
-  resolveRuntimeWritePath,
-} from './utils/storagePath';
+import { SignedStoreManager } from './utils/signedStore';
 
 const POLL_INTERVAL_SECONDS = 25;
 const COURSE_INTERVAL_MS = 400;
 const COURSE_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
-const SIGNED_TTL_MS = 2 * 60 * 60 * 1000; // 只保留最近 2 小时的已签记录
 const MAX_SIGN_RETRY = 3;
-// eslint-disable-next-line turbo/no-undeclared-env-vars
 const AUTO_FACE_SIGN_ENABLED = process.env.CHAOXING_AUTO_FACE_SIGN !== '0';
 
 interface PollConfig {
@@ -55,15 +58,6 @@ interface PollConfig {
   mailing: MailConfig;
   cqserver?: cqServerConfig;
 }
-
-interface SignedRecord {
-  signedAt: number;
-  time: string;
-  status?: 'success' | 'failed' | 'fallback';
-  result?: string;
-}
-
-type SignedStore = Record<string, SignedRecord>;
 
 const pollPromptsQuestions: Array<prompts.PromptObject> = [
   {
@@ -121,11 +115,6 @@ function formatTime(date = new Date()): string {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-function formatDateTime(date = new Date()): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${formatTime(date)}`;
-}
-
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -143,93 +132,9 @@ function deduplicateCourses(courses: CourseType[]): CourseType[] {
   return result;
 }
 
-function pruneSignedStore(raw: Record<string, any>, now = Date.now()): SignedStore {
-  const pruned: SignedStore = {};
-  if (!raw || typeof raw !== 'object') return pruned;
-
-  for (const [activeId, value] of Object.entries(raw)) {
-    const signedAt = typeof value === 'number' ? value : Number(value?.signedAt);
-    if (!Number.isFinite(signedAt) || signedAt <= 0) continue;
-    if (now - signedAt < SIGNED_TTL_MS) {
-      const record: SignedRecord = {
-        signedAt,
-        time: typeof value === 'object' && value?.time ? String(value.time) : formatDateTime(new Date(signedAt)),
-      };
-      if (typeof value === 'object' && value?.status) {
-        record.status = value.status;
-      }
-      if (typeof value === 'object' && value?.result) {
-        record.result = String(value.result);
-      }
-      pruned[String(activeId)] = record;
-    }
-  }
-  return pruned;
-}
-
-function saveSignedStore(store: SignedStore): SignedStore {
-  const pruned = pruneSignedStore(store);
-  try {
-    const writePath = resolveRuntimeWritePath('signed.json');
-    atomicWriteFileSync(writePath, JSON.stringify(pruned, null, 2));
-  } catch (err: any) {
-    console.error(red(`[${formatTime()}] [警告] 写入已签记录文件失败:`), err?.message || err);
-  }
-  return pruned;
-}
-
-function loadSignedStore(): SignedStore {
-  const readPath = resolveRuntimeReadPath('signed.json');
-  try {
-    if (!fs.existsSync(readPath)) {
-      return saveSignedStore({});
-    }
-    const content = fs.readFileSync(readPath, 'utf8').trim();
-    if (!content) {
-      return saveSignedStore({});
-    }
-    const parsed = JSON.parse(content);
-    const rawCount = parsed && typeof parsed === 'object' ? Object.keys(parsed).length : 0;
-    const pruned = pruneSignedStore(parsed);
-    if (Object.keys(pruned).length !== rawCount) {
-      return saveSignedStore(pruned);
-    }
-    return pruned;
-  } catch (err: any) {
-    const bak = backupCorruptFileSync(readPath);
-    console.log(
-      yellow(
-        `[${formatTime()}] [警告] 读取 signed.json 失败${bak ? `（已备份原文件至 ${bak}）` : ''}，已重置为空记录: ${err?.message || err}`
-      )
-    );
-    return saveSignedStore({});
-  }
-}
-
-function isSigned(store: SignedStore, activeId: string): boolean {
-  const record = store[activeId];
-  if (!record) return false;
-  if (Date.now() - record.signedAt >= SIGNED_TTL_MS) {
-    delete store[activeId];
-    return false;
-  }
-  return true;
-}
-
-function markSigned(
-  store: SignedStore,
-  activeId: string,
-  meta?: { status?: 'success' | 'failed' | 'fallback'; result?: string | null }
-): SignedStore {
-  const now = Date.now();
-  const record: SignedRecord = {
-    signedAt: now,
-    time: formatDateTime(new Date(now)),
-  };
-  if (meta?.status) record.status = meta.status;
-  if (meta?.result) record.result = String(meta.result);
-  store[activeId] = record;
-  return saveSignedStore(store);
+function isAuthErrorText(text: string | null | undefined): boolean {
+  const raw = String(text || '');
+  return raw.includes('登录态已失效') || /\bFORBIDDEN\b/i.test(raw) || raw.includes('[403]');
 }
 
 function notifyEmail(
@@ -283,11 +188,270 @@ function getDefaultLocationForQr(config: PollConfig): { lon: string; lat: string
   return { lon: '-1', lat: '-1', address: '' };
 }
 
+async function resolveOptionalFaceContext(
+  needFace: boolean,
+  params: UserCookieType
+): Promise<FaceSignContext | null> {
+  if (!needFace) return null;
+  if (!AUTO_FACE_SIGN_ENABLED) return null;
+  try {
+    const faceContext = await resolveFaceImageForSign(params);
+    if (faceContext) {
+      console.log(
+        blue(
+          `[${formatTime()}] [人脸] 已加载人脸底照 (objectId=${maskSecret(faceContext.objectId)}, source=${faceContext.source})`
+        )
+      );
+      return faceContext;
+    }
+    console.log(yellow(`[${formatTime()}] [人脸] 未能获取官方或本地人脸底照，将继续尝试常规提交`));
+  } catch (err: any) {
+    console.log(yellow(`[${formatTime()}] [人脸] 获取人脸底照异常: ${err?.message || err}`));
+  }
+  return null;
+}
+
+interface RemoteHelperDispatchContext {
+  kind: HelperTaskKind;
+  activity: Activity;
+  activeId: string;
+  title: string;
+  signType: string;
+  realname: string;
+  params: UserCookieType;
+  config: PollConfig;
+  signedManager: SignedStoreManager;
+  helperServer: SignHelperServer;
+  onAuthFailure: (reason: string) => void;
+  codeLength?: number;
+  initialSubject: string;
+  actionLabel: string;
+  publicActionHint: string;
+  fallbackMsgWithTask: string;
+  fallbackMsgWithoutTask: string;
+  successTag: string;
+  successEmailDesc: string;
+  expiredReason: string;
+  exhaustedReason: string;
+  expireHint: string;
+  logLevel?: 'red' | 'yellow';
+  executeCallback: (
+    payload: { enc?: string; parsed?: ParsedChaoxingQRCode; signCode?: string; gestureCode?: string; buffer?: Buffer },
+    runPreSign: (targetActiveId?: string) => Promise<PreSignStatus>
+  ) => Promise<{ result: string; targetActiveId?: string; skippedPreSignSuccess?: boolean } | { earlyFailure: string }>;
+}
+
+async function dispatchRemoteHelperTask(ctx: RemoteHelperDispatchContext): Promise<void> {
+  const {
+    kind,
+    activity,
+    activeId,
+    title,
+    signType,
+    realname,
+    params,
+    config,
+    signedManager,
+    helperServer,
+    onAuthFailure,
+    codeLength,
+    initialSubject,
+    actionLabel,
+    publicActionHint,
+    fallbackMsgWithTask,
+    fallbackMsgWithoutTask,
+    successTag,
+    successEmailDesc,
+    expiredReason,
+    exhaustedReason,
+    expireHint,
+    logLevel = 'yellow',
+    executeCallback,
+  } = ctx;
+
+  if (helperServer.isStarted() && !helperServer.getPublicEndpoint().isPublic) {
+    await helperServer.startCpolarTunnel(15000);
+  }
+
+  const runUnifiedCallback = async (payload: {
+    enc?: string;
+    parsed?: ParsedChaoxingQRCode;
+    signCode?: string;
+    gestureCode?: string;
+    buffer?: Buffer;
+  }): Promise<HelperSignResult> => {
+    let preSignShortCircuit: HelperSignResult | null = null;
+
+    const runPreSign = async (targetActiveId = activeId): Promise<PreSignStatus> => {
+      const status = await preSign({
+        activeId: targetActiveId,
+        courseId: activity.courseId,
+        classId: activity.classId,
+        ...params,
+      });
+      if (status === 'ALREADY_SIGNED') {
+        const msg = '[预签]您已签到过了';
+        signedManager.markSigned(activeId, { status: 'success', result: msg });
+        notifyEmail(config.mailing, {
+          aid: targetActiveId,
+          uid: params._uid,
+          realname,
+          level: 'success',
+          subject: `【代签成功】${signType}`,
+          status: `${title} (${signType}) - 预签确认已完成：${msg}`,
+        });
+        preSignShortCircuit = { ok: true, message: msg };
+      } else if (status === 'EXPIRED') {
+        preSignShortCircuit = { ok: false, message: '[预签]签到已截止' };
+      } else if (status === 'FORBIDDEN') {
+        onAuthFailure(`代签预签返回 403 FORBIDDEN (activeId=${targetActiveId})`);
+        preSignShortCircuit = {
+          ok: false,
+          message: '[403]FORBIDDEN（服务端拒绝访问，请检查登录凭证或稍后手动补签）',
+        };
+      } else if (status === 'NO_PERMISSION') {
+        onAuthFailure(`代签预签无权访问或登录态已失效 (activeId=${targetActiveId})`);
+        preSignShortCircuit = {
+          ok: false,
+          message: '[预签]无权访问该活动或登录态已失效',
+        };
+      }
+      return status;
+    };
+
+    const outcome = await executeCallback(payload, runPreSign);
+    if (preSignShortCircuit) {
+      return preSignShortCircuit;
+    }
+    if ('earlyFailure' in outcome) {
+      return { ok: false, message: outcome.earlyFailure };
+    }
+
+    const finalTargetAid = outcome.targetActiveId || activeId;
+    const resText = outcome.result;
+    if (isAuthErrorText(resText)) {
+      onAuthFailure(`代签提交返回异常 (${resText})`);
+    }
+    const ok = isSignSuccessResult(resText);
+    console.log(
+      ok
+        ? green(`[${formatTime()}] [${successTag}成功] activeId=${finalTargetAid} | ${resText}`)
+        : yellow(`[${formatTime()}] [${successTag}未成功] activeId=${finalTargetAid} | ${resText}`)
+    );
+    if (ok) {
+      signedManager.markSigned(activeId, { status: 'success', result: resText });
+      notifyEmail(config.mailing, {
+        aid: finalTargetAid,
+        uid: params._uid,
+        realname,
+        level: 'success',
+        subject: `【代签成功】${signType}`,
+        status: `${title} (${signType}) - ${successEmailDesc}：${resText}`,
+      });
+    }
+    return { ok, message: resText };
+  };
+
+  const taskInfo = helperServer.isStarted()
+    ? helperServer.createTask({
+      kind,
+      activeId,
+      title,
+      signType,
+      codeLength,
+      onSignQR:
+        kind === 'qr'
+          ? (enc: string, parsed?: ParsedChaoxingQRCode) => runUnifiedCallback({ enc, parsed })
+          : undefined,
+      onSignPassword:
+        kind === 'password'
+          ? (signCode: string) => runUnifiedCallback({ signCode })
+          : undefined,
+      onSignGesture:
+        kind === 'gesture'
+          ? (gestureCode: string) => runUnifiedCallback({ gestureCode })
+          : undefined,
+      onSignPhoto:
+        kind === 'photo'
+          ? (buffer: Buffer) => runUnifiedCallback({ buffer })
+          : undefined,
+      onExpireOrExhaust: (reason) => {
+        const reasonText = reason === 'expired' ? expiredReason : exhaustedReason;
+        signedManager.markSigned(activeId, { status: 'failed', result: `[${signType}]${reasonText}` });
+        console.log(red(`[${formatTime()}] [代签未完成告警] activeId=${activeId} | ${reasonText}`));
+        notifyEmail(config.mailing, {
+          aid: activeId,
+          uid: params._uid,
+          realname,
+          level: 'error',
+          subject: `【代签失败/超时】${signType}`,
+          hint: `${reasonText}，${expireHint}`,
+          status: `${title} (${signType}) - ${reasonText}`,
+        });
+      },
+    })
+    : null;
+
+  const msg = taskInfo ? fallbackMsgWithTask : fallbackMsgWithoutTask;
+  console.log((logLevel === 'red' ? red : yellow)(`[${formatTime()}] ${msg}`));
+  if (taskInfo) {
+    console.log(
+      blue(`[${formatTime()}] 代签入口: ${maskUrlToken(taskInfo.url)} (完整链接已随提醒邮件发送)`)
+    );
+  }
+
+  signedManager.markSigned(activeId, { status: taskInfo ? 'fallback' : 'failed', result: msg });
+  notifyEmail(config.mailing, {
+    aid: activeId,
+    uid: params._uid,
+    realname,
+    level: taskInfo ? 'warn' : 'error',
+    subject: initialSubject,
+    status: `${title} (${signType}) - ${msg}`,
+    actionUrl: taskInfo?.url,
+    actionLabel: taskInfo ? actionLabel : undefined,
+    actionHint: taskInfo
+      ? taskInfo.isPublic
+        ? publicActionHint
+        : '注意：当前未检测到公网穿透（cpolar），此地址仅同 Wi-Fi 可访问。'
+      : undefined,
+  });
+}
+
+async function uploadPhotoBufferWithFallback(
+  params: UserCookieType,
+  buffer: Buffer
+): Promise<{ objectId: string; uploadedImage?: UploadedImageMeta } | null> {
+  try {
+    const uploadedImage = await uploadImageV2({
+      ...params,
+      buffer,
+    });
+    if (uploadedImage?.objectId) {
+      return { objectId: uploadedImage.objectId, uploadedImage };
+    }
+  } catch {
+    // V2 失败平滑回退旧版 getPanToken + uploadPhoto
+  }
+
+  try {
+    const tokenJson = JSON.parse(await getPanToken(params));
+    const token = String(tokenJson?._token || '').trim();
+    if (!token) return null;
+    const uploadRaw = await uploadPhoto({ ...params, token, buffer });
+    const uploadRes = JSON.parse(uploadRaw);
+    const objectId = String(uploadRes?.objectId || '').trim();
+    return objectId ? { objectId } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function configure(phone: string): Promise<PollConfig> {
   const stored = getStoredUser(phone);
   let useLocal = false;
 
-  console.log(blue('定时轮询自动签到支持 [普通/手势/拍照/签到码/位置]'));
+  console.log(blue('定时轮询自动签到支持 [普通/手势/拍照/签到码/位置/二维码远程代签]'));
   if (stored?.monitor) {
     useLocal = (
       await prompts(
@@ -363,12 +527,13 @@ async function handleActivity(
   realname: string,
   params: UserCookieType,
   config: PollConfig,
-  signedStore: SignedStore,
+  signedManager: SignedStoreManager,
   failCounts: Map<string, number>,
-  helperServer: SignHelperServer
-): Promise<SignedStore> {
+  helperServer: SignHelperServer,
+  onAuthFailure: (reason: string) => void
+): Promise<void> {
   const activeId = String(activity.activeId);
-  if (isSigned(signedStore, activeId)) return signedStore;
+  if (signedManager.isSigned(activeId)) return;
 
   try {
     // 1. 拉取活动详情，区分普通签到与拍照签到（ifphoto），并提取位置签到诊断信息
@@ -418,238 +583,207 @@ async function handleActivity(
         lat: String(activityCenter.lat ?? ''),
       }) === null;
 
-    const preferredLoc = hasValidCenter
-      ? {
-        lon: String(activityCenter!.lon),
-        lat: String(activityCenter!.lat),
-        address: String(activityCenter!.address || '') || getDefaultLocationForQr(config).address || '签到位置',
-      }
-      : getDefaultLocationForQr(config);
+    const preferredLoc =
+      hasValidCenter && activityCenter
+        ? {
+          lon: String(activityCenter.lon),
+          lat: String(activityCenter.lat),
+          address: String(activityCenter.address || '') || getDefaultLocationForQr(config).address || '签到位置',
+        }
+        : getDefaultLocationForQr(config);
+    const optionalLocation = Number(pptInfo?.ifopenAddress) === 1 ? preferredLoc : null;
 
-    // 2. 二维码签到：优先用活动中心坐标，支持 SIGNIN/URL/静态码解析 + 动态码过期检查 + 可选人脸凭据
+    // 2. 二维码签到（otherId === 2）：统一远程代签编排
     if (otherId === 2) {
-      if (helperServer.isStarted() && !helperServer.getPublicEndpoint().isPublic) {
-        await helperServer.startCpolarTunnel(15000);
-      }
-      const taskInfo = helperServer.isStarted()
-        ? helperServer.createTask({
-          kind: 'qr',
-          activeId,
-          title,
-          signType,
-          onSignQR: async (enc: string, parsed?: ParsedChaoxingQRCode) => {
-            const targetActiveId = parsed?.aid || activeId;
-            // 若扫码内容含动态 code 参数，提交前实时检查是否已过期
-            if (parsed?.code && !parsed.isStaticQRCode) {
-              const expired = await checkQRCodeExpired({
-                activeId: targetActiveId,
-                code: parsed.code,
-                ...params,
-              });
-              if (expired === true) {
-                return {
-                  ok: false,
-                  message: '[二维码]当前动态二维码已过期，请对准大屏刷新后的新二维码重试',
-                };
-              }
-            }
-
-            await preSign({
-              activeId: targetActiveId,
-              courseId: activity.courseId,
-              classId: activity.classId,
-              ...params,
-            });
-
-            let faceContext: FaceSignContext | null = null;
-            if (needFace && AUTO_FACE_SIGN_ENABLED) {
-              faceContext = await resolveFaceImageForSign(params);
-              if (!faceContext) {
-                console.log(yellow(`[${formatTime()}] [人脸] 未获取到官方人脸底照，将继续尝试提交`));
-              }
-            }
-
-            const qrRes = await QRCodeSign({
-              ...params,
-              activeId: targetActiveId,
-              courseId: activity.courseId,
-              classId: activity.classId,
-              enc: enc || undefined,
-              lat: preferredLoc.lat,
-              lon: preferredLoc.lon,
-              address: preferredLoc.address,
-              name: realname,
-              altitude: '100',
-              faceContext,
-            });
-            const ok = isSignSuccessResult(qrRes);
-            console.log(
-              ok
-                ? green(`[${formatTime()}] [同学代签成功] activeId=${targetActiveId} | ${qrRes}`)
-                : yellow(`[${formatTime()}] [同学代签未成功] activeId=${targetActiveId} | ${qrRes}`)
-            );
-            if (ok) {
-              markSigned(signedStore, activeId, { status: 'success', result: qrRes });
-              notifyEmail(config.mailing, {
-                aid: targetActiveId,
-                uid: params._uid,
-                realname,
-                level: 'success',
-                subject: `【代签成功】${signType}`,
-                status: `${title} (${signType}) - 同学已扫码完成：${qrRes}`,
-              });
-            }
-            return { ok, message: qrRes };
-          },
-          onExpireOrExhaust: (reason) => {
-            const reasonText = reason === 'expired' ? '15分钟有效期内未完成扫码代签' : '代签尝试次数已达上限仍未成功';
-            markSigned(signedStore, activeId, { status: 'failed', result: `[二维码]${reasonText}` });
-            console.log(red(`[${formatTime()}] [代签未完成告警] activeId=${activeId} | ${reasonText}`));
-            notifyEmail(config.mailing, {
-              aid: activeId,
-              uid: params._uid,
-              realname,
-              level: 'error',
-              subject: `【代签失败/超时】${signType}`,
-              hint: `${reasonText}，请立即打开手机学习通确认并手动补签！`,
-              status: `${title} (${signType}) - ${reasonText}`,
-            });
-          },
-        })
-        : null;
-
-      const msg = taskInfo
-        ? '[二维码]已生成一次性同学扫码代签链接（15分钟有效），请尽快转发给教室同学'
-        : '[二维码]轮询模式无法自动扫码，请尽快手动签到';
-      console.log(red(`[${formatTime()}] ${msg}`));
-      if (taskInfo) {
-        console.log(blue(`[${formatTime()}] 代签入口: ${maskUrlToken(taskInfo.url)} (完整链接已随提醒邮件发送)`));
-      }
-
-      const updated = markSigned(signedStore, activeId, { status: 'fallback', result: msg });
-      notifyEmail(config.mailing, {
-        aid: activeId,
-        uid: params._uid,
+      await dispatchRemoteHelperTask({
+        kind: 'qr',
+        activity,
+        activeId,
+        title,
+        signType,
         realname,
-        level: 'warn',
-        subject: `【需同学扫码】${signType}`,
-        status: `${title} (${signType}) - ${msg}`,
-        actionUrl: taskInfo?.url,
+        params,
+        config,
+        signedManager,
+        helperServer,
+        onAuthFailure,
+        initialSubject: `【需同学扫码】${signType}`,
         actionLabel: '打开扫码代签页',
-        actionHint: taskInfo
-          ? taskInfo.isPublic
-            ? '若微信内点开被拦截，请让同学点右上角 ··· 选择「在浏览器打开」即可扫码。'
-            : '注意：当前未检测到公网穿透（cpolar），此地址仅同 Wi-Fi 可访问。'
-          : undefined,
+        publicActionHint: '若微信内点开被拦截，请让同学点右上角 ··· 选择「在浏览器打开」即可扫码。',
+        fallbackMsgWithTask: '[二维码]已生成一次性同学扫码代签链接（15分钟有效），请尽快转发给教室同学',
+        fallbackMsgWithoutTask: '[二维码]轮询模式无法自动扫码，请尽快手动签到',
+        successTag: '同学扫码代签',
+        successEmailDesc: '同学已扫码完成',
+        expiredReason: '15分钟有效期内未完成扫码代签',
+        exhaustedReason: '代签尝试次数已达上限仍未成功',
+        expireHint: '请立即打开手机学习通确认并手动补签！',
+        logLevel: 'red',
+        executeCallback: async ({ enc = '', parsed }, runPreSign) => {
+          const targetActiveId = parsed?.aid || activeId;
+          if (parsed?.code && !parsed.isStaticQRCode) {
+            const expired = await checkQRCodeExpired({
+              activeId: targetActiveId,
+              code: parsed.code,
+              ...params,
+            });
+            if (expired === true) {
+              return {
+                earlyFailure: '[二维码]当前动态二维码已过期，请对准大屏刷新后的新二维码重试',
+              };
+            }
+          }
+
+          const preStatus = await runPreSign(targetActiveId);
+          if (preStatus !== 'READY') {
+            return { result: '' };
+          }
+
+          const faceContext = await resolveOptionalFaceContext(needFace, params);
+          const qrRes = await QRCodeSign({
+            ...params,
+            activeId: targetActiveId,
+            courseId: activity.courseId,
+            classId: activity.classId,
+            enc: enc || undefined,
+            lat: preferredLoc.lat,
+            lon: preferredLoc.lon,
+            address: preferredLoc.address,
+            name: realname,
+            altitude: '100',
+            faceContext,
+          });
+          return { result: qrRes, targetActiveId };
+        },
       });
-      return updated;
+      return;
     }
 
-    // 2.5 签到码签到（otherId === 5）：生成 cpolar 远程代填链接，提交前实时 checkSignCode 核对
+    // 2.5 签到码签到（otherId === 5）：统一远程代签编排
     if (otherId === 5) {
-      if (helperServer.isStarted() && !helperServer.getPublicEndpoint().isPublic) {
-        await helperServer.startCpolarTunnel(15000);
-      }
       const codeLength = Number(pptInfo?.numberCount) > 0 ? Number(pptInfo.numberCount) : undefined;
-      const passwordLocation = Number(pptInfo?.ifopenAddress) === 1 ? preferredLoc : null;
+      await dispatchRemoteHelperTask({
+        kind: 'password',
+        activity,
+        activeId,
+        title,
+        signType,
+        realname,
+        params,
+        config,
+        signedManager,
+        helperServer,
+        onAuthFailure,
+        codeLength,
+        initialSubject: `【需填签到码】${signType}`,
+        actionLabel: '打开签到码代填页',
+        publicActionHint: `输入老师公布的${codeLength ? ` ${codeLength} 位` : ''}签到码即可自动校验并提交签到。`,
+        fallbackMsgWithTask: `[签到码]已生成一次性签到码代填链接${codeLength ? `（${codeLength}位）` : ''}，请尽快打开填入或转发给同学`,
+        fallbackMsgWithoutTask: '[签到码]轮询模式无法自动获取签到码，请尽快打开学习通手动输入',
+        successTag: '签到码代填',
+        successEmailDesc: '签到码已完成提交',
+        expiredReason: '15分钟有效期内未完成签到码代填',
+        exhaustedReason: '签到码错误次数已达上限',
+        expireHint: '请立即打开手机学习通手动输入签到码！',
+        executeCallback: async ({ signCode = '' }, runPreSign) => {
+          const codeValid = await checkSignCode({
+            activeId,
+            signCode,
+            ...params,
+          });
+          if (!codeValid) {
+            return {
+              earlyFailure: '[签到码]签到码校验不正确，请核对老师公布的数字后重新输入',
+            };
+          }
 
-      const taskInfo = helperServer.isStarted()
-        ? helperServer.createTask({
-          kind: 'password',
+          const preStatus = await runPreSign(activeId);
+          if (preStatus !== 'READY') {
+            return { result: '' };
+          }
+
+          const faceContext = await resolveOptionalFaceContext(needFace, params);
+          const pwdRes = await GeneralSign({
+            ...params,
+            name: realname,
+            activeId,
+            courseId: activity.courseId,
+            classId: activity.classId,
+            signCode,
+            location: optionalLocation,
+            faceContext,
+          });
+          return { result: pwdRes };
+        },
+      });
+      return;
+    }
+
+    // 2.6 手势签到（otherId === 3）：先静默尝试提取旧手势码，提不到自动转 9 宫格远程代填闭环
+    let prefetchedGestureCode: string | null = null;
+    if (otherId === 3) {
+      try {
+        prefetchedGestureCode = await getGestureSignCode({ activeId, ...params });
+      } catch {
+        prefetchedGestureCode = null;
+      }
+
+      if (!prefetchedGestureCode) {
+        await dispatchRemoteHelperTask({
+          kind: 'gesture',
+          activity,
           activeId,
           title,
           signType,
-          codeLength,
-          onSignPassword: async (signCode: string) => {
+          realname,
+          params,
+          config,
+          signedManager,
+          helperServer,
+          onAuthFailure,
+          initialSubject: `【需画手势】${signType}`,
+          actionLabel: '打开九宫格画手势',
+          publicActionHint: '打开页面在九宫格上滑动连接手势（或直接输入 1-9 数字序列），校验通过后立即完成签到。',
+          fallbackMsgWithTask: '[手势]未能自动提取手势码，已生成一次性九宫格手势代填链接（15分钟有效）',
+          fallbackMsgWithoutTask: '[手势]未能自动提取手势码且代签服务未启动，请尽快打开学习通手动绘制手势',
+          successTag: '手势代填',
+          successEmailDesc: '九宫格手势已完成提交',
+          expiredReason: '15分钟有效期内未完成手势代填',
+          exhaustedReason: '手势错误次数已达上限',
+          expireHint: '请立即打开手机学习通手动绘制手势补签！',
+          executeCallback: async ({ gestureCode = '' }, runPreSign) => {
             const codeValid = await checkSignCode({
               activeId,
-              signCode,
+              signCode: gestureCode,
               ...params,
             });
             if (!codeValid) {
               return {
-                ok: false,
-                message: '[签到码]签到码校验不正确，请核对老师公布的数字后重新输入',
+                earlyFailure: '[手势]手势图案校验不正确，请核对老师公布的手势顺序后重绘',
               };
             }
 
-            await preSign({
-              activeId,
-              courseId: activity.courseId,
-              classId: activity.classId,
-              ...params,
-            });
+            const preStatus = await runPreSign(activeId);
+            if (preStatus !== 'READY') {
+              return { result: '' };
+            }
 
-            const pwdRes = await GeneralSign({
+            const faceContext = await resolveOptionalFaceContext(needFace, params);
+            const gestureRes = await GestureSign({
               ...params,
               name: realname,
               activeId,
               courseId: activity.courseId,
               classId: activity.classId,
-              signCode,
-              location: passwordLocation,
+              signCode: gestureCode,
+              location: optionalLocation,
+              faceContext,
             });
-            const ok = isSignSuccessResult(pwdRes);
-            console.log(
-              ok
-                ? green(`[${formatTime()}] [签到码代填成功] activeId=${activeId} | ${pwdRes}`)
-                : yellow(`[${formatTime()}] [签到码代填未成功] activeId=${activeId} | ${pwdRes}`)
-            );
-            if (ok) {
-              markSigned(signedStore, activeId, { status: 'success', result: pwdRes });
-              notifyEmail(config.mailing, {
-                aid: activeId,
-                uid: params._uid,
-                realname,
-                level: 'success',
-                subject: `【代签成功】${signType}`,
-                status: `${title} (${signType}) - 签到码已完成提交：${pwdRes}`,
-              });
-            }
-            return { ok, message: pwdRes };
+            return { result: gestureRes };
           },
-          onExpireOrExhaust: (reason) => {
-            const reasonText = reason === 'expired' ? '15分钟有效期内未完成签到码代填' : '签到码错误次数已达上限';
-            markSigned(signedStore, activeId, { status: 'failed', result: `[签到码]${reasonText}` });
-            console.log(red(`[${formatTime()}] [代签未完成告警] activeId=${activeId} | ${reasonText}`));
-            notifyEmail(config.mailing, {
-              aid: activeId,
-              uid: params._uid,
-              realname,
-              level: 'error',
-              subject: `【代签失败/超时】${signType}`,
-              hint: `${reasonText}，请立即打开手机学习通手动输入签到码！`,
-              status: `${title} (${signType}) - ${reasonText}`,
-            });
-          },
-        })
-        : null;
-
-      const msg = taskInfo
-        ? `[签到码]已生成一次性签到码代填链接${codeLength ? `（${codeLength}位）` : ''}，请尽快打开填入或转发给同学`
-        : '[签到码]轮询模式无法自动获取签到码，请尽快打开学习通手动输入';
-      console.log(yellow(`[${formatTime()}] ${msg}`));
-      if (taskInfo) {
-        console.log(blue(`[${formatTime()}] 签到码代填入口: ${maskUrlToken(taskInfo.url)} (完整链接已随提醒邮件发送)`));
+        });
+        return;
       }
-
-      const updated = markSigned(signedStore, activeId, { status: 'fallback', result: msg });
-      notifyEmail(config.mailing, {
-        aid: activeId,
-        uid: params._uid,
-        realname,
-        level: 'warn',
-        subject: `【需填签到码】${signType}`,
-        status: `${title} (${signType}) - ${msg}`,
-        actionUrl: taskInfo?.url,
-        actionLabel: '打开签到码代填页',
-        actionHint: taskInfo
-          ? taskInfo.isPublic
-            ? `输入老师公布的${codeLength ? ` ${codeLength} 位` : ''}签到码即可自动校验并提交签到。`
-            : '注意：当前未检测到公网穿透（cpolar），此地址仅同 Wi-Fi 可访问。'
-          : undefined,
-      });
-      return updated;
+      console.log(blue(`[${formatTime()}] [手势] 已自动提取到手势码 (${prefetchedGestureCode})，准备直接提交`));
     }
 
     // 3. 执行配置的签到延时
@@ -675,30 +809,19 @@ async function handleActivity(
     } else if (preSignStatus === 'EXPIRED') {
       result = '[预签]签到已截止';
       console.log(red(`[${formatTime()}] 预签检测到签到已截止`));
+    } else if (preSignStatus === 'FORBIDDEN') {
+      result = '[403]FORBIDDEN（预签被服务端拒绝，可能触发风控或登录态已失效）';
+      console.log(red(`[${formatTime()}] ${result}`));
+      onAuthFailure(`preSign 返回 403 FORBIDDEN (activeId=${activeId})`);
     } else if (preSignStatus === 'NO_PERMISSION') {
       result = '[预签]无权访问该活动或登录态已失效，已跳过提交';
       console.log(red(`[${formatTime()}] ${result}`));
-    } else if (needFace && otherId === 4 && !AUTO_FACE_SIGN_ENABLED) {
+      onAuthFailure(`preSign 返回 NO_PERMISSION (activeId=${activeId})`);
+    } else if (needFace && !AUTO_FACE_SIGN_ENABLED) {
       result = '[face]活动开启人脸校验且已禁用自动人脸提交，请立即手动完成人脸签到';
       console.log(yellow(`[${formatTime()}] ${result}`));
     } else {
-      let faceContext: FaceSignContext | null = null;
-      if (needFace && otherId === 4) {
-        try {
-          faceContext = await resolveFaceImageForSign(params);
-          if (faceContext) {
-            console.log(
-              blue(
-                `[${formatTime()}] [人脸] 已加载人脸底照 (objectId=${maskSecret(faceContext.objectId)}, source=${faceContext.source})`
-              )
-            );
-          } else {
-            console.log(yellow(`[${formatTime()}] [人脸] 未能获取官方或本地人脸底照，将继续尝试常规提交`));
-          }
-        } catch (err: any) {
-          console.log(yellow(`[${formatTime()}] [人脸] 获取人脸底照异常: ${err?.message || err}`));
-        }
-      }
+      const faceContext = await resolveOptionalFaceContext(needFace, params);
 
       switch (otherId) {
         case 4: {
@@ -746,32 +869,40 @@ async function handleActivity(
           break;
         }
         case 3: {
-          // 手势签到：自动从微信端扣取老师设定的手势码（活动开启定位时顺带提交坐标）
-          const gestureLoc = Number(pptInfo?.ifopenAddress) === 1 ? preferredLoc : null;
           result = await GestureSign({
             name: realname,
             activeId,
             courseId: activity.courseId,
             classId: activity.classId,
-            location: gestureLoc,
+            signCode: prefetchedGestureCode || undefined,
+            location: optionalLocation,
+            faceContext,
             ...params,
           });
           break;
         }
         case 0: {
           if (ifphoto === 1) {
-            // 拍照签到：读取超星云盘根目录 0.jpg / 0.png
-            const objectId = await getObjectIdFromcxPan(params);
-            if (objectId === null) {
-              result = '[拍照]超星云盘根目录未找到 0.jpg 或 0.png，拍照签到失败';
-              console.log(red(`[${formatTime()}] ${result}`));
+            // 拍照签到：三级兼容解析（本地 DATA_DIR/photo.jpg|png -> 云盘 0.jpg|0.png + V2 -> 缺图转同学拍照代签）
+            const resolvedPhoto = await resolvePhotoForSign(params);
+            if (!resolvedPhoto) {
+              result = '[拍照]未找到本地 photo.jpg/png 或云盘根目录 0.jpg/0.png，将转同学拍照代签';
+              console.log(yellow(`[${formatTime()}] ${result}`));
             } else {
+              console.log(
+                blue(
+                  `[${formatTime()}] [拍照] 已加载签到图 (source=${resolvedPhoto.source}, objectId=${maskSecret(resolvedPhoto.objectId)})`
+                )
+              );
               result = await PhotoSign({
                 name: realname,
                 activeId,
                 courseId: activity.courseId,
                 classId: activity.classId,
-                objectId,
+                objectId: resolvedPhoto.objectId,
+                uploadedImage: resolvedPhoto.uploadedImage,
+                location: optionalLocation,
+                faceContext,
                 ...params,
               });
             }
@@ -782,6 +913,8 @@ async function handleActivity(
               activeId,
               courseId: activity.courseId,
               classId: activity.classId,
+              location: optionalLocation,
+              faceContext,
               ...params,
             });
           }
@@ -800,6 +933,9 @@ async function handleActivity(
       typeof result === 'string' && (result.includes('<html') || result.includes('<!DOCTYPE'))
         ? '[异常]接口返回网页内容，可能登录态已失效'
         : result;
+    if (isAuthErrorText(safeResult)) {
+      onAuthFailure(`签到结果异常 (${safeResult})`);
+    }
     const outcome = classifySignOutcome(safeResult);
     const isSucceeded = outcome === 'SUCCESS' || outcome === 'ALREADY_SIGNED';
 
@@ -812,92 +948,83 @@ async function handleActivity(
             `[${formatTime()}] [可重试失败] activeId=${activeId} 第 ${count}/${MAX_SIGN_RETRY} 次失败 (${safeResult || '空响应'})，将在下轮自动重试`
           )
         );
-        return signedStore;
+        return;
       }
     }
 
-    // 若拍照签到自动失败（例如云盘缺 0.jpg），生成一次性拍照代签链接兜底
-    let photoFallbackTask: ReturnType<SignHelperServer['createTask']> | null = null;
+    // 若拍照签到自动失败（例如缺图），统一走 dispatchRemoteHelperTask 转同学拍照代签
     if (otherId === 0 && ifphoto === 1 && !isSucceeded && helperServer.isStarted()) {
-      if (!helperServer.getPublicEndpoint().isPublic) {
-        await helperServer.startCpolarTunnel(15000);
-      }
-      photoFallbackTask = helperServer.createTask({
+      failCounts.delete(activeId);
+      await dispatchRemoteHelperTask({
         kind: 'photo',
+        activity,
         activeId,
         title,
         signType,
-        onSignPhoto: async (buffer: Buffer) => {
-          const tokenJson = JSON.parse(await getPanToken(params));
-          const uploadRaw = await uploadPhoto({ ...params, token: tokenJson._token, buffer });
-          const uploadRes = JSON.parse(uploadRaw);
-          if (!uploadRes?.objectId) {
-            return { ok: false, message: '照片上传失败，请重新拍摄并提交' };
+        realname,
+        params,
+        config,
+        signedManager,
+        helperServer,
+        onAuthFailure,
+        initialSubject: `【需同学拍照】${signType}`,
+        actionLabel: '打开拍照代签页',
+        publicActionHint: '若微信内点开被拦截，请让同学点右上角 ··· 选择「在浏览器打开」。',
+        fallbackMsgWithTask: `${safeResult || '[拍照]自动拍照未成功'}，已生成一次性拍照代签链接（15分钟有效）`,
+        fallbackMsgWithoutTask: safeResult || '[拍照]自动拍照签到失败，请立即手动拍照补签',
+        successTag: '同学拍照代签',
+        successEmailDesc: '同学已拍照完成',
+        expiredReason: '15分钟有效期内未完成拍照代签',
+        exhaustedReason: '拍照代签尝试次数已达上限',
+        expireHint: '请立即打开手机学习通手动拍照补签！',
+        executeCallback: async ({ buffer }, runPreSign) => {
+          if (!buffer || buffer.length === 0) {
+            return { earlyFailure: '未收到有效照片数据，请重新拍摄并提交' };
           }
-          await preSign({
-            activeId,
-            courseId: activity.courseId,
-            classId: activity.classId,
-            ...params,
-          });
+          const uploaded = await uploadPhotoBufferWithFallback(params, buffer);
+          if (!uploaded?.objectId) {
+            return { earlyFailure: '照片上传失败，请重新拍摄并提交' };
+          }
+
+          const preStatus = await runPreSign(activeId);
+          if (preStatus !== 'READY') {
+            return { result: '' };
+          }
+
+          const faceContext = await resolveOptionalFaceContext(needFace, params);
           const photoRes = await PhotoSign({
             name: realname,
             activeId,
             courseId: activity.courseId,
             classId: activity.classId,
-            objectId: uploadRes.objectId,
+            objectId: uploaded.objectId,
+            uploadedImage: uploaded.uploadedImage,
+            location: optionalLocation,
+            faceContext,
             ...params,
           });
-          const ok = isSignSuccessResult(photoRes);
-          if (ok) {
-            markSigned(signedStore, activeId, { status: 'success', result: photoRes });
-            notifyEmail(config.mailing, {
-              aid: activeId,
-              uid: params._uid,
-              realname,
-              level: 'success',
-              subject: `【代签成功】${signType}`,
-              status: `${title} (${signType}) - 同学已拍照完成：${photoRes}`,
-            });
-          }
-          return { ok, message: photoRes };
-        },
-        onExpireOrExhaust: (reason) => {
-          const reasonText = reason === 'expired' ? '15分钟有效期内未完成拍照代签' : '拍照代签尝试次数已达上限';
-          markSigned(signedStore, activeId, { status: 'failed', result: `[拍照]${reasonText}` });
-          console.log(red(`[${formatTime()}] [代签未完成告警] activeId=${activeId} | ${reasonText}`));
-          notifyEmail(config.mailing, {
-            aid: activeId,
-            uid: params._uid,
-            realname,
-            level: 'error',
-            subject: `【代签失败/超时】${signType}`,
-            hint: `${reasonText}，请立即打开手机学习通手动拍照补签！`,
-            status: `${title} (${signType}) - ${reasonText}`,
-          });
+          return { result: photoRes };
         },
       });
-      console.log(blue(`[${formatTime()}] 已生成拍照代签兜底入口: ${maskUrlToken(photoFallbackTask.url)} (完整链接已发邮件)`));
+      return;
     }
 
-    const recordStatus = isSucceeded ? 'success' : photoFallbackTask ? 'fallback' : 'failed';
-    const updated = markSigned(signedStore, activeId, { status: recordStatus, result: safeResult });
+    const recordStatus = isSucceeded ? 'success' : 'failed';
+    signedManager.markSigned(activeId, { status: recordStatus, result: safeResult });
     failCounts.delete(activeId);
 
     if (isSucceeded) {
       console.log(green(`[${formatTime()}] 签到成功：activeId=${activeId} | 结果=${safeResult}`));
-    } else if (photoFallbackTask) {
-      console.log(yellow(`[${formatTime()}] 自动拍照未成功，已转同学拍照代签：activeId=${activeId} | 结果=${safeResult}`));
     } else {
       const diagnosis = diagnoseSignFailure(signType, safeResult);
       console.log(red(`[${formatTime()}] ✖ 签到失败（请尽快去学习通手动补签！）：activeId=${activeId} | 结果=${safeResult}`));
       console.log(yellow(`[${formatTime()}] [失败诊断] ${diagnosis}`));
     }
 
-    const emailSubject = photoFallbackTask ? `【需同学拍照】${signType}` : buildEmailSubject(signType, safeResult);
-    const emailLevel: MailAlertLevel = isSucceeded ? 'success' : photoFallbackTask ? 'warn' : 'error';
+    const emailSubject = buildEmailSubject(signType, safeResult);
+    const emailLevel: MailAlertLevel = isSucceeded ? 'success' : 'error';
     const locationActivityHint = otherId === 4 ? formatLocationActivityInfo(pptInfo) : null;
-    const emailHint = !isSucceeded && !photoFallbackTask
+    const emailHint = !isSucceeded
       ? `${diagnoseSignFailure(signType, safeResult)}${locationActivityHint ? `（活动要求：${locationActivityHint}）` : ''}`
       : undefined;
 
@@ -909,15 +1036,7 @@ async function handleActivity(
       hint: emailHint,
       subject: emailSubject,
       status: `${title} (${signType}) - ${safeResult}`,
-      actionUrl: photoFallbackTask?.url,
-      actionLabel: photoFallbackTask ? '打开拍照代签页' : undefined,
-      actionHint: photoFallbackTask
-        ? photoFallbackTask.isPublic
-          ? '若微信内点开被拦截，请让同学点右上角 ··· 选择「在浏览器打开」。'
-          : '注意：当前未检测到公网穿透（cpolar），此地址仅同 Wi-Fi 可访问。'
-        : undefined,
     });
-    return updated;
   } catch (err: any) {
     const count = (failCounts.get(activeId) || 0) + 1;
     failCounts.set(activeId, count);
@@ -927,7 +1046,7 @@ async function handleActivity(
     );
     if (count >= MAX_SIGN_RETRY) {
       const errMsg = `[异常]连续重试 ${MAX_SIGN_RETRY} 次仍失败: ${err?.message || err}`;
-      const updated = markSigned(signedStore, activeId, { status: 'failed', result: errMsg });
+      signedManager.markSigned(activeId, { status: 'failed', result: errMsg });
       console.error(red(`[${formatTime()}] activeId=${activeId} 已达最大重试次数，后续轮询将跳过`));
       notifyEmail(config.mailing, {
         aid: activeId,
@@ -938,9 +1057,7 @@ async function handleActivity(
         subject: `【签到异常】${activity.name || '签到活动'}`,
         status: `${activity.name || '签到活动'} - ${errMsg}`,
       });
-      return updated;
     }
-    return signedStore;
   }
 }
 
@@ -968,6 +1085,7 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
 (async function main() {
   let params: UserCookieType & { phone?: string };
   let config: PollConfig;
+  let ssoInfo: { clientId?: string; fid?: string; name?: string; puid?: string } | null = null;
 
   // 1. 选择本地缓存账号或手动登录
   {
@@ -1000,25 +1118,46 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
     }
 
     // 启动静默同步 SSO 设备指纹，使旧缓存账号无需重新登录也能获取 clientId 与真实 fid（绝不修改 storage.json）
+    const accountKey = resolveAccountKey(params, params.phone || 'default');
     try {
-      const ssoInfo = await syncUserIdentitySso(params, params._uid || params.phone);
+      ssoInfo = await syncUserIdentitySso(params, accountKey);
       if (ssoInfo?.fid && (!params.fid || params.fid === '-1')) {
         params.fid = ssoInfo.fid;
       }
       if (ssoInfo?.clientId) {
-        console.log(blue('[设备档案] 已自动同步 clientId 与学校 fid（支持人脸校验签名）'));
+        console.log(blue('[设备档案] 已自动同步 clientId 与学校 fid（支持 7.0.7 反作弊与人脸签名）'));
+      } else {
+        const cachedClientId = getOrCreateDeviceProfile(accountKey).clientId;
+        if (cachedClientId) {
+          console.log(yellow('[设备档案] 本次 SSO 未下发新 clientId，将沿用本地缓存的历史 clientId'));
+        } else {
+          console.log(yellow('[设备档案] 未获取到 clientId，位置/拍照将按降级兼容模式提交（遇人脸签到时会自动补调 SSO）'));
+        }
       }
-    } catch {
-      // 静默跳过，不阻断启动
+    } catch (err: any) {
+      const cachedClientId = getOrCreateDeviceProfile(accountKey).clientId;
+      console.log(
+        yellow(
+          `[设备档案] 启动同步 SSO 失败 (${err?.message || err})，${
+            cachedClientId
+              ? '将沿用本地缓存的历史 clientId'
+              : '暂无历史 clientId，将以降级模式运行并在人脸签到时自动重试同步'
+          }`
+        )
+      );
     }
 
     config = await configure(params.phone as string);
   }
 
-  // 2. 启动时读取本地 signed.json（仅保留近 2 小时记录）
-  let signedStore = loadSignedStore();
+  // 2. 启动时初始化单一 SignedStoreManager 实例（仅保留近 2 小时记录）
+  const signedManager = new SignedStoreManager({
+    onWarn: (msg) => console.log(yellow(`[${formatTime()}] [警告] ${msg}`)),
+    onError: (msg, err: any) => console.error(red(`[${formatTime()}] [警告] ${msg}:`), err?.message || err),
+  });
+  signedManager.load();
 
-  // 3. 获取账号姓名
+  // 3. 获取账号姓名（失败时用 ssoInfo.name 兜底）
   let realname = '';
   try {
     const fetchedName = await getAccountInfo(params);
@@ -1026,7 +1165,10 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
       realname = fetchedName;
     }
   } catch (err: any) {
-    console.log(yellow(`[${formatTime()}] [警告] 获取用户姓名失败，将继续运行: ${err?.message || err}`));
+    console.log(yellow(`[${formatTime()}] [警告] 获取用户姓名失败，将尝试使用 SSO 姓名兜底: ${err?.message || err}`));
+  }
+  if (!realname && ssoInfo?.name) {
+    realname = ssoInfo.name;
   }
   console.log(blue(`你好，${realname || maskPhone(params.phone)}`));
 
@@ -1058,7 +1200,7 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
       console.log(blue('[代签服务] 正在连接 cpolar 公网 HTTPS（通常需 10～15 秒）...'));
       await helperServer.startCpolarTunnel(25000);
     } else {
-      console.log(blue('[代签服务] 当前为 on-demand 穿透模式，仅在遇到扫码/拍照/签到码活动时按需拉起 cpolar'));
+      console.log(blue('[代签服务] 当前为 on-demand 穿透模式，仅在遇到扫码/拍照/签到码/手势活动时按需拉起 cpolar'));
     }
     const helperEndpoint = helperServer.getPublicEndpoint();
     console.log(
@@ -1076,7 +1218,7 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
   const presetAddresses = Array.isArray(config.monitor?.presetAddress) ? config.monitor.presetAddress : [];
   const presetCount = presetAddresses.length;
   const delaySeconds = Number(config.monitor?.delay) || 0;
-  const cachedSignedCount = Object.keys(signedStore).length;
+  const cachedSignedCount = signedManager.getSignedIds().length;
   console.log(
     blue(
       `[轮询配置] 课程数: ${courses.length} | 轮询间隔: ${POLL_INTERVAL_SECONDS}秒 | 课程间隔: ${
@@ -1105,10 +1247,28 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
   console.log(green(`[${formatTime()}] 定时轮询自动签到已启动，按 Ctrl+C 可随时退出...\n`));
 
   const failCounts = new Map<string, number>();
+  const accountKey = resolveAccountKey(params, params.phone || 'default');
   let authAlertSent = false;
   let round = 0;
 
-  // 6. 定时轮询主循环（逐门课调用 getActivity，单门异常只跳过不退出）
+  const handleAuthFailure = (reason: string) => {
+    clearAccountCookieJar(accountKey);
+    console.log(red(`[${formatTime()}] [凭证告警] ${reason}，已清理内存 CookieJar，请尽快刷新登录凭证！`));
+    if (!authAlertSent) {
+      authAlertSent = true;
+      notifyEmail(config.mailing, {
+        aid: 'AUTH_EXPIRED',
+        uid: params._uid,
+        realname,
+        level: 'error',
+        subject: '【凭证过期】请重新手动登录超星',
+        hint: '检测到超星返回登录失效或 403 拒绝访问，请立即重启脚本并选择“手动登录”刷新凭证。',
+        status: `超星登录凭证异常（${reason}），请重新手动登录刷新凭证`,
+      });
+    }
+  };
+
+  // 7. 定时轮询主循环（逐门课调用 getCourseActivities，单门异常只跳过不退出）
   while (isRunning) {
     round += 1;
     try {
@@ -1117,17 +1277,7 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
         try {
           const refreshed = await getCourses(params._uid, params._d, params.vc3);
           if (refreshed === 'AuthFailed') {
-            console.log(red(`[${formatTime()}] [警告] 登录凭证已失效，请重启并选择“手动登录”！`));
-            if (!authAlertSent) {
-              authAlertSent = true;
-              notifyEmail(config.mailing, {
-                aid: 'AUTH_EXPIRED',
-                uid: params._uid,
-                realname,
-                subject: '【凭证过期】请重新手动登录超星',
-                status: '超星登录凭证已过期，请重新手动登录刷新凭证',
-              });
-            }
+            handleAuthFailure('刷新课程列表返回 AuthFailed');
           } else if (Array.isArray(refreshed)) {
             courses = deduplicateCourses(refreshed);
             lastCourseRefresh = Date.now();
@@ -1145,16 +1295,13 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
         console.log(yellow(`[${formatTime()}] 第 ${round} 轮：暂无可用课程，${POLL_INTERVAL_SECONDS} 秒后重试...`));
       } else {
         // 每轮开始先清理过期（超过 2 小时）的已签缓存
-        const beforeCount = Object.keys(signedStore).length;
-        signedStore = pruneSignedStore(signedStore);
-        if (Object.keys(signedStore).length !== beforeCount) {
-          signedStore = saveSignedStore(signedStore);
-        }
+        signedManager.prune();
 
         let signedThisRound = false;
         let skippedSignedCount = 0;
         let failedCourseCount = 0;
         let rateLimitedCount = 0;
+        let authFailedThisRound = false;
 
         for (let i = 0; i < courses.length; i++) {
           if (!isRunning) break;
@@ -1163,31 +1310,37 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
           try {
             const actResult = await getCourseActivities({
               course,
-              skipActiveIds: Object.keys(signedStore),
+              skipActiveIds: signedManager.getSignedIds(),
               ...params,
             });
 
-            if (actResult.status === 'rate_limited') {
+            if (actResult.status === 'auth_failed') {
+              authFailedThisRound = true;
+              handleAuthFailure(`课程 ${course.courseId} 活动列表返回登录态失效/403`);
+              break;
+            } else if (actResult.status === 'rate_limited') {
               rateLimitedCount += 1;
               console.log(yellow(`[${formatTime()}] [限流提示] 课程 ${course.courseId} 返回请求频繁，跳过本门课`));
             } else if (actResult.status === 'ok') {
+              authAlertSent = false;
               for (const activity of actResult.activities) {
                 if (!isRunning) break;
                 const activeId = String(activity.activeId);
-                if (isSigned(signedStore, activeId)) {
+                if (signedManager.isSigned(activeId)) {
                   skippedSignedCount += 1;
                   console.log(
                     blue(`[${formatTime()}] [跳过] activeId=${activeId} (${activity.name || '签到'}) 已签过，继续查下一活动`)
                   );
                 } else {
-                  signedStore = await handleActivity(
+                  await handleActivity(
                     { ...activity, activeId },
                     realname,
                     params,
                     config,
-                    signedStore,
+                    signedManager,
                     failCounts,
-                    helperServer
+                    helperServer,
+                    handleAuthFailure
                   );
                   signedThisRound = true;
                 }
@@ -1208,7 +1361,7 @@ process.on('SIGBREAK', () => handleGracefulExit('SIGBREAK'));
           }
         }
 
-        if (!signedThisRound) {
+        if (!signedThisRound && !authFailedThisRound) {
           const hints: string[] = [];
           if (skippedSignedCount > 0) hints.push(`跳过 ${skippedSignedCount} 个已签旧活动`);
           if (rateLimitedCount > 0) hints.push(`${rateLimitedCount} 门限流`);

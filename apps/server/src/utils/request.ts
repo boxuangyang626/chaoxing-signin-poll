@@ -53,13 +53,40 @@ const SIGN_ROUTE_COOLDOWN_MS = 5 * 60 * 1000;
 // 按账号隔离的内存 CookieJar（复刻 ChaoxingHttpCookieJar.kt 域名归一化行为 + RFC 安全约束）
 const accountCookieJars = new Map<string, Map<string, StoredCookie>>();
 
-// 域前置熔断器状态（连续连接失败后冷却直连，避免每次请求白等超时）
+const PROTECTED_AUTH_COOKIES = new Set(['_uid', 'UID', '_d', 'vc3', 'uf']);
+
+// 域前置熔断器状态（连续连接失败或网关拒接后冷却直连，避免每次请求白等超时/403）
 const signRouteBreaker = {
   consecutiveFailures: 0,
   openUntil: 0,
 };
 
+interface SignRouteTestOverride {
+  originHost: string;
+  frontHost: string;
+  frontPort?: number;
+  allowHttp?: boolean;
+}
+
+let signRouteTestOverride: SignRouteTestOverride | null = null;
+
+export function setSignRouteTestOverride(override: SignRouteTestOverride | null): void {
+  signRouteTestOverride = override;
+}
+
 export function resetSignRouteCircuitBreakerForTest(): void {
+  signRouteBreaker.consecutiveFailures = 0;
+  signRouteBreaker.openUntil = 0;
+}
+
+function recordSignRouteFailure(): void {
+  signRouteBreaker.consecutiveFailures += 1;
+  if (signRouteBreaker.consecutiveFailures >= SIGN_ROUTE_FAILURE_THRESHOLD) {
+    signRouteBreaker.openUntil = Date.now() + SIGN_ROUTE_COOLDOWN_MS;
+  }
+}
+
+function resetSignRouteFailure(): void {
   signRouteBreaker.consecutiveFailures = 0;
   signRouteBreaker.openUntil = 0;
 }
@@ -199,6 +226,9 @@ function saveResponseCookies(
     const storageKey = `${parsed.domain}|${parsed.path}|${parsed.name}`;
     if (parsed.expiresAt <= now) {
       jar.delete(storageKey);
+    } else if (PROTECTED_AUTH_COOKIES.has(parsed.name) && !String(parsed.value || '').trim()) {
+      // 保护核心认证 Cookie 不被服务端空值 Set-Cookie 意外覆盖清空
+      continue;
     } else {
       jar.set(storageKey, parsed);
     }
@@ -228,7 +258,8 @@ function mergeCookiesWithJar(
   targetUrl: URL,
   existingCookieHeader?: string
 ): string | undefined {
-  const merged = parseCookieStringToMap(existingCookieHeader || '');
+  const explicitCookies = parseCookieStringToMap(existingCookieHeader || '');
+  const merged = new Map<string, string>(explicitCookies);
   const jar = accountCookieJars.get(userKey);
   const isHttps = targetUrl.protocol === 'https:';
   if (jar && jar.size > 0) {
@@ -250,9 +281,17 @@ function mergeCookiesWithJar(
       }
     }
 
-    // 域级 Cookie 先写，主机专属 Cookie 后写覆盖
+    // 域级 Cookie 先写，主机专属 Cookie 后写覆盖；核心认证 Cookie 严禁被 Jar 中空值覆写
     matched.sort((a, b) => Number(a.hostOnly) - Number(b.hostOnly));
     for (const cookie of matched) {
+      const explicitVal = explicitCookies.get(cookie.name);
+      if (
+        PROTECTED_AUTH_COOKIES.has(cookie.name) &&
+        explicitVal &&
+        !String(cookie.value || '').trim()
+      ) {
+        continue;
+      }
       merged.set(cookie.name, cookie.value);
     }
   }
@@ -371,11 +410,11 @@ function sendSingleRequest(
   options: {
     method: string;
     headers: Record<string, any>;
-    gzip?: boolean;
     timeout: number;
     maxResponseBytes: number;
     responseType: 'text' | 'buffer';
     overrideConnectHost?: string;
+    overrideConnectPort?: number;
     routedVia?: string;
   },
   payload?: any
@@ -383,7 +422,8 @@ function sendSingleRequest(
   const isHttps = targetUrl.protocol === 'https:';
   const protocol = isHttps ? https : http;
   const connectHost = options.overrideConnectHost || targetUrl.hostname;
-  const port = targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80;
+  const port =
+    options.overrideConnectPort ?? (targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80);
   const pathWithQuery = `${targetUrl.pathname}${targetUrl.search}`;
 
   const reqOpts: https.RequestOptions = {
@@ -560,35 +600,47 @@ const request = async (
 
   // 复刻 ChaoxingSignRoute：仅针对 HTTPS 的 mobilelearn.chaoxing.com 启用 data-xxt 域前置（熔断冷却期内跳过）
   const circuitOpen = Date.now() < signRouteBreaker.openUntil;
+  const activeOriginHost = signRouteTestOverride ? signRouteTestOverride.originHost.toLowerCase() : SIGN_HOSTS.ORIGIN;
+  const activeFrontHost = signRouteTestOverride ? signRouteTestOverride.frontHost : SIGN_HOSTS.DATA_XXT;
+  const activeFrontPort = signRouteTestOverride?.frontPort;
+  const protocolAllowed =
+    parsedUrl.protocol === 'https:' || Boolean(signRouteTestOverride?.allowHttp && parsedUrl.protocol === 'http:');
   const shouldUseSignRoute =
     !options.disableSignRoute &&
     !circuitOpen &&
-    parsedUrl.protocol === 'https:' &&
-    parsedUrl.hostname.toLowerCase() === SIGN_HOSTS.ORIGIN;
+    protocolAllowed &&
+    parsedUrl.hostname.toLowerCase() === activeOriginHost;
 
   if (shouldUseSignRoute) {
     const routedHeaders: Record<string, any> = {
       ...baseHeaders,
-      Host: SIGN_HOSTS.ORIGIN,
+      Host: activeOriginHost,
     };
+    const isNonIdempotent = method === 'POST' || method === 'PUT' || method === 'PATCH';
     try {
       const routedRes = await sendSingleRequest(
         parsedUrl,
         {
           method,
           headers: routedHeaders,
-          gzip: options.gzip,
           timeout,
           maxResponseBytes,
           responseType,
-          overrideConnectHost: SIGN_HOSTS.DATA_XXT,
-          routedVia: SIGN_HOSTS.DATA_XXT,
+          overrideConnectHost: activeFrontHost,
+          overrideConnectPort: activeFrontPort,
+          routedVia: activeFrontHost,
         },
         payload
       );
-      signRouteBreaker.consecutiveFailures = 0;
-      signRouteBreaker.openUntil = 0;
-      if (routedRes.statusCode !== 404) {
+      const status = routedRes.statusCode || 0;
+      const shouldFallbackOnStatus = isNonIdempotent
+        ? status === 403 || status === 404
+        : status === 403 || status === 404 || status === 502 || status === 503;
+
+      if (shouldFallbackOnStatus) {
+        recordSignRouteFailure();
+      } else {
+        resetSignRouteFailure();
         if (!options.disableCookieJar && trustedScope) {
           saveResponseCookies(userKey, parsedUrl.hostname, routedRes.headers['set-cookie']);
         }
@@ -596,12 +648,8 @@ const request = async (
       }
     } catch (err: any) {
       const singleErr = err as SingleRequestError;
-      signRouteBreaker.consecutiveFailures += 1;
-      if (signRouteBreaker.consecutiveFailures >= SIGN_ROUTE_FAILURE_THRESHOLD) {
-        signRouteBreaker.openUntil = Date.now() + SIGN_ROUTE_COOLDOWN_MS;
-      }
+      recordSignRouteFailure();
       // 非幂等写请求在已发送/等待响应阶段超时或断开时，禁止盲目向原域名二次提交
-      const isNonIdempotent = method === 'POST' || method === 'PUT' || method === 'PATCH';
       const isPreConnectFail =
         singleErr?.code === 'ECONNREFUSED' ||
         singleErr?.code === 'ENOTFOUND' ||
@@ -614,7 +662,7 @@ const request = async (
   }
 
   const directHeaders: Record<string, any> = { ...baseHeaders };
-  if (parsedUrl.hostname.toLowerCase() === SIGN_HOSTS.ORIGIN) {
+  if (parsedUrl.hostname.toLowerCase() === activeOriginHost) {
     removeHeaderCaseInsensitive(directHeaders, 'Host');
   }
 
@@ -623,7 +671,6 @@ const request = async (
     {
       method,
       headers: directHeaders,
-      gzip: options.gzip,
       timeout,
       maxResponseBytes,
       responseType,

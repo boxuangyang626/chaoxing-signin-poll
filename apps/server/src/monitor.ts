@@ -94,10 +94,6 @@ async function configure(phone: string) {
     cqserver.ws_url = response.ws_url;
     cqserver.target_type = response.target_type;
     cqserver.target_id = response.target_id;
-    config!.monitor = monitor;
-    config!.mailing = mailing;
-    config!.cqserver = cqserver;
-
     const existing = getStoredUser(phone);
     storeUser(phone, {
       ...(existing || {}),
@@ -106,9 +102,16 @@ async function configure(phone: string) {
       mailing,
       cqserver,
     });
+    return JSON.parse(JSON.stringify({ mailing, monitor, cqserver }));
   }
 
-  return JSON.parse(JSON.stringify({ mailing: config!.mailing, monitor: config!.monitor, cqserver: config!.cqserver }));
+  return JSON.parse(
+    JSON.stringify({
+      mailing: config?.mailing,
+      monitor: config?.monitor,
+      cqserver: config?.cqserver,
+    })
+  );
 }
 
 async function Sign(realname: string, params: UserCookieType & { tuid: string; }, config: any, activity: Activity) {
@@ -221,7 +224,9 @@ async function handleMsg(this: CQ, data: string) {
   // 处理图片，是否二维码，发送一些其他反馈
   if (CQ.hasImage(data) && this.getCache('params') !== undefined) {
     console.log('[图片]尝试二维码识别');
-    const img_url = data.match(/https:\/\/[\S]+[^\]]/g)![0];
+    const matchedUrls = data.match(/https:\/\/[\S]+[^\]]/g);
+    const img_url = matchedUrls?.[0];
+    if (!img_url) return;
     const params = this.getCache('params');
     const qr_str = (await QrCodeScan(img_url, 'url')).CodeResults?.[0].Url;
 
@@ -345,6 +350,7 @@ function waitIpcInitPayload(timeoutMs = 10000): Promise<string> {
           courseId: message.ext.attachment.att_chat_course?.courseInfo?.courseid,
         };
         const PPTActiveInfo = await getPPTActiveInfo({ activeId: IM_CourseInfo.aid, ...(params as UserCookieType) });
+        if (!PPTActiveInfo) return;
 
         // 签到 & 推送消息
         // 签到检测通知推送

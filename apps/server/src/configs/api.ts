@@ -13,7 +13,7 @@ export const LOGIN = {
 };
 export const USER_INFO_SSO = {
   URL: 'https://sso.chaoxing.com/apis/login/userLogin4Uname.do',
-  METHOD: 'POST',
+  METHOD: 'GET',
 };
 export const PRESIGN = {
   URL: 'https://mobilelearn.chaoxing.com/newsign/preSign',
@@ -41,14 +41,6 @@ export const FACE_PROFILE_PHOTO = {
 };
 export const CLOUD_SHARED_IMAGE = {
   URL_TEMPLATE: 'https://p.cldisk.com/star4/%s/origin.jpg',
-  METHOD: 'GET',
-};
-export const ANALYSIS = {
-  URL: 'https://mobilelearn.chaoxing.com/pptSign/analysis',
-  METHOD: 'GET',
-};
-export const ANALYSIS2 = {
-  URL: 'https://mobilelearn.chaoxing.com/pptSign/analysis2',
   METHOD: 'GET',
 };
 export const PPTSIGN = {
@@ -101,6 +93,10 @@ export const PANTOKEN = {
 };
 export const PANUPLOAD = {
   URL: 'https://pan-yz.chaoxing.com/upload',
+  METHOD: 'POST',
+};
+export const PANUPLOAD_V2 = {
+  URL: 'https://pan-yz.chaoxing.com/upload/v2',
   METHOD: 'POST',
 };
 export const WEBIM = {

@@ -147,7 +147,7 @@ const PromptsOptions = {
     }
     case 0: {
       const photo = await getPPTActiveInfo({ activeId: activity.activeId, ...params });
-      if (photo.ifphoto === 1) {
+      if (photo?.ifphoto === 1) {
         // 拍照签到
         console.log('访问 https://pan-yz.chaoxing.com 并在根目录上传你想要提交的照片，格式为jpg或png，命名为 0.jpg 或 0.png');
         await prompts({ name: 'complete', type: 'confirm', message: '已上传完毕?' });

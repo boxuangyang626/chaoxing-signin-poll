@@ -7,9 +7,16 @@ import {
   SIGN_DETAIL,
   WEIXIN_PRESIGN,
 } from '../configs/api';
+import {
+  buildChaoxingWebViewUserAgent,
+  buildWebViewDocumentHeaders,
+  buildWebViewXhrHeaders,
+  getOrCreateDeviceProfile,
+  resolveAccountKey,
+} from '../utils/chaoxingProtocol';
 import { cookieSerialize, request } from '../utils/request';
 
-export type PreSignStatus = 'READY' | 'ALREADY_SIGNED' | 'EXPIRED' | 'NO_PERMISSION';
+export type PreSignStatus = 'READY' | 'ALREADY_SIGNED' | 'EXPIRED' | 'NO_PERMISSION' | 'FORBIDDEN';
 
 const SIGNED_STATUSES = new Set([1, 2, 3, 9]);
 const PRIMARY_ATTEND_STATUS_PATTERN = /"primaryAttend"\s*:\s*\{[^{}]*?"status"\s*:\s*(\d+)/;
@@ -19,7 +26,8 @@ const WEIXIN_SIGN_CODE_PATTERN = /id="signCode"\s+value="([^"]+)"/;
 export type CourseActivitiesResult =
   | { status: 'ok'; activities: Activity[] }
   | { status: 'empty'; activities: [] }
-  | { status: 'rate_limited'; activities: [] };
+  | { status: 'rate_limited'; activities: [] }
+  | { status: 'auth_failed'; activities: [] };
 
 /**
  * 返回一个签到信息对象 {activeId, name, courseId, classId, otherId}
@@ -69,13 +77,26 @@ export const getCourseActivities = async (
       headers: {
         Cookie: cookieSerialize(cookies),
       },
-      userKey: cookies._uid,
+      userKey: resolveAccountKey(cookies),
     }
   );
 
+  const rawBody = String(result.data || '');
+  const lowerBody = rawBody.toLowerCase();
+  if (
+    result.statusCode === 302 ||
+    result.statusCode === 401 ||
+    result.statusCode === 403 ||
+    lowerBody.includes('<html') ||
+    lowerBody.includes('<!doctype') ||
+    lowerBody.includes('passport2.chaoxing.com')
+  ) {
+    return { status: 'auth_failed', activities: [] };
+  }
+
   let data: any;
   try {
-    data = JSON.parse(result.data);
+    data = JSON.parse(rawBody);
   } catch {
     return { status: 'empty', activities: [] };
   }
@@ -119,29 +140,22 @@ export const getCourseActivities = async (
 };
 
 /**
- * 兼容旧调用：返回单个签到信息对象、'Too Frequent' 或 null（不再把无活动当异常抛出）
- */
-export const getActivity = async (
-  args: BasicCookie & { course: CourseType; skipActiveIds?: Set<string> | string[] }
-): Promise<string | Activity | null> => {
-  const res = await getCourseActivities(args);
-  if (res.status === 'rate_limited') return 'Too Frequent';
-  if (res.status === 'ok' && res.activities.length > 0) return res.activities[0];
-  return null;
-};
-
-/**
- * 根据 activeId 请求获得签到信息
+ * 根据 activeId 请求获得签到信息（非 JSON 时安全返回 null）
  */
 export const getPPTActiveInfo = async ({ activeId, ...cookies }: BasicCookie & { activeId: string }) => {
   const result = await request(`${PPTACTIVEINFO.URL}?activeId=${activeId}`, {
     headers: {
       Cookie: cookieSerialize(cookies),
     },
-    userKey: cookies._uid,
+    userKey: resolveAccountKey(cookies),
   });
 
-  return JSON.parse(result.data).data;
+  try {
+    const parsed = JSON.parse(String(result.data || ''));
+    return parsed?.data ?? null;
+  } catch {
+    return null;
+  }
 };
 
 /**
@@ -153,6 +167,7 @@ export const preSign = async (
   args: BasicCookie & { activeId: string; courseId: string; classId: string; ext?: string }
 ): Promise<PreSignStatus> => {
   const { activeId, classId, courseId, ext = '', ...cookies } = args;
+  const accountKey = resolveAccountKey(cookies);
   const query = new URLSearchParams({
     courseId: String(courseId || '0'),
     classId: String(classId || '0'),
@@ -161,19 +176,21 @@ export const preSign = async (
     sys: '1',
     ls: '1',
     appType: '15',
-    uid: String(cookies._uid || ''),
+    uid: String(cookies._uid || cookies.UID || ''),
     isTeacherViewOpen: '0',
+    ut: 's',
   });
 
   const res = await request(
     `${PRESIGN.URL}?${query.toString()}`,
     {
       method: 'POST',
-      headers: {
+      headers: buildWebViewDocumentHeaders(accountKey, {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Origin: 'null',
         Cookie: cookieSerialize(cookies),
-      },
-      userKey: cookies._uid,
+      }),
+      userKey: accountKey,
     },
     `ext=${encodeURIComponent(ext)}`
   );
@@ -181,6 +198,9 @@ export const preSign = async (
   const body = String(res.data || '');
   console.log(`[预签]已请求 (route=${res.routedVia || 'direct'}, code=${res.statusCode || 200})`);
 
+  if (res.statusCode === 403) {
+    return 'FORBIDDEN';
+  }
   if (res.statusCode === 302 || body.includes('校验失败，未查询到活动数据')) {
     return 'NO_PERMISSION';
   }
@@ -206,16 +226,20 @@ export const getGestureSignCode = async (
   args: BasicCookie & { activeId: string }
 ): Promise<string | null> => {
   const { activeId, ...cookies } = args;
+  const accountKey = resolveAccountKey(cookies);
+  const profile = getOrCreateDeviceProfile(accountKey);
+  const weixinUa = `${buildChaoxingWebViewUserAgent(profile)} MicroMessenger/8.0.50.2701(0x2800325B) WeChat/arm64 Weixin NetType/WIFI Language/zh_CN ABI/arm64`;
   const query = new URLSearchParams({
     activeId: String(activeId),
-    puid: String(cookies._uid || ''),
+    puid: String(cookies._uid || cookies.UID || ''),
   });
   const res = await request(`${WEIXIN_PRESIGN.URL}?${query.toString()}`, {
     method: 'GET',
     headers: {
+      'User-Agent': weixinUa,
       Cookie: cookieSerialize(cookies),
     },
-    userKey: cookies._uid,
+    userKey: accountKey,
     disableSignRoute: true,
   });
   const body = String(res.data || '');
@@ -230,16 +254,17 @@ export const checkSignCode = async (
   args: BasicCookie & { activeId: string; signCode: string }
 ): Promise<boolean> => {
   const { activeId, signCode, ...cookies } = args;
+  const accountKey = resolveAccountKey(cookies);
   const query = new URLSearchParams({
     activeId: String(activeId),
     signCode: String(signCode),
   });
   const res = await request(`${CHECK_SIGN_CODE.URL}?${query.toString()}`, {
     method: 'GET',
-    headers: {
+    headers: buildWebViewXhrHeaders(accountKey, {
       Cookie: cookieSerialize(cookies),
-    },
-    userKey: cookies._uid,
+    }),
+    userKey: accountKey,
   });
   try {
     return Number(JSON.parse(res.data)?.result) === 1;
@@ -256,6 +281,7 @@ export const checkQRCodeExpired = async (
 ): Promise<boolean | null> => {
   const { activeId, code, ...cookies } = args;
   if (!code) return null;
+  const accountKey = resolveAccountKey(cookies);
   const query = new URLSearchParams({
     activePrimaryId: String(activeId),
     type: '1',
@@ -267,7 +293,7 @@ export const checkQRCodeExpired = async (
       headers: {
         Cookie: cookieSerialize(cookies),
       },
-      userKey: cookies._uid,
+      userKey: accountKey,
     });
     const json = JSON.parse(res.data);
     return Number(json?.isOver) === 1 || String(json?.signCode || '') !== String(code);
@@ -286,7 +312,7 @@ export const preSign2 = async (
       headers: {
         Cookie: cookieSerialize(cookies),
       },
-      userKey: cookies._uid,
+      userKey: resolveAccountKey(cookies),
     }
   );
   console.log('[预签]已请求');
@@ -320,19 +346,5 @@ export const getSignType = (iptPPTActiveInfo: any) => {
     case 4: return '位置签到';
     case 5: return '签到码签到';
     default: return '未知';
-  }
-};
-
-/**
- * 解析签到结果
- * @param iptResult 签到结果
- * @returns 返回具体的中文结果
- */
-export const getSignResult = (iptResult: string) => {
-  switch (iptResult) {
-    case 'success': return '成功';
-    case 'fail': return '失败';
-    case 'fail-need-qrcode': return '请发送二维码';
-    default: return iptResult;
   }
 };

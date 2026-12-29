@@ -30,7 +30,7 @@ export default class CQ {
   send(text: string, target_id: number): void;
   send(text: string, target_id: number, action: string, payload: any): void;
   send(arg1: string, arg2: number, arg3?: string, arg4?: any): void {
-    if (arg3) { this.#ws_instance?.send(JSON.stringify({ action: arg3, params: arg4 })); return; };
+    if (arg3) { this.#ws_instance?.send(JSON.stringify({ action: arg3, params: arg4 })); return; }
     const payload: any = {
       action: arg3 || 'send_msg',
       params: {

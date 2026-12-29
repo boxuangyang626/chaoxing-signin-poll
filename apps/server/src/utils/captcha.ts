@@ -376,7 +376,7 @@ export function decodePngToGrayAndAlpha(buf: Buffer): DecodedGrayImage | null {
       r = g = b = recon[p];
     } else if (channels === 2) {
       r = g = b = recon[p];
-      alpha![i] = recon[p + 1];
+      if (alpha) alpha[i] = recon[p + 1];
     } else if (channels === 3) {
       r = recon[p];
       g = recon[p + 1];
@@ -385,7 +385,7 @@ export function decodePngToGrayAndAlpha(buf: Buffer): DecodedGrayImage | null {
       r = recon[p];
       g = recon[p + 1];
       b = recon[p + 2];
-      alpha![i] = recon[p + 3];
+      if (alpha) alpha[i] = recon[p + 3];
     }
     gray[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
     rgb[i * 3] = r;
@@ -777,7 +777,8 @@ export function runYoloSliderPostprocess(
   candidates.sort((a, b) => b.score - a.score);
   const kept: SliderGapBox[] = [];
   while (candidates.length > 0) {
-    const current = candidates.shift()!;
+    const current = candidates.shift();
+    if (!current) break;
     kept.push(current);
     for (let i = candidates.length - 1; i >= 0; i--) {
       if (boxIou(current, candidates[i]) > ONNX_NMS_IOU_THRESHOLD) {

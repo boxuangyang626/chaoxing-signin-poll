@@ -24,7 +24,7 @@ export const QrCodeScan: QrScanFunc = async (source, type) => {
   type === 'base64' ? payload.ImageBase64 = source : payload.ImageUrl = source;
   try {
     result = await client.QrcodeOCR(payload);
-  } catch (err) {
+  } catch {
     result = '';
   }
   return result;

@@ -1,5 +1,4 @@
 import nodemailer from 'nodemailer';
-import { request } from './request';
 
 export type MailAlertLevel = 'success' | 'error' | 'warn' | 'info';
 
@@ -153,24 +152,3 @@ export function sendEmail(args: EmailRenderInput & { mailing: MailConfig }): Pro
     );
   });
 }
-
-interface PushPlusType {
-  token: string;
-  title?: string;
-  content: string;
-  template?: 'html' | 'txt' | 'json' | 'markdown';
-  channel?: 'wechat' | 'webhook' | 'mail' | 'sms';
-}
-
-export const pushplusSend = (args: PushPlusType) => {
-  return request(
-    'http://www.pushplus.plus/send',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-    },
-    args
-  );
-};

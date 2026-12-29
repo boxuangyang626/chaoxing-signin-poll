@@ -3,6 +3,8 @@ import { ACCOUNTMANAGE, COURSELIST, LOGIN, PANTOKEN, USER_INFO_SSO, WEBIM } from
 import {
   buildEncryptedDeviceInfo,
   encryptLoginFieldAES,
+  getOrCreateDeviceProfile,
+  resolveAccountKey,
   updateDeviceProfile,
 } from '../utils/chaoxingProtocol';
 import { getJsonObject } from '../utils/file';
@@ -22,49 +24,82 @@ const DefaultParams: UserCookieType = {
 };
 
 /**
- * 向 sso.chaoxing.com 上报 RSA 加密的设备指纹，同步 clientId（供人脸签到签名与环境校验使用）
+ * 向 sso.chaoxing.com 上报 RSA 加密的设备指纹，同步 clientId（供反作弊签名与环境校验使用）
+ * 对齐 7.0.7 上游：GET ?ft=true&data=<encryptedData>；失败时静默尝试 ?ft=true 兜底拿基础信息（不覆盖已有 clientId）
  */
 export const syncUserIdentitySso = async (
   cookies: BasicCookie & { fid?: string },
   accountKey?: string
 ): Promise<{ clientId?: string; fid?: string; name?: string; puid?: string } | null> => {
-  const key = String(accountKey || cookies._uid || 'default');
-  try {
-    const encryptedData = buildEncryptedDeviceInfo(key);
-    const body = new URLSearchParams({ data: encryptedData }).toString();
-    const res = await request(
-      USER_INFO_SSO.URL,
-      {
-        method: USER_INFO_SSO.METHOD,
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          Cookie: cookieSerialize(cookies),
-        },
-        userKey: key,
-        disableSignRoute: true,
-      },
-      body
-    );
-    const parsed = JSON.parse(res.data);
+  const resolvedCookieKey = resolveAccountKey(cookies);
+  const key = String(accountKey || '').trim() || resolvedCookieKey;
+  const cookieHeader = cookieSerialize(cookies);
+
+  const parseSsoResponse = (rawData: string, allowUpdateClientId: boolean) => {
+    const parsed = JSON.parse(rawData);
     const msg = parsed?.msg;
     if (!msg || typeof msg !== 'object') return null;
 
-    const clientId = msg.clientId ? String(msg.clientId) : undefined;
-    if (clientId) {
-      updateDeviceProfile(key, { clientId });
-      if (cookies._uid && String(cookies._uid) !== key) {
-        updateDeviceProfile(String(cookies._uid), { clientId });
+    const returnedClientId = msg.clientId ? String(msg.clientId).trim() : undefined;
+    const existingClientId = getOrCreateDeviceProfile(key).clientId;
+
+    if (returnedClientId && allowUpdateClientId) {
+      updateDeviceProfile(key, { clientId: returnedClientId });
+      if (resolvedCookieKey !== 'default' && resolvedCookieKey !== key) {
+        updateDeviceProfile(resolvedCookieKey, { clientId: returnedClientId });
       }
     }
+
     return {
-      clientId,
+      clientId: allowUpdateClientId ? returnedClientId || existingClientId : existingClientId || returnedClientId,
       fid: msg.fid !== undefined && msg.fid !== null ? String(msg.fid) : undefined,
       name: msg.name ? String(msg.name) : undefined,
       puid: msg.puid !== undefined && msg.puid !== null ? String(msg.puid) : undefined,
     };
+  };
+
+  try {
+    const encryptedData = buildEncryptedDeviceInfo(key);
+    const primaryUrl = new URL(USER_INFO_SSO.URL);
+    primaryUrl.searchParams.set('ft', 'true');
+    primaryUrl.searchParams.set('data', encryptedData);
+
+    const res = await request(primaryUrl.toString(), {
+      method: USER_INFO_SSO.METHOD,
+      headers: {
+        Cookie: cookieHeader,
+      },
+      userKey: key,
+      disableSignRoute: true,
+    });
+
+    if (!res.statusCode || (res.statusCode >= 200 && res.statusCode < 300)) {
+      const result = parseSsoResponse(res.data, true);
+      if (result) return result;
+    }
   } catch {
-    return null;
+    // 主请求失败时进入不带 data 的兜底尝试
   }
+
+  try {
+    const fallbackUrl = new URL(USER_INFO_SSO.URL);
+    fallbackUrl.searchParams.set('ft', 'true');
+    const fallbackRes = await request(fallbackUrl.toString(), {
+      method: USER_INFO_SSO.METHOD,
+      headers: {
+        Cookie: cookieHeader,
+      },
+      userKey: key,
+      disableSignRoute: true,
+    });
+    if (!fallbackRes.statusCode || (fallbackRes.statusCode >= 200 && fallbackRes.statusCode < 300)) {
+      return parseSsoResponse(fallbackRes.data, false);
+    }
+  } catch {
+    // 兜底失败静默返回 null，不阻断主流程
+  }
+
+  return null;
 };
 
 export const userLogin = async (uname: string, password: string): Promise<string | UserCookieType> => {
@@ -129,7 +164,7 @@ export const userLogin = async (uname: string, password: string): Promise<string
     }
 
     // 静默同步 SSO 设备指纹与 clientId（不影响主登录流程）
-    const ssoInfo = await syncUserIdentitySso(loginResult, loginResult._uid || uname);
+    const ssoInfo = await syncUserIdentitySso(loginResult, resolveAccountKey(loginResult, uname));
     if (ssoInfo?.fid && (!loginResult.fid || loginResult.fid === '-1')) {
       loginResult.fid = ssoInfo.fid;
     }
@@ -147,7 +182,6 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
   const result = await request(
     COURSELIST.URL,
     {
-      gzip: true,
       method: COURSELIST.METHOD,
       headers: {
         Accept: 'text/html, */*; q=0.01',
@@ -156,7 +190,7 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8;',
         Cookie: `_uid=${_uid}; UID=${_uid}; _d=${_d}; vc3=${vc3}`,
       },
-      userKey: _uid,
+      userKey: _uid || 'default',
       disableSignRoute: true,
     },
     formdata
@@ -193,7 +227,7 @@ export const getAccountInfo = async (cookies: BasicCookie): Promise<string> => {
     headers: {
       Cookie: cookieSerialize(cookies),
     },
-    userKey: cookies._uid,
+    userKey: resolveAccountKey(cookies),
     disableSignRoute: true,
   });
   const data = String(result.data || '');
@@ -215,7 +249,7 @@ export const getPanToken = async (cookies: BasicCookie) => {
     headers: {
       Cookie: cookieSerialize(cookies),
     },
-    userKey: cookies._uid,
+    userKey: resolveAccountKey(cookies),
     disableSignRoute: true,
   });
   return result.data;
@@ -252,7 +286,7 @@ export const getIMParams = async (cookies: BasicCookie): Promise<IMParamsType | 
     headers: {
       Cookie: cookieSerialize(cookies),
     },
-    userKey: cookies._uid,
+    userKey: resolveAccountKey(cookies),
     disableSignRoute: true,
   });
   const data = String(result.data || '');

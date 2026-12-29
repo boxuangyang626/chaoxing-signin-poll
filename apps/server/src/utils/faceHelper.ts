@@ -4,7 +4,8 @@ import path from 'path';
 import zlib from 'zlib';
 import { CLOUD_SHARED_IMAGE, FACE_PROFILE_PHOTO } from '../configs/api';
 import { getPanToken } from '../functions/user';
-import { uploadPhoto } from '../functions/photo';
+import { uploadImageV2, uploadPhoto } from '../functions/photo';
+import { resolveAccountKey } from './chaoxingProtocol';
 import { cookieSerialize, request } from './request';
 import { getDataDir } from './storagePath';
 
@@ -64,7 +65,7 @@ export async function getUserProfileFaceObjectId(
     headers: {
       Cookie: cookieSerialize(cookies),
     },
-    userKey: cookies._uid,
+    userKey: resolveAccountKey(cookies),
   });
   try {
     const parsed = JSON.parse(res.data);
@@ -76,7 +77,43 @@ export async function getUserProfileFaceObjectId(
 }
 
 /**
- * 从云盘直链下载官方人脸照并可选缓存到本地 face_images 目录
+ * 二进制安全原子写入：先写同目录临时文件再 rename 替换，避免并发或中途失败损坏/误删已有有效底照
+ */
+function atomicWriteBufferSync(filePath: string, content: Buffer, mode = 0o600): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { mode });
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      fs.copyFileSync(tmpPath, filePath);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // 忽略临时文件清理失败
+      }
+    }
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(filePath, mode);
+      } catch {
+        // 忽略权限设置失败
+      }
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // 忽略清理异常
+    }
+    throw err;
+  }
+}
+
+/**
+ * 从云盘直链下载官方人脸照并可选缓存到本地 face_images 目录（原子落盘）
  */
 export async function downloadFaceImageByObjectId(
   objectId: string,
@@ -107,10 +144,9 @@ export async function downloadFaceImageByObjectId(
     if (Buffer.isBuffer(res.data) && res.data.length > 0) {
       if (!faceMemoryOnlyMode && cachePath) {
         try {
-          fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-          fs.writeFileSync(cachePath, res.data, { mode: 0o600 });
+          atomicWriteBufferSync(cachePath, res.data, 0o600);
         } catch {
-          // 缓存写入失败不阻断流程
+          // 缓存写入失败不阻断流程，也不覆盖已有有效底照
         }
       }
       return res.data;
@@ -155,20 +191,31 @@ function findLocalCustomFaceFile(uid: string): string | null {
 export async function resolveFaceImageForSign(
   cookies: BasicCookie & { fid?: string }
 ): Promise<FaceSignContext | null> {
-  const uid = String(cookies._uid || '');
+  const uid = resolveAccountKey(cookies);
   const localFile = findLocalCustomFaceFile(uid);
   if (localFile) {
     try {
       const imageBuffer = fs.readFileSync(localFile);
       if (imageBuffer.length > 0) {
-        const tokenRaw = await getPanToken(cookies);
-        const token = JSON.parse(tokenRaw)?._token;
-        if (token) {
-          const uploadRaw = await uploadPhoto({ ...cookies, token, buffer: imageBuffer });
-          const objectId = String(JSON.parse(uploadRaw)?.objectId || '').trim();
-          if (isValidFaceObjectId(objectId)) {
-            return { objectId, imageBuffer, source: 'local_file' };
+        let objectId = '';
+        try {
+          const uploaded = await uploadImageV2({
+            ...cookies,
+            buffer: imageBuffer,
+            fileName: path.basename(localFile),
+            antiDuplicate: false,
+          });
+          objectId = String(uploaded?.objectId || '').trim();
+        } catch {
+          const tokenRaw = await getPanToken(cookies);
+          const token = JSON.parse(tokenRaw)?._token;
+          if (token) {
+            const uploadRaw = await uploadPhoto({ ...cookies, token, buffer: imageBuffer });
+            objectId = String(JSON.parse(uploadRaw)?.objectId || '').trim();
           }
+        }
+        if (isValidFaceObjectId(objectId)) {
+          return { objectId, imageBuffer, source: 'local_file' };
         }
       }
     } catch {

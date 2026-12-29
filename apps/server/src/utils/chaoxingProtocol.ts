@@ -8,33 +8,109 @@ import {
   resolveRuntimeWritePath,
 } from './storagePath';
 
-// 超星学习通官方协议常量（与 ChaoxingSignFaker 6.7.5 客户端对齐）
+// 超星学习通官方协议常量（与 ChaoxingSignFaker 7.0.7 客户端对齐）
 export const CHAOXING_LOGIN_AES_KEY = 'u2oh6Vu^HWe4_AES';
 export const CHAOXING_UA_SCHILD_SALT = 'ipL$TkeiEmfy1gTXb2XHrdLN0a@7c^vu';
 export const CHAOXING_DEVICE_INFO_PUBLIC_KEY_B64 =
   'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC79d8Ot0hCbxxSISC6x8SCwTBspFSzlLKHJUYqoFNu1TSRaw4hEYkOnvEaL1VyoxV6HXcDrzwYvaFZaZaPQPFnfCHZy5dQwxcmifgSHqS+oKXw40Ys4cVIqnU5d90S7EWSRdBglX489jlqVaNcQSkDx2TYmC+DbAq9FV/BU09ISQIDAQAB';
 export const CHAOXING_APP_PACKAGE = 'com.chaoxing.mobile';
 export const CHAOXING_APP_PRODUCT_ID = '3';
-export const CHAOXING_APP_VERSION_NAME = '6.7.5';
-export const CHAOXING_APP_VERSION_CODE = '10941';
-export const CHAOXING_APP_API_VERSION = '27';
+export const CHAOXING_APP_VERSION_NAME = '7.0.7';
+export const CHAOXING_APP_VERSION_CODE = '10998';
+export const CHAOXING_APP_API_VERSION = '343';
 export const CHAOXING_APP_SIGNATURE_SHA256 =
   '1e27068798b6697821abbeb44a17da5483c4fb7fad7b9ce7890465ed04d0cbe0';
+export const CHAOXING_WEBVIEW_CHROME_VERSION = '153.0.8010.36';
+export const CHAOXING_WEBVIEW_SEC_CH_UA =
+  '"Android WebView";v="153", "Not_A Brand";v="8", "Chromium";v="153"';
 
 const RSA_PLAIN_BLOCK_SIZE = 117;
 
 // 真实国行主流机型池，用于持久化虚拟设备标识
-const DEVICE_MODELS = [
-  'V2324A', 'V2359A', 'V2405A', 'V2415A', 'V2454A',
-  'V2304A', 'V2307A', 'V2408A', 'V2425A', 'V2505A',
-  'ALN-AL00', 'BRA-AL00', 'CLS-AL00', 'HBN-AL00', 'PLA-AL10',
-  'BVL-AN00', 'PGT-AN00', 'PTP-AN00', 'MAA-AN00', 'ELI-AN00',
-  'PKB110', 'PKC110', 'PHZ110', 'PHY110', 'PLB110',
-  'SM-S9110', 'SM-S9210', 'SM-S9280', 'SM-S9310',
-  '23116PN5BC', '23127PN0CC', '24031PN0DC', '2410DPN6CC', '24129PN74C',
-  '23113RKC6C', '23117RK66C', '24117RK2CC', '24122RKC7C',
-  'PJD110', 'PJE110', 'PJZ110', 'PKX110', 'PLK110',
-];
+const DEVICE_MODEL_BRAND_MAP: Record<string, string> = {
+  // vivo
+  V2324A: 'vivo',
+  V2359A: 'vivo',
+  V2405A: 'vivo',
+  V2415A: 'vivo',
+  V2454A: 'vivo',
+  // iQOO
+  V2304A: 'iQOO',
+  V2307A: 'iQOO',
+  V2408A: 'iQOO',
+  V2425A: 'iQOO',
+  V2505A: 'iQOO',
+  // HUAWEI
+  'ALN-AL00': 'HUAWEI',
+  'BRA-AL00': 'HUAWEI',
+  'CLS-AL00': 'HUAWEI',
+  'HBN-AL00': 'HUAWEI',
+  'PLA-AL10': 'HUAWEI',
+  // HONOR
+  'BVL-AN00': 'HONOR',
+  'PGT-AN00': 'HONOR',
+  'PTP-AN00': 'HONOR',
+  'MAA-AN00': 'HONOR',
+  'ELI-AN00': 'HONOR',
+  // OPPO
+  PKB110: 'OPPO',
+  PKC110: 'OPPO',
+  PHZ110: 'OPPO',
+  PHY110: 'OPPO',
+  PLB110: 'OPPO',
+  // samsung
+  'SM-S9110': 'samsung',
+  'SM-S9210': 'samsung',
+  'SM-S9280': 'samsung',
+  'SM-S9310': 'samsung',
+  // Xiaomi
+  '23116PN5BC': 'Xiaomi',
+  '23127PN0CC': 'Xiaomi',
+  '24031PN0DC': 'Xiaomi',
+  '2410DPN6CC': 'Xiaomi',
+  '24129PN74C': 'Xiaomi',
+  // Redmi
+  '23113RKC6C': 'Redmi',
+  '23117RK66C': 'Redmi',
+  '24117RK2CC': 'Redmi',
+  '24122RKC7C': 'Redmi',
+  // OnePlus
+  PJD110: 'OnePlus',
+  PJE110: 'OnePlus',
+  PJZ110: 'OnePlus',
+  PKX110: 'OnePlus',
+  PLK110: 'OnePlus',
+};
+
+const DEVICE_MODELS = Object.keys(DEVICE_MODEL_BRAND_MAP);
+
+/**
+ * 真实机型到品牌的映射（覆盖 vivo / iQOO / HUAWEI / HONOR / OPPO / samsung / Xiaomi / Redmi / OnePlus，未命中回退 Android）
+ */
+export function getBrandForDeviceModel(model: string): string {
+  const normalized = String(model || '').trim();
+  if (!normalized) return 'Android';
+
+  const upper = normalized.toUpperCase();
+  if (DEVICE_MODEL_BRAND_MAP[normalized]) {
+    return DEVICE_MODEL_BRAND_MAP[normalized];
+  }
+  if (DEVICE_MODEL_BRAND_MAP[upper]) {
+    return DEVICE_MODEL_BRAND_MAP[upper];
+  }
+
+  if (upper.includes('IQOO')) return 'iQOO';
+  if (upper.includes('VIVO') || /^V\d{4}[A-Z]?$/.test(upper)) return 'vivo';
+  if (upper.includes('HUAWEI') || /-AL\d{2}$/.test(upper)) return 'HUAWEI';
+  if (upper.includes('HONOR') || /-AN\d{2}$/.test(upper)) return 'HONOR';
+  if (upper.includes('ONEPLUS') || /^(PJD|PJE|PJZ|PKX|PLK)\d+/.test(upper)) return 'OnePlus';
+  if (upper.includes('OPPO') || /^(PKB|PKC|PHZ|PHY|PLB|P[GHKLM][A-Z])\d+/.test(upper)) return 'OPPO';
+  if (upper.includes('SAMSUNG') || upper.startsWith('SM-')) return 'samsung';
+  if (upper.includes('REDMI') || /^\d{5}RK[A-Z0-9]+$/.test(upper)) return 'Redmi';
+  if (upper.includes('XIAOMI') || upper.includes('MI ') || /^\d{5}PN[A-Z0-9]+$/.test(upper)) return 'Xiaomi';
+
+  return 'Android';
+}
 
 export interface DeviceProfile {
   uniqueId: string;
@@ -99,8 +175,9 @@ function loadProfileStore(): DeviceProfileStore {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          memoryProfileStore = parsed;
-          return memoryProfileStore!;
+          const store = parsed as DeviceProfileStore;
+          memoryProfileStore = store;
+          return store;
         }
       }
     }
@@ -120,6 +197,16 @@ function saveProfileStore(store: DeviceProfileStore): void {
   } catch {
     // 写入失败不阻断签到主流程
   }
+}
+
+export function resolveAccountKey(
+  cookies?: { _uid?: string; UID?: string } | null,
+  fallback = 'default'
+): string {
+  const uid = String(cookies?._uid || cookies?.UID || '').trim();
+  if (uid) return uid;
+  const fb = String(fallback || '').trim();
+  return fb || 'default';
 }
 
 export function getOrCreateDeviceProfile(accountKey = 'default'): DeviceProfile {
@@ -165,18 +252,124 @@ export function resetDeviceCode(accountKey = 'default'): string {
   return newCode;
 }
 
-/**
- * 构造带官方 schild MD5 签名的学习通 Android User-Agent
- */
-export function buildChaoxingUserAgent(profile?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'>): string {
-  const active = profile || getOrCreateDeviceProfile('default');
-  const httpAgent = `Dalvik/2.1.0 (Linux; U; Android 14; ${active.deviceModel} Build/UKQ1.231003.002)`;
+function resolveProfileInput(
+  profileOrAccountKey?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'> | string
+): Pick<DeviceProfile, 'uniqueId' | 'deviceModel'> {
+  if (!profileOrAccountKey) {
+    return getOrCreateDeviceProfile('default');
+  }
+  if (typeof profileOrAccountKey === 'string') {
+    return getOrCreateDeviceProfile(profileOrAccountKey);
+  }
+  return profileOrAccountKey;
+}
+
+function buildChaoxingUaCoreAndSchild(active: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'>): {
+  core: string;
+  schild: string;
+} {
   const core =
     `(device:${active.deviceModel}) Language/zh_CN ${CHAOXING_APP_PACKAGE}/` +
     `ChaoXingStudy_${CHAOXING_APP_PRODUCT_ID}_${CHAOXING_APP_VERSION_NAME}` +
     `_android_phone_${CHAOXING_APP_VERSION_CODE}_${CHAOXING_APP_API_VERSION} (@Kalimdor)_${active.uniqueId}`;
   const schild = md5Hex(`(schild:${CHAOXING_UA_SCHILD_SALT}) ${core}`);
+  return { core, schild };
+}
+
+/**
+ * 构造带官方 schild MD5 签名的学习通 Android Native Dalvik User-Agent
+ */
+export function buildChaoxingUserAgent(profile?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'>): string {
+  const active = profile || getOrCreateDeviceProfile('default');
+  const httpAgent = `Dalvik/2.1.0 (Linux; U; Android 14; ${active.deviceModel} Build/UKQ1.231003.002)`;
+  const { core, schild } = buildChaoxingUaCoreAndSchild(active);
   return `${httpAgent} (schild:${schild}) ${core}`;
+}
+
+/**
+ * 构造带官方 schild MD5 签名的学习通 Android WebView Chrome/153 User-Agent
+ */
+export function buildChaoxingWebViewUserAgent(
+  profile?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'>
+): string {
+  const active = profile || getOrCreateDeviceProfile('default');
+  const webViewAgent =
+    `Mozilla/5.0 (Linux; Android 14; ${active.deviceModel} Build/UKQ1.231003.002; wv) ` +
+    `AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/${CHAOXING_WEBVIEW_CHROME_VERSION} Mobile Safari/537.36`;
+  const { core, schild } = buildChaoxingUaCoreAndSchild(active);
+  return `${webViewAgent} (schild:${schild}) ${core}`;
+}
+
+/**
+ * WebView 页面导航请求头（Document，含 Client Hints 与 Sec-Fetch-*）
+ */
+export function buildWebViewDocumentHeaders(
+  profileOrAccountKey?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'> | string,
+  extraHeaders: Record<string, string> = {}
+): Record<string, string> {
+  const active = resolveProfileInput(profileOrAccountKey);
+  return {
+    'User-Agent': buildChaoxingWebViewUserAgent(active),
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    'sec-ch-ua': CHAOXING_WEBVIEW_SEC_CH_UA,
+    'sec-ch-ua-mobile': '?1',
+    'sec-ch-ua-platform': '"Android"',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-User': '?1',
+    'Sec-Fetch-Dest': 'document',
+    'Upgrade-Insecure-Requests': '1',
+    'X-Requested-With': CHAOXING_APP_PACKAGE,
+    ...extraHeaders,
+  };
+}
+
+/**
+ * WebView XHR / Fetch 接口请求头（含 Client Hints、Sec-Fetch-* 与 X-Requested-With）
+ */
+export function buildWebViewXhrHeaders(
+  profileOrAccountKey?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'> | string,
+  extraHeaders: Record<string, string> = {}
+): Record<string, string> {
+  const active = resolveProfileInput(profileOrAccountKey);
+  return {
+    'User-Agent': buildChaoxingWebViewUserAgent(active),
+    Accept: '*/*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    'sec-ch-ua': CHAOXING_WEBVIEW_SEC_CH_UA,
+    'sec-ch-ua-mobile': '?1',
+    'sec-ch-ua-platform': '"Android"',
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+    'X-Requested-With': 'XMLHttpRequest',
+    ...extraHeaders,
+  };
+}
+
+/**
+ * WebView 脚本/JSONP 请求头（含 Client Hints 与 Sec-Fetch-*）
+ */
+export function buildWebViewScriptHeaders(
+  profileOrAccountKey?: Pick<DeviceProfile, 'uniqueId' | 'deviceModel'> | string,
+  extraHeaders: Record<string, string> = {}
+): Record<string, string> {
+  const active = resolveProfileInput(profileOrAccountKey);
+  return {
+    'User-Agent': buildChaoxingWebViewUserAgent(active),
+    Accept: '*/*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    'sec-ch-ua': CHAOXING_WEBVIEW_SEC_CH_UA,
+    'sec-ch-ua-mobile': '?1',
+    'sec-ch-ua-platform': '"Android"',
+    'Sec-Fetch-Site': 'same-site',
+    'Sec-Fetch-Mode': 'no-cors',
+    'Sec-Fetch-Dest': 'script',
+    'X-Requested-With': CHAOXING_APP_PACKAGE,
+    ...extraHeaders,
+  };
 }
 
 /**
@@ -205,34 +398,39 @@ function getDeviceInfoPublicKeyPem(): string {
 }
 
 /**
- * 构造并分块 RSA 加密学习通设备信息，用于向 sso.chaoxing.com/apis/login/userLogin4Uname.do 换取 clientId
+ * 按 key 字典序序列化 JSON 并在末尾加换行符（对齐 ChaoxingDeviceInfoHelper.buildDeviceInfo）
+ */
+export function serializeSortedDeviceInfo(deviceInfo: Record<string, any>): string {
+  const sorted: Record<string, any> = {};
+  for (const key of Object.keys(deviceInfo).sort()) {
+    sorted[key] = deviceInfo[key];
+  }
+  return `${JSON.stringify(sorted)}\n`;
+}
+
+/**
+ * 构造并分块 RSA 加密学习通 7.0.7 设备信息，用于向 sso.chaoxing.com/apis/login/userLogin4Uname.do 换取 clientId
  */
 export function buildEncryptedDeviceInfo(accountKey = 'default'): string {
   const profile = getOrCreateDeviceProfile(accountKey);
-  const fingerprint = `Android/${profile.deviceModel}/${profile.deviceModel}:14/UKQ1.231003.002/1:user/release-keys`;
-  const deviceUniqueId = sha256Hex(`${CHAOXING_APP_PACKAGE}:${profile.androidId}:${fingerprint}`);
-  const payload = JSON.stringify({
-    deviceUniqueId,
-    cdid: deviceUniqueId,
-    device_id: deviceUniqueId,
-    android_id: profile.androidId,
-    mediaDrmId: '',
-    oaid: '',
+  const payload = serializeSortedDeviceInfo({
     platform: 'android',
-    os_name: 'android',
-    os_ver: '14',
-    os_lang: 'zh-CN',
-    brand: 'Android',
-    board: 'kalama',
-    hardware: 'qcom',
-    model: profile.deviceModel,
-    cpu_ar: 'arm64-v8a,armeabi-v7a,armeabi',
     app_name: CHAOXING_APP_PACKAGE,
     app_ver: CHAOXING_APP_VERSION_NAME,
-    versionCode: CHAOXING_APP_VERSION_CODE,
-    signatures: CHAOXING_APP_SIGNATURE_SHA256,
+    mediaDrmId: '',
+    cdtype: profile.deviceModel,
+    os_name: 'REL',
+    os_ver: '14',
+    os_lang: 'zh',
+    cpu_ar: 'arm64-v8a,armeabi-v7a,armeabi',
     resolution: '1080*2400',
-    dpi: '3.0',
+    brand: getBrandForDeviceModel(profile.deviceModel),
+    hardware: 'qcom',
+    board: 'kalama',
+    dpi: '480',
+    device_id: profile.uniqueId,
+    oaid: '',
+    cdid: profile.uniqueId,
     time_stamp: Date.now(),
   });
 
@@ -323,6 +521,66 @@ export function decryptClientId(clientId: string): { cid?: string; sc?: string; 
   }
 }
 
+export interface SigningCredentials {
+  cxcid: string;
+  sc: string;
+}
+
+/**
+ * 通用反作弊 signToken 原语：合并 fields 与 { cxtime, cxcid }，按 key 字典序拼接 key+value，末尾拼 sc 取小写 MD5 hex
+ */
+export function buildSignToken(
+  cxcid: string,
+  sc: string,
+  cxtime: string,
+  fields: Record<string, string> = {}
+): string {
+  const merged: Record<string, string> = {
+    ...fields,
+    cxtime: String(cxtime),
+    cxcid: String(cxcid),
+  };
+  const raw =
+    Object.keys(merged)
+      .sort()
+      .map((k) => `${k}${merged[k]}`)
+      .join('') + sc;
+  return md5Hex(raw);
+}
+
+/**
+ * 从当前账号持久化 DeviceProfile.clientId 公钥解码提取 { cxcid, sc }，缺失或无法解码返回 null
+ */
+export function getSigningCredentials(accountKey = 'default'): SigningCredentials | null {
+  const profile = getOrCreateDeviceProfile(accountKey);
+  if (!profile.clientId) return null;
+  const deviceInfo = decryptClientId(profile.clientId);
+  const cxcid = deviceInfo?.cid ? String(deviceInfo.cid).trim() : '';
+  const sc = deviceInfo?.sc ? String(deviceInfo.sc).trim() : '';
+  if (!cxcid || !sc) return null;
+  return { cxcid, sc };
+}
+
+/**
+ * 构造通用 signConfig 对象（对齐 ChaoxingSigner.buildSignConfig）
+ */
+export function buildSignConfig(
+  credentials: SigningCredentials,
+  signedData: string,
+  isIncludeData: boolean,
+  cxtime = String(Date.now())
+): Record<string, any> {
+  const signToken = buildSignToken(credentials.cxcid, credentials.sc, cxtime, {
+    data: signedData,
+  });
+  return {
+    signToken,
+    ...(isIncludeData ? { data: signedData } : {}),
+    cxcid: credentials.cxcid,
+    cxtime,
+  };
+}
+
 /**
  * 按字典序拼接字段 + sc 算 MD5，生成 /pptSign/check-face-result 所需的 faceResult
  */
@@ -332,18 +590,11 @@ export function buildFaceResultPayloadFromCidSc(
   objectId: string,
   cxtime = String(Date.now())
 ): Record<string, any> {
-  const signedFields: Record<string, string> = {
+  const signToken = buildSignToken(cxcid, sc, cxtime, {
     LiveDetectionStatus: '1',
     collectStatus: '1',
     currentFaceId: objectId,
-    cxcid,
-    cxtime,
-  };
-  const raw =
-    Object.keys(signedFields)
-      .sort()
-      .map((k) => `${k}${signedFields[k]}`)
-      .join('') + sc;
+  });
 
   return {
     currentFaceId: objectId,
@@ -351,7 +602,7 @@ export function buildFaceResultPayloadFromCidSc(
     collectStatus: 1,
     cxtime,
     cxcid,
-    signToken: md5Hex(raw),
+    signToken,
   };
 }
 
@@ -364,7 +615,7 @@ export function buildFaceResultPayload(clientId: string, objectId: string): Reco
 }
 
 /**
- * 构造原域名 preSign URL（用作 stuSignajax 与验证码接口的 Referer）
+ * 构造原域名 preSign URL（用作 stuSignajax 与验证码接口的 Referer，对齐 ChaoxingSigner.buildPreSignUrl）
  */
 export function buildOriginPreSignUrl(params: {
   courseId?: string | number;
@@ -382,6 +633,7 @@ export function buildOriginPreSignUrl(params: {
     appType: '15',
     uid: String(params.uid || ''),
     isTeacherViewOpen: '0',
+    ut: 's',
   });
   return `https://${SIGN_HOSTS.ORIGIN}/newsign/preSign?${query.toString()}`;
 }
@@ -425,7 +677,7 @@ export function jitterLocation(
 }
 
 /**
- * 构造 location / locationResult JSON（含 mockData 防风控字段）
+ * 构造 location / locationResult 基础 JSON（含 mockData 防风控字段）
  */
 export function buildLocationDataJson(
   pos: NormalizedLocation,
@@ -440,8 +692,116 @@ export function buildLocationDataJson(
   if (includeMockData) {
     obj.mockData = {
       strategy: 0,
-      probability: -1,
+      probability: 0,
     };
   }
   return JSON.stringify(obj);
+}
+
+/**
+ * 构造带反作弊签名的 locationResult JSON（对齐 ChaoxingSigner.buildLocationResult；无 clientId 时平滑降级不抛错）
+ */
+export function buildSignedLocationResultJson(
+  pos: NormalizedLocation,
+  accountKey = 'default',
+  cxtime = String(Date.now())
+): string {
+  const credentials = getSigningCredentials(accountKey);
+  if (!credentials) {
+    return JSON.stringify({
+      result: 1,
+      latitude: pos.latitude,
+      longitude: pos.longitude,
+      address: pos.address,
+      mockData: {
+        strategy: 0,
+        probability: 0,
+      },
+      locType: 161,
+    });
+  }
+
+  const { cxcid, sc } = credentials;
+  const encryptedFields: Record<string, string> = {
+    latitude: String(pos.latitude),
+    longitude: String(pos.longitude),
+    probability: '0',
+  };
+  const signToken = buildSignToken(cxcid, sc, cxtime, encryptedFields);
+  const encryptedDataMap = {
+    latitude: String(pos.latitude),
+    longitude: String(pos.longitude),
+    probability: '0',
+    cxtime,
+    cxcid,
+  };
+  const signData = JSON.stringify({
+    latitude: pos.latitude,
+    longitude: pos.longitude,
+    address: pos.address,
+  });
+
+  return JSON.stringify({
+    result: 1,
+    latitude: pos.latitude,
+    longitude: pos.longitude,
+    mockData: {
+      strategy: 0,
+      probability: 0,
+    },
+    locType: 161,
+    address: pos.address,
+    cxcid,
+    cxtime,
+    signToken,
+    encryptedDataMap,
+    signConfig: buildSignConfig(credentials, signData, false, cxtime),
+  });
+}
+
+export interface PhotoResultMetaInput {
+  objectId: string;
+  name?: string;
+  width?: number;
+  height?: number;
+  resid?: string;
+  type?: string;
+  size?: number;
+  imageUrl?: string;
+  previewUrl?: string;
+}
+
+/**
+ * 构造带反作弊签名的 photoResult JSON（对齐 ChaoxingPhotoSigner.buildPhotoResult；无 clientId 时省略 signConfig 平滑降级）
+ */
+export function buildSignedPhotoResultJson(
+  uploadedMeta: PhotoResultMetaInput,
+  accountKey = 'default',
+  cxtime = String(Date.now())
+): string {
+  const imageUrl = String(uploadedMeta.imageUrl || uploadedMeta.previewUrl || '').trim();
+  const type = String(uploadedMeta.type || 'jpg').trim() || 'jpg';
+  const fileEntry: Record<string, any> = {
+    name: String(uploadedMeta.name || `${uploadedMeta.objectId}.${type}`),
+    objectid: String(uploadedMeta.objectId || ''),
+    width: Number.isFinite(Number(uploadedMeta.width)) ? Number(uploadedMeta.width) : 0,
+    height: Number.isFinite(Number(uploadedMeta.height)) ? Number(uploadedMeta.height) : 0,
+    resid: String(uploadedMeta.resid || ''),
+    type,
+    size: Number.isFinite(Number(uploadedMeta.size)) ? Number(uploadedMeta.size) : 0,
+    isMirror: 0,
+    ...(imageUrl ? { imageUrl } : {}),
+  };
+
+  const credentials = getSigningCredentials(accountKey);
+  const signConfig = credentials
+    ? buildSignConfig(credentials, String(uploadedMeta.objectId || ''), true, cxtime)
+    : undefined;
+
+  return JSON.stringify({
+    camera: 5,
+    files: JSON.stringify([fileEntry]),
+    result: 1,
+    ...(signConfig ? { signConfig } : {}),
+  });
 }

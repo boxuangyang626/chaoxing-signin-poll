@@ -1,12 +1,14 @@
 import { CHAT_GROUP } from '../configs/api';
 import {
-  buildLocationDataJson,
+  buildSignedLocationResultJson,
   jitterLocation,
+  resolveAccountKey,
 } from '../utils/chaoxingProtocol';
 import { FaceSignContext } from '../utils/faceHelper';
 import { delay } from '../utils/helper';
 import { cookieSerialize, request } from '../utils/request';
 import { executeSignSubmit } from '../utils/signEngine';
+import { isSignSuccessResult } from '../utils/signFeedback';
 
 export interface AddressItem {
   lon: string;
@@ -41,8 +43,7 @@ type LocationSignType = {
 };
 
 export function isLocationSignSuccess(raw: string): boolean {
-  const text = String(raw || '').trim();
-  return text === 'success' || text.includes('已签到') || text.includes('签到过了');
+  return isSignSuccessResult(raw);
 }
 
 export function validateLocationCoords(item: Partial<AddressItem>): string | null {
@@ -179,6 +180,7 @@ async function submitSingleLocationPoint(params: {
 
   const latStr = jittered ? jittered.latitudeStr : point.lat;
   const lonStr = jittered ? jittered.longitudeStr : point.lon;
+  const accountKey = resolveAccountKey(cookies);
   const formFields: Record<string, string> = {
     name: String(name || ''),
     address: String(point.address || ''),
@@ -190,14 +192,19 @@ async function submitSingleLocationPoint(params: {
     fid: String(fid || ''),
     appType: '15',
     ifTiJiao: '1',
-    vpProbability: '-1',
+    vpProbability: '',
     vpStrategy: '',
+    currentFaceId: '',
+    ifCFP: '0',
+    faceEnc: '',
+    faceCode: '',
+    faceFailConfirmed: '0',
   };
   if (courseId) {
     formFields.courseId = String(courseId);
   }
   if (jittered) {
-    formFields.locationResult = buildLocationDataJson(jittered, true);
+    formFields.locationResult = buildSignedLocationResultJson(jittered, accountKey);
   }
 
   const submitRes = await executeSignSubmit({
@@ -345,7 +352,7 @@ export const LocationSign_2: LocationSignType = async (args): Promise<string> =>
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
           Cookie: cookieSerialize(cookies),
         },
-        userKey: cookies._uid,
+        userKey: resolveAccountKey(cookies),
       },
       formdata
     );

@@ -1,4 +1,9 @@
-import { buildLocationDataJson, jitterLocation } from '../utils/chaoxingProtocol';
+import {
+  buildLocationDataJson,
+  buildSignedLocationResultJson,
+  jitterLocation,
+  resolveAccountKey,
+} from '../utils/chaoxingProtocol';
 import { FaceSignContext } from '../utils/faceHelper';
 import { executeSignSubmit } from '../utils/signEngine';
 
@@ -13,9 +18,21 @@ export interface ParsedChaoxingQRCode {
 const SIGNIN_PREFIX = 'SIGNIN:';
 
 /**
+ * 仅剥离超星部分二维码末尾追加的 `-10~13位纯数字时间戳` 后缀，
+ * 保留正常含连字符的 Code / enc（如 Code=AB-12、Code=ab-cd-1234、enc=ENC-ABC-123）
+ */
+function stripTrailingTimestampSuffix(value?: string): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(/-\d{10,13}$/, '');
+  return stripped || trimmed;
+}
+
+/**
  * 完整复刻 ChaoxingQRCodeSigner.parseQRCode：
- * - 兼容 SIGNIN:aid=...&source=15&Code=...&enc=...（含尾部 - 分隔及静态码）
- * - 兼容 http/https 二维码 URL（支持 id / aid、c / code、enc）
+ * - 兼容 SIGNIN:aid=...&source=15&Code=...&enc=...（含尾部 -时间戳 后缀及静态码，绝不截断正常连字符 Code/enc）
+ * - 兼容 http/https 二维码 URL（支持 activeId / id / aid、c / code / ewnCode、enc）
  * - 兼容纯粘贴的裸 enc 字符串
  */
 export function parseChaoxingQRCode(rawText: string): ParsedChaoxingQRCode | null {
@@ -32,9 +49,9 @@ export function parseChaoxingQRCode(rawText: string): ParsedChaoxingQRCode | nul
       const v = seg.slice(eq + 1).trim();
       if (k && v) params[k] = v;
     }
-    const enc = params.enc || undefined;
-    const code = params.code || params.c || undefined;
-    const aid = params.aid || params.id || undefined;
+    const enc = stripTrailingTimestampSuffix(params.enc);
+    const code = stripTrailingTimestampSuffix(params.code || params.c || params.ewncode);
+    const aid = stripTrailingTimestampSuffix(params.aid || params.activeid || params.id);
     if (!enc && !code) return null;
     return {
       aid,
@@ -47,9 +64,17 @@ export function parseChaoxingQRCode(rawText: string): ParsedChaoxingQRCode | nul
 
   try {
     const url = new URL(text);
-    const enc = url.searchParams.get('enc')?.trim() || undefined;
-    const aid = (url.searchParams.get('id') || url.searchParams.get('aid'))?.trim() || undefined;
-    const code = (url.searchParams.get('c') || url.searchParams.get('code'))?.trim() || undefined;
+    const enc = stripTrailingTimestampSuffix(url.searchParams.get('enc') || undefined);
+    const aid = stripTrailingTimestampSuffix(
+      url.searchParams.get('activeId') ||
+        url.searchParams.get('id') ||
+        url.searchParams.get('aid') ||
+        undefined
+    );
+    const ewnCode = stripTrailingTimestampSuffix(url.searchParams.get('ewnCode') || undefined);
+    const code = stripTrailingTimestampSuffix(
+      url.searchParams.get('c') || url.searchParams.get('code') || ewnCode || undefined
+    );
     if (enc || code) {
       return {
         aid,
@@ -64,11 +89,11 @@ export function parseChaoxingQRCode(rawText: string): ParsedChaoxingQRCode | nul
   }
 
   const encMatch = text.match(/(?:^|[?&:,;\s])enc=([0-9A-Za-z_-]+)/i);
-  const codeMatch = text.match(/(?:^|[?&:,;\s])(?:code|c)=([0-9A-Za-z_-]+)/i);
-  const aidMatch = text.match(/(?:^|[?&:,;\s])(?:aid|id)=(\d+)/i);
+  const codeMatch = text.match(/(?:^|[?&:,;\s])(?:code|c|ewnCode)=([0-9A-Za-z_-]+)/i);
+  const aidMatch = text.match(/(?:^|[?&:,;\s])(?:activeId|aid|id)=(\d+)/i);
   if (encMatch?.[1] || codeMatch?.[1]) {
-    const enc = encMatch?.[1];
-    const code = codeMatch?.[1];
+    const enc = stripTrailingTimestampSuffix(encMatch?.[1]);
+    const code = stripTrailingTimestampSuffix(codeMatch?.[1]);
     return {
       aid: aidMatch?.[1],
       code,
@@ -80,7 +105,7 @@ export function parseChaoxingQRCode(rawText: string): ParsedChaoxingQRCode | nul
 
   if (/^[0-9A-Za-z_-]{8,128}$/.test(text)) {
     return {
-      enc: text,
+      enc: stripTrailingTimestampSuffix(text),
       isStaticQRCode: false,
       raw: text,
     };
@@ -106,6 +131,7 @@ export const QRCodeSign = async (
 ) => {
   const { enc, name, fid, activeId, lat, lon, address, courseId, classId, faceContext, ...cookies } = args;
   const jittered = jitterLocation({ lat, lon, address });
+  const accountKey = resolveAccountKey(cookies);
 
   const formFields: Record<string, string> = {
     name: String(name || ''),
@@ -116,8 +142,14 @@ export const QRCodeSign = async (
     longitude: '-1',
     fid: String(fid || ''),
     appType: '15',
-    vpProbability: '-1',
+    vpProbability: '',
     vpStrategy: '',
+    faceEncAid: '',
+    currentFaceId: '',
+    ifCFP: '0',
+    faceEnc: '',
+    faceCode: '',
+    faceFailConfirmed: '0',
   };
   if (enc) {
     formFields.enc = String(enc);
@@ -127,7 +159,7 @@ export const QRCodeSign = async (
   }
   if (jittered) {
     formFields.location = buildLocationDataJson(jittered, false);
-    formFields.locationResult = buildLocationDataJson(jittered, true);
+    formFields.locationResult = buildSignedLocationResultJson(jittered, accountKey);
   }
 
   const submitRes = await executeSignSubmit({

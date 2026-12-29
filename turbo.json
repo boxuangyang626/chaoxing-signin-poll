@@ -3,6 +3,24 @@
   "globalDependencies": [
     "**/.env.*local"
   ],
+  "globalEnv": [
+    "CHAOXING_AUTO_CAPTCHA",
+    "CHAOXING_AUTO_FACE_SIGN",
+    "CHAOXING_FACE_DISK_CACHE",
+    "CHAOXING_PHOTO_ANTI_DUP",
+    "CHAOXING_DATA_DIR",
+    "DATA_DIR",
+    "HELPER_HOST",
+    "HELPER_PORT",
+    "HELPER_PUBLIC_URL",
+    "HELPER_TUNNEL_MODE",
+    "API_TOKEN",
+    "SERVE_API_TOKEN",
+    "SERVE_HOST",
+    "SERVE_PORT",
+    "SERVE_CORS_ORIGIN",
+    "CORS_ALLOWED_ORIGINS"
+  ],
   "pipeline": {
     "build": {
       "dependsOn": [
