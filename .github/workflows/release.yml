@@ -73,30 +73,40 @@ jobs:
 
       - name: Assemble standalone portable bundle
         shell: pwsh
+        env:
+          NODE_OPTIONS: --dns-result-order=ipv4first
         run: |
           $bundleDir = Join-Path $env:RUNNER_TEMP "release-bundle"
           if (Test-Path $bundleDir) { Remove-Item $bundleDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
 
-          # 导出 server 生产依赖（扁平无 workspace 软链，跨机可直接运行）
-          pnpm --filter server --prod deploy $bundleDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          # 剥离仅用于旧版 serve/monitor 的重量级冗余依赖，保持便携轮询包轻量与零高危 CVE
-          $legacyOnlyDeps = @(
-            "tencentcloud-sdk-nodejs",
-            "koa",
-            "@koa",
-            "koa-bodyparser",
-            "multiparty",
-            "serverless-http",
-            "jsdom",
-            "ws"
-          )
-          $bundleNodeModules = Join-Path $bundleDir "node_modules"
-          foreach ($dep in $legacyOnlyDeps) {
-            $depPath = Join-Path $bundleNodeModules $dep
-            if (Test-Path $depPath) { Remove-Item $depPath -Recurse -Force }
+          # 生成便携版最小 package.json（仅含 poll/test-mail/test-sim 运行所需的 3 个纯 JS 依赖，零符号链接、零臃肿依赖与高危 CVE）
+          $serverPkg = Get-Content "apps\server\package.json" -Raw | ConvertFrom-Json
+          $portablePkg = [ordered]@{
+            name = "chaoxing-signin-poll-portable"
+            version = $serverPkg.version
+            description = $serverPkg.description
+            private = $true
+            engines = @{ node = ">=20.0.0" }
+            dependencies = [ordered]@{
+              kolorist = $serverPkg.dependencies.kolorist
+              nodemailer = $serverPkg.dependencies.nodemailer
+              prompts = $serverPkg.dependencies.prompts
+            }
           }
+          $portablePkg | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $bundleDir "package.json") -Encoding UTF8
+
+          # 使用 npm 扁平安装生产依赖（彻底消除 Windows Compress-Archive 处理 .pnpm 符号链接与超长路径异常）
+          Push-Location $bundleDir
+          $ErrorActionPreference = 'Continue'
+          npm install --omit=dev --no-audit --no-fund
+          $npmCode = $LASTEXITCODE
+          Pop-Location
+          if ($npmCode -ne 0) {
+            Write-Output "::error title=portable npm install failed::exit code $npmCode"
+            exit $npmCode
+          }
+          $ErrorActionPreference = 'Stop'
 
           # 拷贝完整编译产物 build/（保留 build/configs/api.js、prompts.js 等全部编译代码）
           $destBuild = Join-Path $bundleDir "build"
@@ -128,17 +138,11 @@ jobs:
             }
           }
 
-          # 移除无需随包分发的源码目录（缩小体积）
-          foreach ($unused in @("src", "types", "tsconfig.json")) {
-            $p = Join-Path $bundleDir $unused
-            if (Test-Path $p) { Remove-Item $p -Recurse -Force }
-          }
-
           # 附带文档与许可证
           Copy-Item -Path "README.md" -Destination $bundleDir -Force
           if (Test-Path "LICENSE") { Copy-Item -Path "LICENSE" -Destination $bundleDir -Force }
 
-          # 生成免 pnpm 的小白一键启动脚本（仅需系统已安装 Node.js >= 18）
+          # 生成免 pnpm 的小白一键启动脚本（仅需系统已安装 Node.js >= 20）
           @'
           @echo off
           chcp 65001 >nul
@@ -164,7 +168,7 @@ jobs:
           cd /d "%~dp0"
           where node >nul 2>nul
           if errorlevel 1 (
-            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(18+^)。
+            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(20+^)。
             pause
             exit /b 1
           )
@@ -179,7 +183,7 @@ jobs:
           cd /d "%~dp0"
           where node >nul 2>nul
           if errorlevel 1 (
-            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(18+^)。
+            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(20+^)。
             pause
             exit /b 1
           )
@@ -193,7 +197,7 @@ jobs:
 
           【使用前准备】
           1. 安装 Node.js（版本 >= 20，官网 https://nodejs.org/），无需安装 pnpm 或 Git。
-          2. （可选）如需使用同学手机远程扫码 / 拍照 / 填签到码代签，安装免费版 cpolar 并绑定 authtoken。
+          2. （可选）如需使用同学手机远程扫码 / 拍照 / 填签到码 / 划 9 宫格手势代签，安装免费版 cpolar 并绑定 authtoken。
 
           【启动步骤】
           1. 日常挂机前请先关闭海外代理/节点（直连国内网络）。
