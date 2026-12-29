@@ -25,7 +25,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 7.28.0
+          version: 8.15.9
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -34,7 +34,19 @@ jobs:
           cache: 'pnpm'
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        shell: pwsh
+        env:
+          NODE_OPTIONS: --dns-result-order=ipv4first
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $logFile = Join-Path $env:RUNNER_TEMP "pnpm-install.log"
+          pnpm install --frozen-lockfile --fetch-retries=5 --fetch-retry-mintimeout=10000 --fetch-retry-maxtimeout=60000 2>&1 | Tee-Object -FilePath $logFile
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $tail = (Get-Content $logFile -Tail 20) -join ' '
+            Write-Output "::error title=pnpm install failed::$tail"
+            exit $rc
+          }
 
       - name: Build project
         run: pnpm build
