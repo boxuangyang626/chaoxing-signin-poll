@@ -19,6 +19,7 @@ export interface CourseTimeWindow {
   weekday: number; // 1=周一..7=周日
   startMinute: number; // 0..1439
   endMinute: number; // 0..1439
+  weeks?: string | number[];
   source: CourseTimeWindowSource;
   hits?: number;
   updatedAt?: number;
@@ -102,6 +103,123 @@ export function getWeekdayAndMinute(date: Date = new Date()): {
   const weekday = jsDay === 0 ? 7 : jsDay;
   const minuteOfDay = date.getHours() * 60 + date.getMinutes();
   return { weekday, minuteOfDay };
+}
+
+/**
+ * 解析教学周次规格，支持：
+ * - "1-16" / "1-16周"
+ * - "1-16单" / "1-16(单)" / "1-16odd"
+ * - "2-16双" / "2-16(双)" / "2-16even"
+ * - "1,3,5-8" 或数字数组 [1, 3, 5]
+ * 留空返回 null（代表每周生效）。
+ */
+export function parseWeeksSpec(weeks?: string | number[] | null): Set<number> | null {
+  if (weeks === undefined || weeks === null) return null;
+  const result = new Set<number>();
+
+  if (Array.isArray(weeks)) {
+    if (weeks.length === 0) return null;
+    for (const item of weeks) {
+      const n = Math.trunc(Number(item));
+      if (Number.isFinite(n) && n >= 1 && n <= 52) {
+        result.add(n);
+      }
+    }
+    return result.size > 0 ? result : null;
+  }
+
+  const raw = String(weeks).trim();
+  if (!raw) return null;
+
+  const segments = raw.split(/[,，、;；\s]+/).filter(Boolean);
+  for (const seg of segments) {
+    const cleaned = seg.replace(/第|周|[()（）]/g, '').trim();
+    if (!cleaned) continue;
+
+    let parity: 'odd' | 'even' | 'all' = 'all';
+    let body = cleaned;
+    if (/(?:单|odd)$/i.test(body)) {
+      parity = 'odd';
+      body = body.replace(/(?:单|odd)$/i, '').trim();
+    } else if (/(?:双|even)$/i.test(body)) {
+      parity = 'even';
+      body = body.replace(/(?:双|even)$/i, '').trim();
+    }
+
+    const rangeMatch = body.match(/^(\d{1,2})\s*[-~～至]\s*(\d{1,2})$/);
+    if (rangeMatch) {
+      let start = Number(rangeMatch[1]);
+      let end = Number(rangeMatch[2]);
+      if (start > end) {
+        const tmp = start;
+        start = end;
+        end = tmp;
+      }
+      start = Math.max(1, start);
+      end = Math.min(52, end);
+      for (let w = start; w <= end; w++) {
+        if (parity === 'odd' && w % 2 === 0) continue;
+        if (parity === 'even' && w % 2 !== 0) continue;
+        result.add(w);
+      }
+      continue;
+    }
+
+    const singleMatch = body.match(/^(\d{1,2})$/);
+    if (singleMatch) {
+      const w = Number(singleMatch[1]);
+      if (w >= 1 && w <= 52) {
+        if (parity === 'odd' && w % 2 === 0) continue;
+        if (parity === 'even' && w % 2 !== 0) continue;
+        result.add(w);
+      }
+    }
+  }
+
+  return result.size > 0 ? result : null;
+}
+
+/**
+ * 严格按北京时间（UTC+8）计算当前所处教学周次（开学第一周周一所在周为第 1 周）。
+ * 未配置或日期格式不合法时返回 null。
+ */
+export function getBeijingAcademicWeek(
+  now: Date = new Date(),
+  termStartDate?: string
+): number | null {
+  const raw = String(termStartDate || '').trim();
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const startYear = Number(match[1]);
+  const startMonth = Number(match[2]);
+  const startDay = Number(match[3]);
+  if (startMonth < 1 || startMonth > 12 || startDay < 1 || startDay > 31) return null;
+
+  const startDayUtc = Date.UTC(startYear, startMonth - 1, startDay);
+  // 严格转换到北京时间（UTC+8）取公历日，不受宿主机本地时区影响
+  const bjDate = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+  const nowDayUtc = Date.UTC(
+    bjDate.getUTCFullYear(),
+    bjDate.getUTCMonth(),
+    bjDate.getUTCDate()
+  );
+  const diffDays = Math.floor((nowDayUtc - startDayUtc) / (24 * 60 * 60 * 1000));
+  return Math.floor(diffDays / 7) + 1;
+}
+
+/**
+ * 判断某时间窗在当前教学周是否生效：
+ * - 未设置 weeks 或未设置开学日期（currentWeek === null）时默认生效
+ * - 否则仅当 currentWeek 命中解析出的周次集合时生效
+ */
+export function isWeekInSpec(
+  weeks: string | number[] | undefined,
+  currentWeek: number | null
+): boolean {
+  if (currentWeek === null) return true;
+  const parsed = parseWeeksSpec(weeks);
+  if (!parsed) return true;
+  return parsed.has(currentWeek);
 }
 
 export function parseTimeStringToMinute(raw: unknown): number | null {

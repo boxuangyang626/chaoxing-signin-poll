@@ -13,6 +13,7 @@ import {
 import { PostSignVerifier } from './core/postVerifier';
 import { ProtocolDriftSentinel } from './core/protocolSentinel';
 import { AdaptiveScheduler } from './core/scheduler';
+import { ScheduleReminderManager } from './core/scheduleReminder';
 import { RelayHandlers, ScoutRelayCoordinator } from './core/scoutRelay';
 import { SignedStoreManager } from './core/stateStore';
 import { AsyncTaskRunner } from './core/taskRunner';
@@ -41,7 +42,7 @@ if (!process.env.TZ) {
   process.env.TZ = 'Asia/Shanghai';
 }
 
-const APP_VERSION = 'v6.0.1';
+const APP_VERSION = 'v6.1.0';
 const COURSE_INTERVAL_MS = (() => {
   const raw = Number(process.env.CHAOXING_COURSE_INTERVAL_MS);
   return Number.isFinite(raw) && raw >= 200 ? Math.round(raw) : 900;
@@ -182,15 +183,18 @@ function buildSchedulerTimingConfig(scheduleCfg?: ScheduleConfig) {
   const normalBaseMs =
     scheduleCfg?.idleIntervalSec && scheduleCfg.idleIntervalSec > 0
       ? scheduleCfg.idleIntervalSec * 1000
-      : 34000;
+      : 65000;
   return {
     enabled: scheduleCfg?.enabled ?? true,
+    strictScheduleMode: Boolean(scheduleCfg?.strictScheduleMode),
+    termStartDate: scheduleCfg?.termStartDate ? String(scheduleCfg.termStartDate).trim() : '',
+    courseWhitelist: Array.isArray(scheduleCfg?.courseWhitelist) ? scheduleCfg.courseWhitelist : [],
     hotBaseMs,
     hotMinMs: Math.min(5000, hotBaseMs),
     hotMaxMs: Math.max(8000, Math.round(hotBaseMs * 1.3)),
     normalBaseMs,
-    normalMinMs: Math.min(25000, normalBaseMs),
-    normalMaxMs: Math.max(45000, Math.round(normalBaseMs * 1.3)),
+    normalMinMs: Math.min(50000, normalBaseMs),
+    normalMaxMs: Math.max(85000, Math.round(normalBaseMs * 1.3)),
   };
 }
 
@@ -333,8 +337,10 @@ let isRunning = true;
 let exiting = false;
 const shutdownController = new AbortController();
 let wakeController = new AbortController();
+let manualWakePending = false;
 
 const triggerWakeScan = () => {
+  manualWakePending = true;
   if (!wakeController.signal.aborted) {
     wakeController.abort();
   }
@@ -631,6 +637,42 @@ async function hydrateAccount(rawUser: {
   let primaryNotifierHub = buildNotifierHubFromConfig(primaryAccount.config);
   const scheduleStore = new ScheduleStore();
 
+  // 启动时将 storage.json 中保存的手动课表时间窗同步回 ScheduleStore（完整保留真实 courseId）
+  const savedManualWindows = primaryAccount.config.schedule?.windows;
+  if (Array.isArray(savedManualWindows) && savedManualWindows.length > 0) {
+    const manualEntries: Array<{
+      courseId: string;
+      courseName?: string;
+      weekday: number;
+      startMinute: number;
+      endMinute: number;
+      weeks?: string | number[];
+    }> = [];
+    savedManualWindows.forEach((win, idx) => {
+      const mStart = /^(\d{2}):(\d{2})$/.exec(String(win.start || '').trim());
+      const mEnd = /^(\d{2}):(\d{2})$/.exec(String(win.end || '').trim());
+      if (!mStart || !mEnd) return;
+      const startMinute = Number(mStart[1]) * 60 + Number(mStart[2]);
+      const endMinute = Number(mEnd[1]) * 60 + Number(mEnd[2]);
+      if (endMinute <= startMinute) return;
+      const boundCourseId = String(win.courseId || '').trim();
+      for (const day of win.days || []) {
+        if (!Number.isInteger(day) || day < 1 || day > 7) continue;
+        manualEntries.push({
+          courseId: boundCourseId || `manual_${idx + 1}`,
+          courseName: win.courseName || (boundCourseId ? `课程 ${boundCourseId}` : `手动热窗#${idx + 1}`),
+          weekday: day,
+          startMinute,
+          endMinute,
+          ...(win.weeks !== undefined && String(win.weeks).trim() !== '' ? { weeks: win.weeks } : {}),
+        });
+      }
+    });
+    if (manualEntries.length > 0) {
+      scheduleStore.setManualWindows(manualEntries);
+    }
+  }
+
   // 启动静默并发拉取官方课表并合并到 ScheduleStore
   await Promise.allSettled(
     accounts.map(async (acc) => {
@@ -653,6 +695,37 @@ async function hydrateAccount(rawUser: {
     scheduleStore,
     ...buildSchedulerTimingConfig(primaryAccount.config.schedule),
   });
+  const scheduleReminder = new ScheduleReminderManager();
+
+  const checkAndNotifyScheduleReminder = async (): Promise<void> => {
+    try {
+      const allCourses = deduplicateCourses(accounts.flatMap((a) => a.courses));
+      const evalRes = scheduleReminder.evaluate({
+        strictScheduleMode: Boolean(primaryAccount.config.schedule?.strictScheduleMode),
+        termStartDate: primaryAccount.config.schedule?.termStartDate,
+        courseWhitelist: primaryAccount.config.schedule?.courseWhitelist,
+        courses: allCourses,
+        windows: scheduler.getAllWindows(),
+      });
+      if (!evalRes.active || !evalRes.shouldNotify || !evalRes.reason) return;
+      const base =
+        publicBaseUrlAtBoot ||
+        (dashboardServer ? dashboardServer.getBaseUrl() : '');
+      const scheduleUrl = base ? `${base.replace(/\/+$/, '')}/?tab=schedule` : undefined;
+      console.log(yellow(`[${formatTime()}] [课表催更提醒] ${evalRes.title}：${evalRes.message}`));
+      await primaryNotifierHub.notify({
+        level: 'warn',
+        title: `【请更新课表】${evalRes.title}`,
+        body: evalRes.message,
+        actionUrl: scheduleUrl,
+        actionLabel: '一键去导入课表',
+        group: 'chaoxing-schedule',
+      });
+      scheduleReminder.markNotified(evalRes.reason, evalRes.fingerprint);
+    } catch {
+      // 催更检测异常不阻断主循环
+    }
+  };
 
   // 4. 初始化内存活动记录、签后二次核验器与协议漂移哨兵
   const recentSignRecords: SignRecordCallbackPayload[] = [];
@@ -872,6 +945,7 @@ async function hydrateAccount(rawUser: {
       notifierHub: () => primaryNotifierHub,
       scheduler,
       scheduleStore,
+      scheduleReminder,
       postVerifier,
       protocolSentinel,
       getRecentSignRecords: () => recentSignRecords,
@@ -935,11 +1009,12 @@ async function hydrateAccount(rawUser: {
   console.log(
     blue(
       `[轮询配置] 托管账号: ${accounts.length}个 | 主账号课程: ${primaryAccount.courses.length}门 | ` +
-        `调度: 自适应三档(热窗5-8s/常态25-45s/休眠180-360s) | 签到延时: ${delaySeconds}秒 | ` +
+        `调度: 自适应三档(热窗5-8s/常态50-85s/休眠180-360s) | 签到延时: ${delaySeconds}秒 | ` +
         `预设位置: ${presetCount}个 | 推送渠道: ${enabledChannels.length > 0 ? enabledChannels.join('+') : '未开启'} | ` +
         `课表热窗: ${scheduleStore.getWindows().length}条 | 已签缓存(2h内): ${cachedSignedCount}条`
     )
   );
+  await checkAndNotifyScheduleReminder();
   presetAddresses.forEach((item, idx) => {
     const warn = validateLocationCoords(item);
     if (warn) {
@@ -971,6 +1046,7 @@ async function hydrateAccount(rawUser: {
 
     try {
       // 刷新过期课程列表
+      let anyCoursesRefreshed = false;
       for (const acc of accounts) {
         if (!isRunning) break;
         if (acc.courses.length === 0 || Date.now() - acc.lastCourseRefresh >= COURSE_REFRESH_INTERVAL_MS) {
@@ -987,6 +1063,7 @@ async function hydrateAccount(rawUser: {
               acc.runtimeState.online = true;
               acc.runtimeState.coursesCount = acc.courses.length;
               acc.runtimeState.statusText = `运行中 (${acc.courses.length}门课)`;
+              anyCoursesRefreshed = true;
             }
           } catch (err: any) {
             console.error(
@@ -995,6 +1072,9 @@ async function hydrateAccount(rawUser: {
             );
           }
         }
+      }
+      if (anyCoursesRefreshed) {
+        await checkAndNotifyScheduleReminder();
       }
 
       // 多账号编组侦察减载，单账号直接扫描全课
@@ -1022,8 +1102,18 @@ async function hydrateAccount(rawUser: {
       const allUniqueCourses = deduplicateCourses(accounts.flatMap((a) => a.courses));
       const plan = scheduler.planNextTick(allUniqueCourses, new Date());
       nextDelayMs = plan.nextDelayMs;
+      const forceScanThisRound = manualWakePending;
+      manualWakePending = false;
+
+      let effectiveCoursesToPoll = plan.coursesToPoll;
+      if (forceScanThisRound && plan.strictIdle) {
+        const wl = scheduler.getCourseWhitelist();
+        const wlSet = wl.length > 0 ? new Set(wl) : null;
+        effectiveCoursesToPoll = allUniqueCourses.filter((c) => !wlSet || wlSet.has(String(c.courseId)));
+      }
+
       const pollCourseKeySet = new Set(
-        plan.coursesToPoll.map((c) => `${c.courseId}_${c.classId}`)
+        effectiveCoursesToPoll.map((c) => `${c.courseId}_${c.classId}`)
       );
 
       let totalDispatched = 0;
@@ -1076,6 +1166,16 @@ async function hydrateAccount(rawUser: {
             `[${formatTime()}] 第 ${round} 轮：暂无可用课程，${Math.round(nextDelayMs / 1000)} 秒后重试...`
           )
         );
+      } else if (plan.strictIdle && !forceScanThisRound) {
+        if (round === 1 || round % 10 === 0) {
+          console.log(
+            blue(
+              `[${formatTime()}] [严格课表待机] 当前无上课时间窗，0 请求静默待机中（${Math.round(
+                nextDelayMs / 1000
+              )}s 后复查时间窗，可随时在手机 PWA 手动扫描或由快捷指令唤醒）`
+            )
+          );
+        }
       } else if (totalDispatched === 0 && !anyAuthFailed) {
         const hints: string[] = [];
         if (totalSkippedSigned > 0) hints.push(`跳过 ${totalSkippedSigned} 个已签旧活动`);

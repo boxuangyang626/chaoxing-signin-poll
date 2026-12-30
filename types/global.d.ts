@@ -64,10 +64,14 @@ interface ScheduleWindow {
   end: string;
   courseId?: string;
   courseName?: string;
+  weeks?: string | number[];
 }
 
 interface ScheduleConfig {
   enabled: boolean;
+  strictScheduleMode?: boolean;
+  termStartDate?: string;
+  courseWhitelist?: string[];
   activeIntervalSec?: number;
   idleIntervalSec?: number;
   windows?: ScheduleWindow[];
@@ -118,6 +122,7 @@ interface User {
 interface CourseType {
   courseId: string;
   classId: string;
+  courseName?: string;
 }
 
 interface Activity {

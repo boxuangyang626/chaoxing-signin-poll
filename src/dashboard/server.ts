@@ -50,6 +50,15 @@ export interface DashboardOverviewStats {
   activeAlerts: number;
 }
 
+export interface DashboardScheduleReminderView {
+  active: boolean;
+  reason: 'STRICT_EMPTY' | 'ALL_EXPIRED' | 'NEW_UNSCHEDULED_COURSES' | null;
+  title: string;
+  message: string;
+  unscheduledCourses?: Array<{ courseId: string; courseName: string }>;
+  snoozedUntilMs?: number | null;
+}
+
 export interface DashboardOverview {
   version: string;
   running: boolean;
@@ -60,6 +69,7 @@ export interface DashboardOverview {
   nextPollAt: number | null;
   pollIntervalSec?: number;
   keepaliveUntil?: number | null;
+  scheduleReminder?: DashboardScheduleReminderView;
   accounts: DashboardAccountHealth[];
   channels: DashboardChannelHealth[];
   tunnel: DashboardTunnelHealth;
@@ -95,7 +105,15 @@ export interface DashboardScheduleWindow {
   days: number[];
   start: string;
   end: string;
+  courseId?: string;
   courseName?: string;
+  weeks?: string | number[];
+}
+
+export interface DashboardCourseOption {
+  courseId: string;
+  classId: string;
+  courseName: string;
 }
 
 export interface DashboardBarkView {
@@ -139,6 +157,10 @@ export interface DashboardEditableConfig {
   multiAccountStaggerMinSec: number;
   multiAccountStaggerMaxSec: number;
   scheduleEnabled: boolean;
+  strictScheduleMode?: boolean;
+  termStartDate?: string;
+  courseWhitelist?: string[];
+  availableCourses?: DashboardCourseOption[];
   activeIntervalSec?: number;
   idleIntervalSec?: number;
   scheduleWindows: DashboardScheduleWindow[];
@@ -215,6 +237,7 @@ export interface DashboardDataProvider {
   updateConfig(patch: Partial<DashboardEditableConfig>): Promise<ConfigUpdateResult>;
   clearSignedRecord(activeId: string, accountKey?: string): Promise<ClearRecordResult>;
   runDiagnostics(): Promise<DiagnosticReport>;
+  snoozeScheduleReminder?(days?: number): { ok: boolean; snoozedUntilMs: number; message: string };
   getKeepaliveRemainingSec?(): number;
   triggerKeepalive?(durationMin: number, triggerScan: boolean): Promise<KeepaliveTriggerResult>;
   triggerScanNow?(): Promise<{ ok: boolean; triggered: boolean; message: string }>;
@@ -418,7 +441,30 @@ export function validateConfigPatch(patch: Partial<DashboardEditableConfig>): st
         if (!isValidTimeHHMM(win.start) || !isValidTimeHHMM(win.end) || win.start >= win.end) {
           errors.push(`时间窗 #${idx + 1} 的起止时间格式无效或开始时间晚于结束时间`);
         }
+        if (win.courseId !== undefined && typeof win.courseId !== 'string') {
+          errors.push(`时间窗 #${idx + 1} 的 courseId 必须为字符串`);
+        }
+        if (
+          win.weeks !== undefined &&
+          typeof win.weeks !== 'string' &&
+          !(Array.isArray(win.weeks) && win.weeks.every((w) => Number.isInteger(w) && w >= 1 && w <= 52))
+        ) {
+          errors.push(`时间窗 #${idx + 1} 的 weeks 格式无效（支持如 "1-16"、"1-16单"、"2-16双"、"1,3,5-8" 或周次数字数组）`);
+        }
       });
+    }
+  }
+
+  if (patch.termStartDate !== undefined) {
+    const rawDate = String(patch.termStartDate || '').trim();
+    if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      errors.push('termStartDate 格式必须为 YYYY-MM-DD（开学第一周的周一日期）或留空');
+    }
+  }
+
+  if (patch.courseWhitelist !== undefined) {
+    if (!Array.isArray(patch.courseWhitelist) || patch.courseWhitelist.some((id) => typeof id !== 'string')) {
+      errors.push('courseWhitelist 必须是字符串数组');
     }
   }
 
@@ -1328,6 +1374,21 @@ export class LocalDashboardServer {
       const report = await this.provider.runDiagnostics();
       this.publishEvent('diagnostics_completed', report);
       this.writeJson(res, 200, report, nonce);
+      return;
+    }
+
+    if (pathname === '/api/schedule-reminder/snooze' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs).catch(
+        () => ({} as Record<string, unknown>)
+      );
+      const days = Number(body.days) || 7;
+      if (!this.provider.snoozeScheduleReminder) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用课表催更提醒' }, nonce);
+        return;
+      }
+      const result = this.provider.snoozeScheduleReminder(days);
+      this.publishEvent('schedule_reminder_snoozed', result);
+      this.writeJson(res, 200, result, nonce);
       return;
     }
 

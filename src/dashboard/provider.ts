@@ -4,6 +4,7 @@ import { PollConfig, SignRecordCallbackPayload } from '../core/pollRunner';
 import { PostSignVerifier, PostVerifyRecord } from '../core/postVerifier';
 import { DriftAlert, ProtocolDriftSentinel } from '../core/protocolSentinel';
 import { AdaptiveScheduler } from '../core/scheduler';
+import { ScheduleReminderManager } from '../core/scheduleReminder';
 import { SignedStoreManager } from '../core/stateStore';
 import { SignHelperServer } from '../helper/gateway';
 import { validateGestureCode } from '../helper/taskStore';
@@ -78,6 +79,7 @@ export interface RuntimeDashboardDeps {
   notifierHub: () => NotifierHub;
   scheduler: AdaptiveScheduler;
   scheduleStore: ScheduleStore;
+  scheduleReminder?: ScheduleReminderManager;
   postVerifier: PostSignVerifier;
   protocolSentinel: ProtocolDriftSentinel;
   getRecentSignRecords: () => SignRecordCallbackPayload[];
@@ -166,7 +168,9 @@ function convertScheduleWindowsToDashboard(
       days: [...w.days],
       start: w.start,
       end: w.end,
+      ...(w.courseId ? { courseId: String(w.courseId).trim() } : {}),
       courseName: w.courseName,
+      ...(w.weeks !== undefined && String(w.weeks).trim() !== '' ? { weeks: w.weeks } : {}),
     }));
   }
   const manual = (storeWindows || []).filter((w) => w.source === 'manual');
@@ -175,7 +179,12 @@ function convertScheduleWindowsToDashboard(
   for (const win of manual) {
     const start = formatMinuteToHHMM(win.startMinute);
     const end = formatMinuteToHHMM(win.endMinute);
-    const key = `${start}|${end}|${win.courseName || ''}`;
+    const realCourseId =
+      win.courseId && !String(win.courseId).startsWith('manual_') && win.courseId !== '*'
+        ? String(win.courseId).trim()
+        : '';
+    const weeksKey = Array.isArray(win.weeks) ? win.weeks.join(',') : String(win.weeks || '').trim();
+    const key = `${start}|${end}|${realCourseId}|${win.courseName || ''}|${weeksKey}`;
     const existing = grouped.get(key);
     if (existing) {
       if (!existing.days.includes(win.weekday)) {
@@ -187,7 +196,9 @@ function convertScheduleWindowsToDashboard(
         days: [win.weekday],
         start,
         end,
+        ...(realCourseId ? { courseId: realCourseId } : {}),
         courseName: win.courseName,
+        ...(weeksKey ? { weeks: win.weeks } : {}),
       });
     }
   }
@@ -345,6 +356,38 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
       const keepaliveUntil =
         keepaliveRemainingSec > 0 ? now.getTime() + keepaliveRemainingSec * 1000 : null;
 
+      let scheduleReminderView;
+      if (deps.scheduleReminder) {
+        const primaryCfg = deps.getPrimaryConfig();
+        const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
+        const allCoursesMap = new Map<string, { courseId: string; courseName?: string }>();
+        for (const acc of managed) {
+          for (const c of acc.courses || []) {
+            const cid = String(c.courseId || '').trim();
+            if (!cid) continue;
+            if (!allCoursesMap.has(cid) || (c.courseName && !allCoursesMap.get(cid)?.courseName)) {
+              allCoursesMap.set(cid, { courseId: cid, courseName: c.courseName });
+            }
+          }
+        }
+        const evalRes = deps.scheduleReminder.evaluate({
+          strictScheduleMode: Boolean(primaryCfg.schedule?.strictScheduleMode),
+          termStartDate: primaryCfg.schedule?.termStartDate,
+          courseWhitelist: primaryCfg.schedule?.courseWhitelist,
+          courses: Array.from(allCoursesMap.values()),
+          windows: deps.scheduler.getAllWindows(),
+          now,
+        });
+        scheduleReminderView = {
+          active: evalRes.active,
+          reason: evalRes.reason,
+          title: evalRes.title,
+          message: evalRes.message,
+          unscheduledCourses: evalRes.unscheduledCourses,
+          snoozedUntilMs: evalRes.snoozedUntilMs,
+        };
+      }
+
       return {
         version: deps.version,
         running: deps.isRunning(),
@@ -358,6 +401,7 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
             ? Math.round(schedulerSnap.lastDelayMs / 1000)
             : undefined,
         keepaliveUntil,
+        ...(scheduleReminderView ? { scheduleReminder: scheduleReminderView } : {}),
         accounts,
         channels,
         tunnel,
@@ -406,6 +450,26 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
       const webhooks = cfg.notifications?.webhooks || (cfg.webhook ? [cfg.webhook] : []);
       const anti = cfg.monitor?.antiFirstPlace;
 
+      const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
+      const availableCourseMap = new Map<string, { courseId: string; classId: string; courseName: string }>();
+      for (const acc of managed) {
+        for (const c of acc.courses || []) {
+          const cid = String(c.courseId || '').trim();
+          if (!cid) continue;
+          const prev = availableCourseMap.get(cid);
+          const cname = String(c.courseName || '').trim();
+          if (!prev) {
+            availableCourseMap.set(cid, {
+              courseId: cid,
+              classId: String(c.classId || ''),
+              courseName: cname || `课程 ${cid}`,
+            });
+          } else if (cname && prev.courseName === `课程 ${cid}`) {
+            prev.courseName = cname;
+          }
+        }
+      }
+
       return {
         presetAddress: Array.isArray(cfg.monitor?.presetAddress)
           ? cfg.monitor.presetAddress.map((p) => ({
@@ -422,8 +486,14 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         multiAccountStaggerMinSec: Number(cfg.multiAccount?.staggerMinSec) || 3,
         multiAccountStaggerMaxSec: Number(cfg.multiAccount?.staggerMaxSec) || 18,
         scheduleEnabled: cfg.schedule?.enabled ?? true,
+        strictScheduleMode: Boolean(cfg.schedule?.strictScheduleMode),
+        termStartDate: cfg.schedule?.termStartDate || '',
+        courseWhitelist: Array.isArray(cfg.schedule?.courseWhitelist)
+          ? cfg.schedule.courseWhitelist.map((id) => String(id).trim()).filter(Boolean)
+          : [],
+        availableCourses: Array.from(availableCourseMap.values()),
         activeIntervalSec: cfg.schedule?.activeIntervalSec ?? 6,
-        idleIntervalSec: cfg.schedule?.idleIntervalSec ?? 34,
+        idleIntervalSec: cfg.schedule?.idleIntervalSec ?? 65,
         scheduleWindows: convertScheduleWindowsToDashboard(
           cfg.schedule?.windows,
           deps.scheduleStore.getWindows()
@@ -506,25 +576,58 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
 
       if (
         patch.scheduleEnabled !== undefined ||
+        patch.strictScheduleMode !== undefined ||
+        patch.termStartDate !== undefined ||
+        patch.courseWhitelist !== undefined ||
         patch.activeIntervalSec !== undefined ||
         patch.idleIntervalSec !== undefined ||
         patch.scheduleWindows !== undefined
       ) {
         const prevSchedule = next.schedule || { enabled: true };
+        const normalizedWhitelist =
+          patch.courseWhitelist !== undefined
+            ? Array.from(
+              new Set(
+                patch.courseWhitelist
+                  .map((id) => String(id || '').trim())
+                  .filter(Boolean)
+              )
+            )
+            : prevSchedule.courseWhitelist;
+
+        const cleanedTermStartDate =
+          patch.termStartDate !== undefined
+            ? String(patch.termStartDate || '').trim() || undefined
+            : prevSchedule.termStartDate;
+
         next.schedule = {
           ...prevSchedule,
           enabled: patch.scheduleEnabled ?? prevSchedule.enabled,
+          strictScheduleMode: patch.strictScheduleMode ?? prevSchedule.strictScheduleMode ?? false,
+          ...(cleanedTermStartDate ? { termStartDate: cleanedTermStartDate } : {}),
+          courseWhitelist: normalizedWhitelist,
           activeIntervalSec: patch.activeIntervalSec ?? prevSchedule.activeIntervalSec,
           idleIntervalSec: patch.idleIntervalSec ?? prevSchedule.idleIntervalSec,
           windows: patch.scheduleWindows
-            ? patch.scheduleWindows.map((w) => ({
-              days: [...w.days],
-              start: w.start,
-              end: w.end,
-              courseName: w.courseName,
-            }))
+            ? patch.scheduleWindows.map((w) => {
+              const cid = String(w.courseId || '').trim();
+              const hasWeeks =
+                w.weeks !== undefined &&
+                (Array.isArray(w.weeks) ? w.weeks.length > 0 : String(w.weeks).trim() !== '');
+              return {
+                days: [...w.days],
+                start: w.start,
+                end: w.end,
+                ...(cid ? { courseId: cid } : {}),
+                courseName: w.courseName,
+                ...(hasWeeks ? { weeks: w.weeks } : {}),
+              };
+            })
             : prevSchedule.windows,
         };
+        if (patch.termStartDate !== undefined && !cleanedTermStartDate) {
+          delete next.schedule.termStartDate;
+        }
 
         if (patch.scheduleWindows) {
           const manualEntries: Array<Omit<CourseTimeWindow, 'source'>> = [];
@@ -532,13 +635,18 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
             const startMinute = parseTimeStringToMinute(win.start);
             const endMinute = parseTimeStringToMinute(win.end);
             if (startMinute === null || endMinute === null || endMinute <= startMinute) return;
+            const boundCourseId = String(win.courseId || '').trim();
+            const hasWeeks =
+              win.weeks !== undefined &&
+              (Array.isArray(win.weeks) ? win.weeks.length > 0 : String(win.weeks).trim() !== '');
             for (const day of win.days) {
               manualEntries.push({
-                courseId: `manual_${idx + 1}`,
-                courseName: win.courseName || `手动热窗#${idx + 1}`,
+                courseId: boundCourseId || `manual_${idx + 1}`,
+                courseName: win.courseName || (boundCourseId ? `课程 ${boundCourseId}` : `手动热窗#${idx + 1}`),
                 weekday: day,
                 startMinute,
                 endMinute,
+                ...(hasWeeks ? { weeks: win.weeks } : {}),
               });
             }
           });
@@ -644,6 +752,18 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         return { ok: true, message: `已清除活动 ${activeId} 的本地已签缓存，下轮可重新检测` };
       }
       return { ok: false, message: `未找到活动 ${activeId} 对应的本地缓存记录` };
+    },
+
+    snoozeScheduleReminder(days = 7): { ok: boolean; snoozedUntilMs: number; message: string } {
+      const safeDays = Math.max(1, Math.min(30, Math.round(Number(days) || 7)));
+      const until = deps.scheduleReminder
+        ? deps.scheduleReminder.snooze(safeDays)
+        : Date.now() + safeDays * 24 * 60 * 60 * 1000;
+      return {
+        ok: true,
+        snoozedUntilMs: until,
+        message: `已静音课表提醒 ${safeDays} 天`,
+      };
     },
 
     async runDiagnostics(): Promise<DiagnosticReport> {

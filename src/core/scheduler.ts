@@ -1,14 +1,19 @@
 import {
   CourseTimeWindow,
   ScheduleStore,
+  getBeijingAcademicWeek,
   getWeekdayAndMinute,
   isTimeInWindow,
+  isWeekInSpec,
 } from '../protocol/actions/schedule';
 
 export type ScheduleMode = 'HOT_WINDOW' | 'NORMAL' | 'SLEEP';
 
 export interface AdaptiveSchedulerOptions {
   enabled?: boolean;
+  strictScheduleMode?: boolean;
+  termStartDate?: string;
+  courseWhitelist?: string[];
   hotLeadMinutes?: number;
   hotTrailMinutes?: number;
   hotBaseMs?: number;
@@ -38,6 +43,8 @@ export interface SchedulePlan {
   nextRunAt: number;
   skippedByBackoff: string[];
   skippedNonHot: string[];
+  skippedByWhitelist?: string[];
+  strictIdle?: boolean;
 }
 
 export interface CourseBackoffRecord {
@@ -49,6 +56,10 @@ export interface CourseBackoffRecord {
 
 export interface SchedulerStatusSnapshot {
   mode: ScheduleMode;
+  strictScheduleMode: boolean;
+  courseWhitelistCount: number;
+  termStartDate?: string;
+  currentAcademicWeek: number | null;
   now: number;
   hotCourseIds: string[];
   activeWindows: CourseTimeWindow[];
@@ -101,13 +112,30 @@ function makeCourseKey(course: Pick<CourseType, 'courseId' | 'classId'>): string
 
 function isGlobalOrManualWindow(win: CourseTimeWindow): boolean {
   const cid = String(win.courseId || '').trim();
-  return win.source === 'manual' || cid === '*' || cid.startsWith('manual_');
+  return !cid || cid === '*' || cid.startsWith('manual_');
+}
+
+function normalizeWhitelist(list?: string[]): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const cid = String(item || '').trim();
+    if (cid && !seen.has(cid)) {
+      seen.add(cid);
+      out.push(cid);
+    }
+  }
+  return out;
 }
 
 export type AdaptiveSchedulerConfigPatch = Partial<
   Pick<
     AdaptiveSchedulerOptions,
     | 'enabled'
+    | 'strictScheduleMode'
+    | 'termStartDate'
+    | 'courseWhitelist'
     | 'hotLeadMinutes'
     | 'hotTrailMinutes'
     | 'hotBaseMs'
@@ -132,6 +160,9 @@ export type AdaptiveSchedulerConfigPatch = Partial<
  */
 export class AdaptiveScheduler {
   private enabled: boolean;
+  private strictScheduleMode: boolean;
+  private termStartDate?: string;
+  private courseWhitelist: string[];
   private hotLeadMinutes: number;
   private hotTrailMinutes: number;
   private hotBaseMs: number;
@@ -162,6 +193,9 @@ export class AdaptiveScheduler {
 
   constructor(options: AdaptiveSchedulerOptions = {}) {
     this.enabled = options.enabled ?? true;
+    this.strictScheduleMode = Boolean(options.strictScheduleMode);
+    this.termStartDate = options.termStartDate ? String(options.termStartDate).trim() : undefined;
+    this.courseWhitelist = normalizeWhitelist(options.courseWhitelist);
     this.hotLeadMinutes = options.hotLeadMinutes ?? DEFAULT_HOT_LEAD_MINUTES;
     this.hotTrailMinutes = options.hotTrailMinutes ?? DEFAULT_HOT_TRAIL_MINUTES;
     this.hotBaseMs = options.hotBaseMs ?? DEFAULT_HOT_BASE_MS;
@@ -199,10 +233,28 @@ export class AdaptiveScheduler {
     return Math.ceil((this.keepaliveUntilMs - nowMs) / 1000);
   }
 
+  public isStrictScheduleMode(): boolean {
+    return this.strictScheduleMode;
+  }
+
+  public getCourseWhitelist(): string[] {
+    return [...this.courseWhitelist];
+  }
+
   public updateConfig(patch: AdaptiveSchedulerConfigPatch): void {
     if (!patch || typeof patch !== 'object') return;
     if (patch.enabled !== undefined) {
       this.enabled = Boolean(patch.enabled);
+    }
+    if (patch.strictScheduleMode !== undefined) {
+      this.strictScheduleMode = Boolean(patch.strictScheduleMode);
+    }
+    if (patch.termStartDate !== undefined) {
+      const cleaned = String(patch.termStartDate || '').trim();
+      this.termStartDate = cleaned || undefined;
+    }
+    if (patch.courseWhitelist !== undefined) {
+      this.courseWhitelist = normalizeWhitelist(patch.courseWhitelist);
     }
     if (patch.hotLeadMinutes !== undefined && Number.isFinite(patch.hotLeadMinutes) && patch.hotLeadMinutes >= 0) {
       this.hotLeadMinutes = patch.hotLeadMinutes;
@@ -290,8 +342,11 @@ export class AdaptiveScheduler {
   private getMatchingWindows(now: Date): CourseTimeWindow[] {
     if (!this.enabled) return [];
     const { weekday, minuteOfDay } = getWeekdayAndMinute(now);
-    return this.getAllWindows().filter((win) =>
-      isTimeInWindow(win, weekday, minuteOfDay, this.hotLeadMinutes, this.hotTrailMinutes)
+    const currentWeek = getBeijingAcademicWeek(now, this.termStartDate);
+    return this.getAllWindows().filter(
+      (win) =>
+        isWeekInSpec(win.weeks, currentWeek) &&
+        isTimeInWindow(win, weekday, minuteOfDay, this.hotLeadMinutes, this.hotTrailMinutes)
     );
   }
 
@@ -306,28 +361,59 @@ export class AdaptiveScheduler {
   }
 
   /**
-   * 规划下一轮轮询计划：判定当前档位、筛选本轮应扫课程、应用单课退避与非热窗节流
+   * 规划下一轮轮询计划：判定当前档位、筛选本轮应扫课程、应用白名单、严格课表静默、单课退避与非热窗节流
    */
   public planNextTick(allCourses: CourseType[], now: Date = new Date()): SchedulePlan {
     const nowMs = now.getTime();
     const { minuteOfDay } = getWeekdayAndMinute(now);
     const matchingWindows = this.getMatchingWindows(now);
     const isKeepaliveBoost = nowMs < this.keepaliveUntilMs;
-    const hasGlobalHotWindow = isKeepaliveBoost || matchingWindows.some((w) => isGlobalOrManualWindow(w));
-    const matchingCourseIdSet = new Set(matchingWindows.map((w) => String(w.courseId)));
+    const hasGlobalWindow = matchingWindows.some((w) => isGlobalOrManualWindow(w));
+    const matchingCourseIdSet = new Set(
+      matchingWindows
+        .filter((w) => !isGlobalOrManualWindow(w))
+        .map((w) => String(w.courseId).trim())
+    );
+
+    const whitelistSet = this.courseWhitelist.length > 0 ? new Set(this.courseWhitelist) : null;
+    const eligibleCourses: CourseType[] = [];
+    const skippedByWhitelist: string[] = [];
+    for (const course of allCourses) {
+      const cid = String(course.courseId);
+      if (whitelistSet && !whitelistSet.has(cid)) {
+        skippedByWhitelist.push(cid);
+      } else {
+        eligibleCourses.push(course);
+      }
+    }
 
     const hotCourseIdSet = new Set<string>();
     const hotCourseIds: string[] = [];
-    for (const course of allCourses) {
+    // 若存在具体课程的时间窗命中，优先精准锁定这些真实课程；仅当没有具体课程窗而存在全局/保活窗时才放宽到全部白名单课程
+    const useSpecificCourseWindows = matchingCourseIdSet.size > 0;
+    const expandToAllEligible =
+      (!useSpecificCourseWindows && (hasGlobalWindow || isKeepaliveBoost)) ||
+      (!this.strictScheduleMode && hasGlobalWindow);
+
+    for (const course of eligibleCourses) {
       const cid = String(course.courseId);
-      if ((hasGlobalHotWindow || matchingCourseIdSet.has(cid)) && !hotCourseIdSet.has(cid)) {
+      if ((expandToAllEligible || matchingCourseIdSet.has(cid)) && !hotCourseIdSet.has(cid)) {
         hotCourseIdSet.add(cid);
         hotCourseIds.push(cid);
       }
     }
 
+    // 严格仅按课表模式：不在任何课表时间窗且无手动保活时，彻底 0 请求静默待机
+    const strictIdle =
+      this.strictScheduleMode &&
+      !isKeepaliveBoost &&
+      !hasGlobalWindow &&
+      hotCourseIds.length === 0;
+
     let mode: ScheduleMode;
-    if (isKeepaliveBoost || hasGlobalHotWindow || hotCourseIds.length > 0) {
+    if (strictIdle) {
+      mode = 'SLEEP';
+    } else if (isKeepaliveBoost || hasGlobalWindow || hotCourseIds.length > 0) {
       mode = 'HOT_WINDOW';
     } else if (this.isSleepMinute(minuteOfDay)) {
       mode = 'SLEEP';
@@ -341,43 +427,49 @@ export class AdaptiveScheduler {
     const skippedByBackoff: string[] = [];
     const skippedNonHot: string[] = [];
 
-    for (const course of allCourses) {
-      const cid = String(course.courseId);
-      const courseKey = makeCourseKey(course);
+    if (!strictIdle) {
+      for (const course of eligibleCourses) {
+        const cid = String(course.courseId);
+        const courseKey = makeCourseKey(course);
 
-      if (this.isCourseBackedOff(cid, now)) {
-        skippedByBackoff.push(cid);
-        continue;
+        if (this.isCourseBackedOff(cid, now)) {
+          skippedByBackoff.push(cid);
+          continue;
+        }
+
+        if (mode === 'HOT_WINDOW') {
+          if (hotCourseIdSet.has(cid)) {
+            hotCoursesToPoll.push(course);
+            this.lastNonHotPolledAt.set(courseKey, nowMs);
+          } else if (this.strictScheduleMode) {
+            // 严格课表模式下，绝不把其余非热窗课程拉进来陪跑
+            skippedNonHot.push(cid);
+          } else {
+            const lastChecked = this.lastNonHotPolledAt.get(courseKey);
+            if (lastChecked === undefined) {
+              // 首次进入热窗，优先让热窗课全速抢签，标记基准时间等待 nonHotCheckIntervalMs 后顺带巡检
+              this.lastNonHotPolledAt.set(courseKey, nowMs);
+              skippedNonHot.push(cid);
+            } else if (nowMs - lastChecked >= this.nonHotCheckIntervalMs) {
+              nonHotCoursesToPoll.push(course);
+              this.lastNonHotPolledAt.set(courseKey, nowMs);
+            } else {
+              skippedNonHot.push(cid);
+            }
+          }
+        } else {
+          coursesToPoll.push(course);
+          this.lastNonHotPolledAt.set(courseKey, nowMs);
+        }
       }
 
       if (mode === 'HOT_WINDOW') {
-        if (hotCourseIdSet.has(cid)) {
-          hotCoursesToPoll.push(course);
-          this.lastNonHotPolledAt.set(courseKey, nowMs);
-        } else {
-          const lastChecked = this.lastNonHotPolledAt.get(courseKey);
-          if (lastChecked === undefined) {
-            // 首次进入热窗，优先让热窗课全速抢签，标记基准时间等待 nonHotCheckIntervalMs 后顺带巡检
-            this.lastNonHotPolledAt.set(courseKey, nowMs);
-            skippedNonHot.push(cid);
-          } else if (nowMs - lastChecked >= this.nonHotCheckIntervalMs) {
-            nonHotCoursesToPoll.push(course);
-            this.lastNonHotPolledAt.set(courseKey, nowMs);
-          } else {
-            skippedNonHot.push(cid);
-          }
-        }
-      } else {
-        coursesToPoll.push(course);
-        this.lastNonHotPolledAt.set(courseKey, nowMs);
+        coursesToPoll.push(...hotCoursesToPoll, ...nonHotCoursesToPoll);
       }
     }
 
-    if (mode === 'HOT_WINDOW') {
-      coursesToPoll.push(...hotCoursesToPoll, ...nonHotCoursesToPoll);
-    }
-
-    const nextDelayMs = this.sampleDelayForMode(mode);
+    // 严格静默期每 60 秒本地检查一次时间窗（0 网络请求），既不发任何超星请求又能准点进入课表热窗
+    const nextDelayMs = strictIdle ? 60_000 : this.sampleDelayForMode(mode);
     const nextRunAt = nowMs + nextDelayMs;
 
     this.lastNextRunAt = nextRunAt;
@@ -391,6 +483,8 @@ export class AdaptiveScheduler {
       nextRunAt,
       skippedByBackoff,
       skippedNonHot,
+      skippedByWhitelist,
+      strictIdle,
     };
   }
 
@@ -478,6 +572,10 @@ export class AdaptiveScheduler {
 
     return {
       mode,
+      strictScheduleMode: this.strictScheduleMode,
+      courseWhitelistCount: this.courseWhitelist.length,
+      ...(this.termStartDate ? { termStartDate: this.termStartDate } : {}),
+      currentAcademicWeek: getBeijingAcademicWeek(now, this.termStartDate),
       now: nowMs,
       hotCourseIds: activeHotIds,
       activeWindows: effectiveActiveWindows,

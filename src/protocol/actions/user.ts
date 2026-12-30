@@ -201,15 +201,41 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
     return 'AuthFailed';
   }
 
-  // 从 HTML 页面内容安全解析出所有 courseId 和 classId（避免 indexOf === -1 负切片）
+  // 从 HTML 页面内容安全解析出所有 courseId、classId 以及尽量提取真实 courseName（避免 indexOf === -1 负切片）
   const data = String(result.data || '');
   const arr: CourseType[] = [];
+  const seen = new Set<string>();
   const courseRegex = /course_(\d+)_(\d+)/g;
   let match: RegExpExecArray | null;
   while ((match = courseRegex.exec(data)) !== null) {
+    const courseId = match[1];
+    const classId = match[2];
+    const key = `${courseId}_${classId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    // 在当前 course_xxx_yyy 卡片片段内尝试提取课程名称
+    const snippet = data.slice(match.index, Math.min(data.length, match.index + 1600));
+    const nameMatch =
+      snippet.match(/class=["'][^"']*course-name[^"']*["'][^>]*title=["']([^"']+)["']/i) ||
+      snippet.match(/class=["'][^"']*course-name[^"']*["'][^>]*>([^<]+)</i) ||
+      snippet.match(/class=["'][^"']*color1[^"']*["'][^>]*title=["']([^"']+)["']/i) ||
+      snippet.match(/<span[^>]*title=["']([^"']{2,60})["'][^>]*>/i);
+    const rawName = nameMatch?.[1]
+      ? nameMatch[1]
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, '\'')
+        .replace(/\s+/g, ' ')
+        .trim()
+      : undefined;
+
     arr.push({
-      courseId: match[1],
-      classId: match[2],
+      courseId,
+      classId,
+      ...(rawName ? { courseName: rawName } : {}),
     });
   }
 

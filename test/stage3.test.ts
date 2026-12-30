@@ -8,6 +8,7 @@ import {
   AdaptiveScheduler,
   samplePoissonJitterMs,
 } from '../src/core/scheduler';
+import { ScheduleReminderManager } from '../src/core/scheduleReminder';
 import {
   RelayAccountRef,
   ScoutFinding,
@@ -17,9 +18,14 @@ import {
   CourseTimeWindow,
   ScheduleStore,
   fetchCourseScheduleFromApi,
+  getBeijingAcademicWeek,
   isTimeInWindow,
+  isWeekInSpec,
   parseCourseSchedulePayload,
+  parseWeeksSpec,
 } from '../src/protocol/actions/schedule';
+import { validateConfigPatch } from '../src/dashboard/server';
+import { renderDashboardHtml } from '../src/dashboard/ui';
 import { destroyHttpAgents } from '../src/protocol/request';
 
 function makeLocalDate(weekday: number, hour: number, minute: number, second = 0): Date {
@@ -652,12 +658,234 @@ async function testScoutRelayCoordinator(): Promise<void> {
   assert.ok(stoppedRes.results.every((r) => r.skipped === true));
 }
 
+function testStrictScheduleWhitelistAndAcademicWeeks(): void {
+  // 1. 周次规格解析（"1-16", "1-16单", "2-16双", "1,3,5-8", 数组, 留空）
+  assert.strictEqual(parseWeeksSpec(''), null);
+  assert.strictEqual(parseWeeksSpec(undefined), null);
+  const wOdd = parseWeeksSpec('1-16单');
+  assert.ok(wOdd && wOdd.has(1) && wOdd.has(15) && !wOdd.has(2) && !wOdd.has(16));
+  const wEven = parseWeeksSpec('2-16双');
+  assert.ok(wEven && wEven.has(2) && wEven.has(16) && !wEven.has(1) && !wEven.has(15));
+  const wSeg = parseWeeksSpec('1,3,5-8');
+  assert.deepStrictEqual(Array.from(wSeg || []).sort((a, b) => a - b), [1, 3, 5, 6, 7, 8]);
+  const wArr = parseWeeksSpec([2, 4, 6]);
+  assert.deepStrictEqual(Array.from(wArr || []).sort((a, b) => a - b), [2, 4, 6]);
+
+  // 2. 北京时间教学周计算（开学第一周周一 = 2026-03-02）
+  // 2026-03-02 08:00+08:00 -> 第 1 周；2026-03-09 08:00+08:00 -> 第 2 周；2026-03-16 08:00+08:00 -> 第 3 周
+  assert.strictEqual(getBeijingAcademicWeek(new Date('2026-03-02T00:00:00Z'), '2026-03-02'), 1);
+  assert.strictEqual(getBeijingAcademicWeek(new Date('2026-03-08T15:59:00Z'), '2026-03-02'), 1); // 北京时间周日 23:59
+  assert.strictEqual(getBeijingAcademicWeek(new Date('2026-03-08T16:01:00Z'), '2026-03-02'), 2); // 北京时间周一 00:01 -> 第 2 周
+  assert.strictEqual(isWeekInSpec('1-16单', 1), true);
+  assert.strictEqual(isWeekInSpec('1-16单', 2), false);
+  assert.strictEqual(isWeekInSpec('2-16双', 2), true);
+  assert.strictEqual(isWeekInSpec('2-16双', 1), false);
+  assert.strictEqual(isWeekInSpec('1-16单', null), true, '未设开学日期时默认每周生效');
+
+  // 3. 严格仅按课表扫课 + 课程白名单 + 单双周跳过
+  const courses: CourseType[] = [
+    { courseId: 'C_ODD', classId: 'CL1', courseName: '单周实验课' },
+    { courseId: 'C_EVEN', classId: 'CL2', courseName: '双周工程课' },
+    { courseId: 'C_OTHER1', classId: 'CL3', courseName: '结课水课A' },
+    { courseId: 'C_OTHER2', classId: 'CL4', courseName: '结课水课B' },
+  ];
+
+  const windows: CourseTimeWindow[] = [
+    {
+      courseId: 'C_ODD',
+      courseName: '单周实验课',
+      weekday: 1,
+      startMinute: 8 * 60,
+      endMinute: 9 * 60 + 40,
+      weeks: '1-16单',
+      source: 'manual',
+    },
+    {
+      courseId: 'C_EVEN',
+      courseName: '双周工程课',
+      weekday: 1,
+      startMinute: 8 * 60,
+      endMinute: 9 * 60 + 40,
+      weeks: '2-16双',
+      source: 'manual',
+    },
+  ];
+
+  const strictScheduler = new AdaptiveScheduler({
+    windows,
+    strictScheduleMode: true,
+    termStartDate: '2026-03-02',
+    courseWhitelist: ['C_ODD', 'C_EVEN', 'C_OTHER1'],
+  });
+
+  // 不在任何上课时间窗（周一 11:30）：严格静默 0 请求待机
+  const idlePlan = strictScheduler.planNextTick(courses, new Date(2026, 2, 2, 11, 30, 0));
+  assert.strictEqual(idlePlan.strictIdle, true);
+  assert.strictEqual(idlePlan.mode, 'SLEEP');
+  assert.strictEqual(idlePlan.coursesToPoll.length, 0, '严格模式非课表时间必须 0 请求待机');
+  assert.deepStrictEqual(idlePlan.skippedByWhitelist, ['C_OTHER2']);
+
+  // 第 1 周周一 08:10（单周）：仅精准扫 C_ODD，绝不把 C_EVEN 和 C_OTHER1 拉来陪跑（即使过 5 分钟也不陪跑）
+  const week1Time = new Date(2026, 2, 2, 8, 10, 0);
+  const planWeek1 = strictScheduler.planNextTick(courses, week1Time);
+  assert.strictEqual(planWeek1.strictIdle, false);
+  assert.strictEqual(planWeek1.mode, 'HOT_WINDOW');
+  assert.deepStrictEqual(
+    planWeek1.coursesToPoll.map((c) => c.courseId),
+    ['C_ODD'],
+    '第 1 周（单周）应只精准扫 C_ODD'
+  );
+  const planWeek1Later = strictScheduler.planNextTick(courses, new Date(week1Time.getTime() + 180_000));
+  assert.deepStrictEqual(
+    planWeek1Later.coursesToPoll.map((c) => c.courseId),
+    ['C_ODD'],
+    '严格模式下即使超过 nonHotCheckIntervalMs 也绝不拉其余课程陪跑'
+  );
+
+  // 第 2 周周一 08:10（双周）：仅精准扫 C_EVEN，自动跳过单周课 C_ODD
+  const week2Time = new Date(2026, 2, 9, 8, 10, 0);
+  const planWeek2 = strictScheduler.planNextTick(courses, week2Time);
+  assert.strictEqual(planWeek2.mode, 'HOT_WINDOW');
+  assert.deepStrictEqual(
+    planWeek2.coursesToPoll.map((c) => c.courseId),
+    ['C_EVEN'],
+    '第 2 周（双周）应只精准扫 C_EVEN'
+  );
+
+  // 4. 配置校验与 PWA 界面控件检查
+  assert.deepStrictEqual(
+    validateConfigPatch({
+      strictScheduleMode: true,
+      termStartDate: '2026-03-02',
+      courseWhitelist: ['C_ODD'],
+      scheduleWindows: [{ days: [1, 3], start: '08:00', end: '09:40', courseId: 'C_ODD', weeks: '1-16单' }],
+    }),
+    []
+  );
+  assert.ok(validateConfigPatch({ termStartDate: '2026/03/02' }).length > 0);
+  const html = renderDashboardHtml({ nonce: 'TEST_NONCE', version: 'v6.1.0' });
+  assert.ok(html.includes('cfg-strict-schedule'), 'PWA 应包含严格仅按课表扫课开关');
+  assert.ok(html.includes('cfg-term-start-date'), 'PWA 应包含开学第一周周一日期选择器');
+  assert.ok(html.includes('new-win-course-select'), 'PWA 应包含真实课程下拉选择框');
+  assert.ok(html.includes('new-win-weeks'), 'PWA 应包含生效周次输入框');
+  assert.ok(html.includes('btn-export-schedule-json') && html.includes('btn-apply-schedule-json'), 'PWA 应包含一键导入/导出课表 JSON 按钮');
+  assert.ok(html.includes('whitelist-grid'), 'PWA 应包含本学期课程白名单区域');
+  assert.ok(html.includes('schedule-reminder-banner'), 'PWA 应包含课表催更提醒横幅');
+  assert.ok(html.includes('btn-reminder-import') && html.includes('btn-reminder-snooze'), 'PWA 应包含一键去导入与 7 天免打扰按钮');
+}
+
+function testScheduleReminderManager(): void {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-reminder-'));
+  const stateFile = path.join(tmpDir, 'schedule-reminder-state.json');
+  try {
+    const mgr = new ScheduleReminderManager({ filePath: stateFile });
+    const baseNow = new Date('2026-03-09T02:00:00Z'); // 北京时间 2026-03-09 10:00 (第 2 周)
+
+    // 1. 严格模式且时间窗为空 -> STRICT_EMPTY
+    const r1 = mgr.evaluate({
+      strictScheduleMode: true,
+      courses: [{ courseId: 'C1', courseName: '高数' }],
+      windows: [],
+      now: baseNow,
+    });
+    assert.strictEqual(r1.active, true);
+    assert.strictEqual(r1.shouldNotify, true);
+    assert.strictEqual(r1.reason, 'STRICT_EMPTY');
+
+    // 标记已通知 -> 72h 内不重复推送（即使重载实例也持久化生效）
+    mgr.markNotified(r1.reason!, r1.fingerprint, baseNow.getTime());
+    const reloaded = new ScheduleReminderManager({ filePath: stateFile });
+    const r1Again = reloaded.evaluate({
+      strictScheduleMode: true,
+      courses: [{ courseId: 'C1', courseName: '高数' }],
+      windows: [],
+      now: new Date(baseNow.getTime() + 12 * 3600 * 1000),
+    });
+    assert.strictEqual(r1Again.active, true, '72h 内横幅仍应展示');
+    assert.strictEqual(r1Again.shouldNotify, false, '72h 内不应重复发送 Bark/邮件推送');
+
+    // 超过 72h 后允许再次推送
+    const r1After72h = reloaded.evaluate({
+      strictScheduleMode: true,
+      courses: [{ courseId: 'C1', courseName: '高数' }],
+      windows: [],
+      now: new Date(baseNow.getTime() + 73 * 3600 * 1000),
+    });
+    assert.strictEqual(r1After72h.shouldNotify, true, '超过 72h 后应允许再次推送');
+
+    // 2. 所有课表周次全部过期 -> ALL_EXPIRED（开学 2026-03-02，当前 2026-07-06 已第 19 周 > 最大 16 周）
+    const r2 = reloaded.evaluate({
+      strictScheduleMode: false,
+      termStartDate: '2026-03-02',
+      courses: [{ courseId: 'C1', courseName: '高数' }],
+      windows: [
+        {
+          courseId: 'C1',
+          courseName: '高数',
+          weekday: 1,
+          startMinute: 480,
+          endMinute: 580,
+          weeks: '1-16',
+          source: 'manual',
+        },
+      ],
+      now: new Date('2026-07-06T02:00:00Z'),
+    });
+    assert.strictEqual(r2.active, true);
+    assert.strictEqual(r2.reason, 'ALL_EXPIRED');
+
+    // 3. 白名单/拉取课程中存在尚未配置时间窗的新增课程 -> NEW_UNSCHEDULED_COURSES
+    const r3 = reloaded.evaluate({
+      strictScheduleMode: false,
+      termStartDate: '2026-03-02',
+      courseWhitelist: ['C1', 'C2'],
+      courses: [
+        { courseId: 'C1', courseName: '高数' },
+        { courseId: 'C2', courseName: '工程流体力学' },
+      ],
+      windows: [
+        {
+          courseId: 'C1',
+          courseName: '高数',
+          weekday: 1,
+          startMinute: 480,
+          endMinute: 580,
+          weeks: '1-16',
+          source: 'manual',
+        },
+      ],
+      now: baseNow,
+    });
+    assert.strictEqual(r3.active, true);
+    assert.strictEqual(r3.reason, 'NEW_UNSCHEDULED_COURSES');
+    assert.strictEqual(r3.unscheduledCourses.length, 1);
+    assert.strictEqual(r3.unscheduledCourses[0].courseId, 'C2');
+
+    // 4. 7 天内不再提醒（snooze）持久化生效
+    reloaded.snooze(7, baseNow.getTime());
+    const reloaded2 = new ScheduleReminderManager({ filePath: stateFile });
+    const rSnoozed = reloaded2.evaluate({
+      strictScheduleMode: true,
+      courses: [{ courseId: 'C1', courseName: '高数' }],
+      windows: [],
+      now: new Date(baseNow.getTime() + 3 * 24 * 3600 * 1000),
+    });
+    assert.strictEqual(rSnoozed.active, false, '7 天免打扰期内横幅与推送均应静默');
+    assert.strictEqual(rSnoozed.shouldNotify, false);
+    assert.ok(rSnoozed.snoozedUntilMs && rSnoozed.snoozedUntilMs > baseNow.getTime());
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   console.log(blue('=== Stage 3 自动化验证：课表自适应调度 + 多账号侦察哨错峰联动 ==='));
   try {
     await runCase('1. 课表 API 安全解析 + ScheduleStore 自学习热窗合并落盘与重载', testScheduleApiAndStore);
     await runCase('2. AdaptiveScheduler 三档切换 + 泊松抖动 + 单课指数限流退避', testAdaptiveScheduler);
     await runCase('3. ScoutRelayCoordinator 编组减载 + 受控并发错峰联动 + 动态码单帧单号', testScoutRelayCoordinator);
+    await runCase('4. 严格按课表精准扫课 + 课程白名单 + 单双周/分段周次 + PWA 校验', testStrictScheduleWhitelistAndAcademicWeeks);
+    await runCase('5. 课表缺失/过期主动催更提醒 + 72h 持久化防刷屏 + 7 天免打扰', testScheduleReminderManager);
     console.log(green('\nALL STAGE 3 TESTS PASSED!'));
   } finally {
     destroyHttpAgents();
