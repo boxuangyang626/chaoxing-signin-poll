@@ -37,8 +37,16 @@ import { addressPrompts, monitorPromptsQuestions, PromptsOptions } from './utils
 import { maskPhone } from './utils/redact';
 import { atomicWriteFileSync, resolveRuntimeWritePath } from './utils/storagePath';
 
-const APP_VERSION = 'v6.0.0';
-const COURSE_INTERVAL_MS = 400;
+if (!process.env.TZ) {
+  process.env.TZ = 'Asia/Shanghai';
+}
+
+const APP_VERSION = 'v6.0.1';
+const COURSE_INTERVAL_MS = (() => {
+  const raw = Number(process.env.CHAOXING_COURSE_INTERVAL_MS);
+  return Number.isFinite(raw) && raw >= 200 ? Math.round(raw) : 900;
+})();
+const GLOBAL_RATE_LIMIT_COOLDOWN_MS = 180 * 1000;
 const COURSE_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
 const MAX_RECENT_SIGN_RECORDS = 200;
 
@@ -1049,6 +1057,17 @@ async function hydrateAccount(rawUser: {
         totalRateLimited += stats.rateLimitedCount;
         totalFailed += stats.failedCourseCount;
         if (stats.authFailed) anyAuthFailed = true;
+      }
+
+      if (totalRateLimited >= 3 && nextDelayMs < GLOBAL_RATE_LIMIT_COOLDOWN_MS) {
+        nextDelayMs = GLOBAL_RATE_LIMIT_COOLDOWN_MS;
+        console.log(
+          yellow(
+            `[${formatTime()}] [全局限流冷静] 本轮已有 ${totalRateLimited} 门课限流，下轮巡检自动拉长至 ${Math.round(
+              nextDelayMs / 1000
+            )}s`
+          )
+        );
       }
 
       if (allUniqueCourses.length === 0) {

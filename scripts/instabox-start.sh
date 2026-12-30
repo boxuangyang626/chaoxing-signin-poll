@@ -69,6 +69,7 @@ setup_env() {
     DASHBOARD_ACCESS_TOKEN="$_EXT_DASHBOARD_ACCESS_TOKEN"
   fi
 
+  export TZ="${TZ:-Asia/Shanghai}"
   export CHAOXING_DATA_DIR
   export CHAOXING_HEADLESS=1
   export DASHBOARD_CLOUD_MODE=1

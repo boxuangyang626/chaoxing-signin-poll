@@ -283,8 +283,8 @@ function testAdaptiveScheduler(): void {
   assert.strictEqual(planNormal.mode, 'NORMAL');
   assert.strictEqual(planNormal.hotCourseIds.length, 0);
   assert.ok(
-    planNormal.nextDelayMs >= 25000 && planNormal.nextDelayMs <= 45000,
-    `常态延迟应在 [25000, 45000]，实际 ${planNormal.nextDelayMs}`
+    planNormal.nextDelayMs >= 50000 && planNormal.nextDelayMs <= 85000,
+    `常态延迟应在 [50000, 85000]，实际 ${planNormal.nextDelayMs}`
   );
   assert.strictEqual(planNormal.coursesToPoll.length, 3);
 

@@ -64,9 +64,9 @@ const DEFAULT_HOT_TRAIL_MINUTES = 5;
 const DEFAULT_HOT_BASE_MS = 6500;
 const DEFAULT_HOT_MIN_MS = 4500;
 const DEFAULT_HOT_MAX_MS = 9500;
-const DEFAULT_NORMAL_BASE_MS = 34000;
-const DEFAULT_NORMAL_MIN_MS = 25000;
-const DEFAULT_NORMAL_MAX_MS = 45000;
+const DEFAULT_NORMAL_BASE_MS = 65000;
+const DEFAULT_NORMAL_MIN_MS = 50000;
+const DEFAULT_NORMAL_MAX_MS = 85000;
 const DEFAULT_SLEEP_BASE_MS = 260000;
 const DEFAULT_SLEEP_MIN_MS = 180000;
 const DEFAULT_SLEEP_MAX_MS = 360000;
@@ -126,7 +126,7 @@ export type AdaptiveSchedulerConfigPatch = Partial<
 /**
  * 课表感知自适应调度器：
  * - 热窗（课前 10min ~ 课后 5min）：4.5~9.5s 高频优先扫有课课程，非热窗课程每隔 90s 顺带巡检
- * - 常态（白天无课）：25~45s 泊松抖动轮询
+ * - 常态（白天无课）：50~85s 泊松抖动轮询（防多课触发超星限流）
  * - 深夜（22:30~07:30 无课）：180~360s 低功耗值守
  * - 单课程独立指数限流退避（30s -> 60s -> 120s -> 240s -> 300s），互不拖累
  */

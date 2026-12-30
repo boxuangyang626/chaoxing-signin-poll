@@ -1613,6 +1613,8 @@ export class PollRunner {
 
     this.signedManager.prune();
 
+    let consecutiveRateLimited = 0;
+
     for (let i = 0; i < courses.length; i++) {
       if (!checkRunning()) break;
       const course = courses[i];
@@ -1632,11 +1634,22 @@ export class PollRunner {
           break;
         } else if (actResult.status === 'rate_limited') {
           stats.rateLimitedCount += 1;
+          consecutiveRateLimited += 1;
           this.scheduler?.recordRateLimit(course.courseId);
           console.log(yellow(`[${formatTime()}] [限流提示] 课程 ${course.courseId} 返回请求频繁，已独立退避并跳过本门课`));
+          if (consecutiveRateLimited >= 3) {
+            console.log(
+              yellow(
+                `[${formatTime()}] [全局限流熔断] 连续 ${consecutiveRateLimited} 门课触发限流，立即中止本轮剩余课程扫描，进入全局冷静期`
+              )
+            );
+            break;
+          }
         } else if (actResult.status === 'empty') {
+          consecutiveRateLimited = 0;
           this.scheduler?.recordCourseOk(course.courseId);
         } else if (actResult.status === 'ok') {
+          consecutiveRateLimited = 0;
           this.scheduler?.recordCourseOk(course.courseId);
           options.onActivityOk?.();
           if (actResult.activities.length > 0) {
