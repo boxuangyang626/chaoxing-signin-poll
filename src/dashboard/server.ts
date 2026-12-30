@@ -1,0 +1,1384 @@
+import crypto from 'crypto';
+import http, { IncomingMessage, Server, ServerResponse } from 'http';
+import { AddressInfo, Socket } from 'net';
+import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
+import { maskSecret, maskUrlToken } from '../utils/redact';
+import { buildManifestJson, buildServiceWorkerJs, getAppleTouchIconPng } from './pwaAssets';
+import { renderDashboardHtml, renderUnauthorizedHtml } from './ui';
+
+export type SchedulerMode = 'HOT_WINDOW' | 'NORMAL' | 'SLEEP';
+export type HealthLevel = 'ok' | 'warn' | 'error' | 'unknown';
+
+export interface DashboardAccountHealth {
+  accountKey: string;
+  alias?: string;
+  phoneMasked: string;
+  enabled: boolean;
+  online: boolean;
+  clientIdBound: boolean;
+  lastCheckAt?: string;
+  lastSignAt?: string;
+  statusText?: string;
+  health: HealthLevel;
+}
+
+export interface DashboardChannelHealth {
+  channel: string;
+  enabled: boolean;
+  healthy: boolean;
+  lastSuccessAt?: string;
+  lastError?: string;
+  detail?: string;
+}
+
+export interface DashboardTunnelHealth {
+  activeProvider: string;
+  connected: boolean;
+  latencyMs?: number | null;
+  publicUrlMasked?: string;
+  standbyProviders?: string[];
+  lastSwitchAt?: string;
+}
+
+export interface DashboardOverviewStats {
+  totalAttempts: number;
+  successCount: number;
+  failedCount: number;
+  attendanceRate: number;
+  verifiedCount: number;
+  complianceChecks: number;
+  activeAlerts: number;
+}
+
+export interface DashboardOverview {
+  version: string;
+  running: boolean;
+  startedAt?: string;
+  uptimeSec?: number;
+  schedulerMode: SchedulerMode;
+  hotCourseName?: string | null;
+  nextPollAt: number | null;
+  pollIntervalSec?: number;
+  keepaliveUntil?: number | null;
+  accounts: DashboardAccountHealth[];
+  channels: DashboardChannelHealth[];
+  tunnel: DashboardTunnelHealth;
+  stats: DashboardOverviewStats;
+}
+
+export interface AttendanceRecordItem {
+  activeId: string;
+  accountKey?: string;
+  accountLabel?: string;
+  courseName: string;
+  signType: string;
+  signedAt: string;
+  status: 'success' | 'verified' | 'failed' | 'pending' | 'warning';
+  verifyStatus?: 'verified' | 'unverified' | 'failed' | 'skipped';
+  resultText: string;
+  diagnosticHint?: string;
+  canClear?: boolean;
+}
+
+export interface SentinelAlertItem {
+  id: string;
+  level: 'info' | 'warn' | 'error';
+  code: string;
+  title: string;
+  summary: string;
+  endpoint?: string;
+  detectedAt: string;
+  suggestion?: string;
+}
+
+export interface DashboardScheduleWindow {
+  days: number[];
+  start: string;
+  end: string;
+  courseName?: string;
+}
+
+export interface DashboardBarkView {
+  enabled: boolean;
+  serverUrl?: string;
+  deviceKeyMasked?: string;
+  deviceKey?: string;
+  pushUrl?: string;
+  group?: string;
+  sound?: string;
+}
+
+export interface DashboardMailView {
+  enabled: boolean;
+  host?: string;
+  port?: number;
+  ssl?: boolean;
+  userMasked?: string;
+  toMasked?: string;
+  user?: string;
+  pass?: string;
+  to?: string;
+}
+
+export interface DashboardWebhookView {
+  enabled: boolean;
+  provider?: string;
+  urlMasked?: string;
+  url?: string;
+  secret?: string;
+  hasSecret?: boolean;
+}
+
+export interface DashboardEditableConfig {
+  presetAddress: AddressItem[];
+  signDelaySec: number;
+  antiFirstEnabled: boolean;
+  antiFirstMinSec: number;
+  antiFirstMaxSec: number;
+  multiAccountEnabled: boolean;
+  multiAccountStaggerMinSec: number;
+  multiAccountStaggerMaxSec: number;
+  scheduleEnabled: boolean;
+  activeIntervalSec?: number;
+  idleIntervalSec?: number;
+  scheduleWindows: DashboardScheduleWindow[];
+  bark?: DashboardBarkView;
+  mail?: DashboardMailView;
+  webhooks?: DashboardWebhookView[];
+}
+
+export interface DiagnosticCheckItem {
+  key: string;
+  name: string;
+  status: 'ok' | 'warn' | 'error';
+  summary: string;
+  detail?: string;
+}
+
+export interface DiagnosticReport {
+  checkedAt: string;
+  overall: 'ok' | 'warn' | 'error';
+  checks: DiagnosticCheckItem[];
+}
+
+export interface ConfigUpdateResult {
+  ok: boolean;
+  message: string;
+  errors?: string[];
+}
+
+export interface ClearRecordResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface ActiveHelperTaskItem {
+  token: string;
+  kind: string;
+  title: string;
+  courseName?: string;
+  signTypeLabel: string;
+  createdAt: number;
+  expiresAt: number;
+  helpPath: string;
+  numberCount?: number;
+}
+
+export interface ManualSignRequest {
+  mode: 'qr' | 'gesture' | 'password' | 'location';
+  qrText?: string;
+  gestureCode?: string;
+  signCode?: string;
+  presetIndex?: number;
+  taskToken?: string;
+}
+
+export interface ManualSignResult {
+  ok: boolean;
+  message: string;
+  detail?: string;
+}
+
+export interface KeepaliveTriggerResult {
+  ok: boolean;
+  mode: SchedulerMode;
+  keepaliveRemainingSec: number;
+  scanTriggered: boolean;
+  message: string;
+}
+
+export interface DashboardDataProvider {
+  getOverview(): DashboardOverview | Promise<DashboardOverview>;
+  getAttendanceRecords(): AttendanceRecordItem[] | Promise<AttendanceRecordItem[]>;
+  getSentinelAlerts(): SentinelAlertItem[] | Promise<SentinelAlertItem[]>;
+  getConfig(): DashboardEditableConfig | Promise<DashboardEditableConfig>;
+  updateConfig(patch: Partial<DashboardEditableConfig>): Promise<ConfigUpdateResult>;
+  clearSignedRecord(activeId: string, accountKey?: string): Promise<ClearRecordResult>;
+  runDiagnostics(): Promise<DiagnosticReport>;
+  getKeepaliveRemainingSec?(): number;
+  triggerKeepalive?(durationMin: number, triggerScan: boolean): Promise<KeepaliveTriggerResult>;
+  triggerScanNow?(): Promise<{ ok: boolean; triggered: boolean; message: string }>;
+  getActiveHelperTasks?(): ActiveHelperTaskItem[];
+  executeManualSign?(req: ManualSignRequest): Promise<ManualSignResult>;
+  selectPresetAddress?(index: number): Promise<{ ok: boolean; message: string; presetAddress?: AddressItem[] }>;
+}
+
+export interface LocalDashboardServerOptions {
+  host?: string;
+  port?: number;
+  provider: DashboardDataProvider;
+  bootToken?: string;
+  sessionToken?: string;
+  maxSseClients?: number;
+  sseHeartbeatMs?: number;
+  maxBodyBytes?: number;
+  bodyTimeoutMs?: number;
+  title?: string;
+  cloudMode?: boolean;
+  publicBaseUrl?: string;
+  helperRequestHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+}
+
+export const SESSION_COOKIE_NAME = 'cx_dash_session';
+export const DEFAULT_DASHBOARD_HOST = '127.0.0.1';
+export const DEFAULT_DASHBOARD_PORT = 5058;
+const DEFAULT_MAX_SSE_CLIENTS = 20;
+const DEFAULT_SSE_HEARTBEAT_MS = 25000;
+const DEFAULT_MAX_BODY_BYTES = 128 * 1024;
+const DEFAULT_BODY_TIMEOUT_MS = 10000;
+const AUTH_FAIL_WINDOW_MS = 60 * 1000;
+const AUTH_FAIL_MAX_ATTEMPTS = 15;
+const AUTH_FAIL_BAN_MS = 5 * 60 * 1000;
+const AUTH_FAIL_MAX_ENTRIES = 2000;
+
+interface AuthFailBucket {
+  timestamps: number[];
+  bannedUntil: number;
+  lastSeen: number;
+}
+
+const HELPER_DELEGATED_PATHS = new Set([
+  '/help',
+  '/sign',
+  '/demo-qr',
+  '/api/submit',
+  '/api/submit-gesture',
+  '/api/demo-qr',
+  '/api/task',
+  '/assets/qr-decoder.min.js',
+]);
+
+export function isLoopbackAddress(addr?: string | null): boolean {
+  const normalized = String(addr || '').trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '::ffff:127.0.0.1'
+  );
+}
+
+export function isPrivateOrLoopbackAddress(addr?: string | null): boolean {
+  const raw = String(addr || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (isLoopbackAddress(raw)) return true;
+  const v4 = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  if (
+    /^127\./.test(v4) ||
+    /^10\./.test(v4) ||
+    /^192\.168\./.test(v4) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(v4)
+  ) {
+    return true;
+  }
+  if (/^f[cd][0-9a-f]{2}:/.test(raw) || /^fe[89ab][0-9a-f]:/.test(raw)) {
+    return true;
+  }
+  return false;
+}
+
+export function timingSafeTokenEqual(provided?: string | null, expected?: string | null): boolean {
+  const a = String(provided || '');
+  const b = String(expected || '');
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function createNonce(): string {
+  return crypto.randomBytes(16).toString('base64');
+}
+
+function buildSecurityHeaders(nonce: string): Record<string, string> {
+  return {
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    'Pragma': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy':
+      `default-src 'none'; script-src 'nonce-${nonce}' 'self'; style-src 'nonce-${nonce}'; ` +
+      'connect-src \'self\'; img-src \'self\' data: blob:; media-src \'self\' blob:; font-src \'self\'; ' +
+      'manifest-src \'self\'; worker-src \'self\'; ' +
+      'base-uri \'none\'; form-action \'self\'; frame-ancestors \'none\'',
+  };
+}
+
+function sanitizeEventName(name: string): string {
+  const cleaned = String(name || 'message').replace(/[^a-zA-Z0-9._-]/g, '_');
+  return cleaned || 'message';
+}
+
+function isValidTimeHHMM(value: string): boolean {
+  return /^([01]\d|2[0-3]):([0-5]\d)$/.test(String(value || '').trim());
+}
+
+export function validateConfigPatch(patch: Partial<DashboardEditableConfig>): string[] {
+  const errors: string[] = [];
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return ['配置请求体必须是 JSON 对象'];
+  }
+
+  if (patch.presetAddress !== undefined) {
+    if (!Array.isArray(patch.presetAddress)) {
+      errors.push('presetAddress 必须是坐标数组');
+    } else {
+      patch.presetAddress.forEach((item, index) => {
+        if (!item || typeof item !== 'object') {
+          errors.push(`第 ${index + 1} 条位置预设格式无效`);
+          return;
+        }
+        const coordErr = validateLocationCoords(item);
+        if (coordErr) {
+          errors.push(`位置预设 #${index + 1}：${coordErr}`);
+        }
+        if (!String(item.address || '').trim()) {
+          errors.push(`位置预设 #${index + 1}：位置名称不能为空`);
+        }
+      });
+    }
+  }
+
+  if (patch.signDelaySec !== undefined) {
+    if (typeof patch.signDelaySec !== 'number' || !Number.isFinite(patch.signDelaySec) || patch.signDelaySec < 0 || patch.signDelaySec > 600) {
+      errors.push('signDelaySec 必须在 0 ~ 600 秒之间');
+    }
+  }
+
+  if (patch.antiFirstMinSec !== undefined || patch.antiFirstMaxSec !== undefined) {
+    const minSec = patch.antiFirstMinSec ?? 0;
+    const maxSec = patch.antiFirstMaxSec ?? minSec;
+    if (!Number.isFinite(minSec) || !Number.isFinite(maxSec) || minSec < 0 || maxSec < 0 || minSec > maxSec || maxSec > 600) {
+      errors.push('防抢第一名随机延迟区间无效（需满足 0 <= min <= max <= 600）');
+    }
+  }
+
+  if (patch.multiAccountStaggerMinSec !== undefined || patch.multiAccountStaggerMaxSec !== undefined) {
+    const minSec = patch.multiAccountStaggerMinSec ?? 0;
+    const maxSec = patch.multiAccountStaggerMaxSec ?? minSec;
+    if (!Number.isFinite(minSec) || !Number.isFinite(maxSec) || minSec < 0 || maxSec < 0 || minSec > maxSec || maxSec > 300) {
+      errors.push('多账号错峰区间无效（需满足 0 <= min <= max <= 300）');
+    }
+  }
+
+  if (patch.scheduleWindows !== undefined) {
+    if (!Array.isArray(patch.scheduleWindows)) {
+      errors.push('scheduleWindows 必须是数组');
+    } else {
+      patch.scheduleWindows.forEach((win, idx) => {
+        if (!win || typeof win !== 'object') {
+          errors.push(`时间窗 #${idx + 1} 格式无效`);
+          return;
+        }
+        if (!Array.isArray(win.days) || win.days.length === 0 || win.days.some((d) => !Number.isInteger(d) || d < 1 || d > 7)) {
+          errors.push(`时间窗 #${idx + 1} 的星期配置必须为 1~7 的整数数组`);
+        }
+        if (!isValidTimeHHMM(win.start) || !isValidTimeHHMM(win.end) || win.start >= win.end) {
+          errors.push(`时间窗 #${idx + 1} 的起止时间格式无效或开始时间晚于结束时间`);
+        }
+      });
+    }
+  }
+
+  return errors;
+}
+
+function sanitizeConfigForResponse(config: DashboardEditableConfig): DashboardEditableConfig {
+  const safeBark = config.bark
+    ? {
+      enabled: Boolean(config.bark.enabled),
+      serverUrl: config.bark.serverUrl || 'https://api.day.app',
+      deviceKeyMasked:
+        config.bark.deviceKeyMasked ||
+        (config.bark.deviceKey
+          ? maskSecret(config.bark.deviceKey, 3, 3)
+          : config.bark.pushUrl
+            ? maskUrlToken(config.bark.pushUrl)
+            : ''),
+      group: config.bark.group,
+      sound: config.bark.sound,
+    }
+    : undefined;
+
+  const safeMail = config.mail
+    ? {
+      enabled: Boolean(config.mail.enabled),
+      host: config.mail.host,
+      port: config.mail.port,
+      ssl: config.mail.ssl,
+      userMasked: config.mail.userMasked || (config.mail.user ? maskSecret(config.mail.user, 2, 4) : ''),
+      toMasked: config.mail.toMasked || (config.mail.to ? maskSecret(config.mail.to, 2, 4) : ''),
+    }
+    : undefined;
+
+  const safeWebhooks = Array.isArray(config.webhooks)
+    ? config.webhooks.map((wh) => ({
+      enabled: Boolean(wh.enabled),
+      provider: wh.provider,
+      urlMasked: wh.urlMasked || (wh.url ? maskUrlToken(wh.url) : ''),
+      hasSecret: Boolean(wh.hasSecret),
+    }))
+    : undefined;
+
+  return {
+    ...config,
+    bark: safeBark,
+    mail: safeMail,
+    webhooks: safeWebhooks,
+  };
+}
+
+class BodyReadError extends Error {
+  public readonly statusCode: number;
+
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs: number
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const finish = (err: Error | null, value?: Record<string, unknown>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        reject(err);
+      } else {
+        resolve(value || {});
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(new BodyReadError(408, '请求体读取超时（超过 10 秒）'));
+    }, timeoutMs);
+    timer.unref();
+
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        req.pause();
+        finish(new BodyReadError(413, `请求体超出限额（最大 ${Math.floor(maxBytes / 1024)} KB）`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        finish(null, {});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          finish(new BodyReadError(400, 'JSON 请求体必须是对象'));
+          return;
+        }
+        finish(null, parsed as Record<string, unknown>);
+      } catch {
+        finish(new BodyReadError(400, '无法解析 JSON 请求体'));
+      }
+    });
+
+    req.on('error', () => {
+      finish(new BodyReadError(400, '读取请求流失败'));
+    });
+
+    req.on('aborted', () => {
+      finish(new BodyReadError(400, '客户端提前中断请求'));
+    });
+  });
+}
+
+export class LocalDashboardServer {
+  private readonly host: string;
+  private readonly requestedHost: string;
+  private readonly port: number;
+  private readonly provider: DashboardDataProvider;
+  private readonly bootToken: string;
+  private readonly sessionToken: string;
+  private readonly maxSseClients: number;
+  private readonly sseHeartbeatMs: number;
+  private readonly maxBodyBytes: number;
+  private readonly bodyTimeoutMs: number;
+  private readonly title: string;
+  private readonly hostFallbackTriggered: boolean;
+  private readonly cloudMode: boolean;
+  private readonly publicBaseUrl: string | null;
+  private readonly helperRequestHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
+
+  private server: Server | null = null;
+  private boundPort: number | null = null;
+  private readonly sseClients: Set<ServerResponse> = new Set();
+  private readonly activeSockets: Set<Socket> = new Set();
+  private readonly authFailMap: Map<string, AuthFailBucket> = new Map();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+
+  constructor(options: LocalDashboardServerOptions) {
+    this.cloudMode = Boolean(options.cloudMode);
+    const rawPublicBase = String(options.publicBaseUrl || '').trim().replace(/\/+$/, '');
+    this.publicBaseUrl =
+      rawPublicBase.startsWith('http://') || rawPublicBase.startsWith('https://')
+        ? rawPublicBase
+        : null;
+    this.helperRequestHandler = options.helperRequestHandler;
+
+    this.requestedHost = String(options.host || DEFAULT_DASHBOARD_HOST).trim();
+    if (this.cloudMode) {
+      this.host = this.requestedHost || '0.0.0.0';
+      this.hostFallbackTriggered = false;
+    } else if (this.requestedHost === DEFAULT_DASHBOARD_HOST || this.requestedHost.toLowerCase() === 'localhost') {
+      this.host = DEFAULT_DASHBOARD_HOST;
+      this.hostFallbackTriggered = false;
+    } else {
+      this.host = DEFAULT_DASHBOARD_HOST;
+      this.hostFallbackTriggered = true;
+      console.warn(
+        `[dashboard][安全保护] 拒绝绑定非回环地址 "${this.requestedHost}"，已强制回落至 ${DEFAULT_DASHBOARD_HOST}`
+      );
+    }
+
+    this.port = options.port !== undefined ? options.port : DEFAULT_DASHBOARD_PORT;
+    this.provider = options.provider;
+    this.bootToken = options.bootToken || crypto.randomBytes(32).toString('hex');
+    this.sessionToken = options.sessionToken || crypto.randomBytes(32).toString('hex');
+    this.maxSseClients = Math.max(1, options.maxSseClients ?? DEFAULT_MAX_SSE_CLIENTS);
+    this.sseHeartbeatMs = Math.max(1000, options.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS);
+    this.maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES);
+    this.bodyTimeoutMs = Math.max(1000, options.bodyTimeoutMs ?? DEFAULT_BODY_TIMEOUT_MS);
+    this.title = options.title || '超星签到 · 健康看板';
+  }
+
+  public getBoundHost(): string {
+    return this.host;
+  }
+
+  public wasHostFallbackTriggered(): boolean {
+    return this.hostFallbackTriggered;
+  }
+
+  public getPort(): number {
+    return this.boundPort ?? this.port;
+  }
+
+  public getBootToken(): string {
+    return this.bootToken;
+  }
+
+  public getLaunchUrl(): string {
+    if (this.publicBaseUrl) {
+      return `${this.publicBaseUrl}/?token=${this.bootToken}`;
+    }
+    return `http://${this.host}:${this.getPort()}/?token=${this.bootToken}`;
+  }
+
+  public getBaseUrl(): string {
+    if (this.publicBaseUrl) {
+      return this.publicBaseUrl;
+    }
+    return `http://${this.host}:${this.getPort()}`;
+  }
+
+  public isCloudMode(): boolean {
+    return this.cloudMode;
+  }
+
+  public getSseClientCount(): number {
+    return this.sseClients.size;
+  }
+
+  public async start(): Promise<{ host: string; port: number; launchUrl: string }> {
+    if (this.server) {
+      return { host: this.host, port: this.getPort(), launchUrl: this.getLaunchUrl() };
+    }
+
+    const srv = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+
+    srv.on('connection', (socket: Socket) => {
+      this.activeSockets.add(socket);
+      socket.on('close', () => {
+        this.activeSockets.delete(socket);
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(this.port, this.host, () => {
+        srv.removeListener('error', reject);
+        const addr = srv.address() as AddressInfo | null;
+        this.boundPort = addr ? addr.port : this.port;
+        resolve();
+      });
+    });
+
+    this.server = srv;
+    this.heartbeatTimer = setInterval(() => {
+      this.sendSseHeartbeat();
+    }, this.sseHeartbeatMs);
+    this.heartbeatTimer.unref();
+
+    return {
+      host: this.host,
+      port: this.getPort(),
+      launchUrl: this.getLaunchUrl(),
+    };
+  }
+
+  public async stop(): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
+    for (const client of Array.from(this.sseClients)) {
+      this.sseClients.delete(client);
+      try {
+        client.end();
+      } catch {
+        // 忽略关闭异常
+      }
+      try {
+        client.socket?.destroy();
+      } catch {
+        // 忽略底层 socket 关闭异常
+      }
+    }
+
+    for (const socket of Array.from(this.activeSockets)) {
+      try {
+        socket.destroy();
+      } catch {
+        // 忽略 socket 销毁异常
+      }
+    }
+    this.activeSockets.clear();
+
+    const srv = this.server;
+    this.server = null;
+    this.boundPort = null;
+
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  }
+
+  public publishEvent(eventName: string, payload: unknown): number {
+    if (this.sseClients.size === 0) return 0;
+    const safeEvent = sanitizeEventName(eventName);
+    let dataLine: string;
+    try {
+      dataLine = JSON.stringify(payload ?? {});
+    } catch {
+      dataLine = '{}';
+    }
+    const frame = `event: ${safeEvent}\ndata: ${dataLine}\n\n`;
+    let delivered = 0;
+
+    for (const client of Array.from(this.sseClients)) {
+      if (client.writableEnded || client.destroyed) {
+        this.sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(frame);
+        delivered += 1;
+      } catch {
+        this.sseClients.delete(client);
+        try {
+          client.end();
+        } catch {
+          // 忽略异常
+        }
+      }
+    }
+    return delivered;
+  }
+
+  private sendSseHeartbeat(): void {
+    if (this.sseClients.size === 0) return;
+    const frame = `: heartbeat ${Date.now()}\n\n`;
+    for (const client of Array.from(this.sseClients)) {
+      if (client.writableEnded || client.destroyed) {
+        this.sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(frame);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+  }
+
+  private resolveClientIp(req: IncomingMessage): string {
+    const remote = String(req.socket?.remoteAddress || '').trim() || 'unknown';
+    if (!this.cloudMode || !isPrivateOrLoopbackAddress(remote)) {
+      return remote;
+    }
+    const rawXff = req.headers['x-forwarded-for'];
+    const xffStr = Array.isArray(rawXff) ? rawXff.join(',') : String(rawXff || '');
+    const parts = xffStr
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (!isLoopbackAddress(parts[i])) {
+          return parts[i];
+        }
+      }
+      return parts[parts.length - 1];
+    }
+    return remote;
+  }
+
+  private isIpAuthBanned(ip: string, now = Date.now()): boolean {
+    if (!this.cloudMode) return false;
+    const bucket = this.authFailMap.get(ip);
+    if (!bucket) return false;
+    if (bucket.bannedUntil > now) {
+      bucket.lastSeen = now;
+      return true;
+    }
+    return false;
+  }
+
+  private recordAuthFailure(ip: string, now = Date.now()): boolean {
+    if (!this.cloudMode) return false;
+    let bucket = this.authFailMap.get(ip);
+    if (!bucket) {
+      if (this.authFailMap.size >= AUTH_FAIL_MAX_ENTRIES) {
+        this.evictAuthFailBuckets(now);
+      }
+      bucket = { timestamps: [], bannedUntil: 0, lastSeen: now };
+      this.authFailMap.set(ip, bucket);
+    }
+    bucket.timestamps = bucket.timestamps.filter((t) => now - t < AUTH_FAIL_WINDOW_MS);
+    bucket.timestamps.push(now);
+    bucket.lastSeen = now;
+    if (bucket.timestamps.length > AUTH_FAIL_MAX_ATTEMPTS) {
+      bucket.bannedUntil = now + AUTH_FAIL_BAN_MS;
+      return true;
+    }
+    return false;
+  }
+
+  private clearAuthFailure(ip: string): void {
+    if (!this.cloudMode) return;
+    this.authFailMap.delete(ip);
+  }
+
+  private evictAuthFailBuckets(now: number): void {
+    for (const [k, b] of this.authFailMap.entries()) {
+      b.timestamps = b.timestamps.filter((t) => now - t < AUTH_FAIL_WINDOW_MS);
+      if (b.timestamps.length === 0 && b.bannedUntil <= now) {
+        this.authFailMap.delete(k);
+      }
+    }
+    if (this.authFailMap.size < AUTH_FAIL_MAX_ENTRIES) return;
+    const entries = Array.from(this.authFailMap.entries()).sort((a, b) => a[1].lastSeen - b[1].lastSeen);
+    const removeCount = Math.max(1, Math.ceil(entries.length * 0.2));
+    for (let i = 0; i < removeCount && i < entries.length; i++) {
+      this.authFailMap.delete(entries[i][0]);
+    }
+  }
+
+  private buildSessionCookieHeader(req: IncomingMessage): string {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const isSecure = Boolean(this.publicBaseUrl?.startsWith('https://')) || forwardedProto === 'https';
+    if (isSecure) {
+      return `${SESSION_COOKIE_NAME}=${encodeURIComponent(this.sessionToken)}; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000; Path=/`;
+    }
+    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(this.sessionToken)}; HttpOnly; SameSite=Strict; Path=/`;
+  }
+
+  private hasExplicitTokenAuth(req: IncomingMessage, urlObj?: URL): boolean {
+    const headerRaw = req.headers['x-dashboard-token'];
+    const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
+    if (
+      timingSafeTokenEqual(headerToken, this.sessionToken) ||
+      timingSafeTokenEqual(headerToken, this.bootToken)
+    ) {
+      return true;
+    }
+    const queryToken = urlObj?.searchParams.get('token');
+    if (
+      queryToken &&
+      (timingSafeTokenEqual(queryToken, this.bootToken) ||
+        timingSafeTokenEqual(queryToken, this.sessionToken))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isAuthenticated(req: IncomingMessage, urlObj?: URL): boolean {
+    const cookies = parseCookies(req.headers.cookie);
+    if (timingSafeTokenEqual(cookies[SESSION_COOKIE_NAME], this.sessionToken)) {
+      return true;
+    }
+    return this.hasExplicitTokenAuth(req, urlObj);
+  }
+
+  private writeJson(
+    res: ServerResponse,
+    statusCode: number,
+    payload: unknown,
+    nonce: string,
+    extraHeaders: Record<string, string> = {}
+  ): void {
+    const body = JSON.stringify(payload);
+    res.writeHead(statusCode, {
+      ...buildSecurityHeaders(nonce),
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+      ...extraHeaders,
+    });
+    res.end(body);
+  }
+
+  private writeHtml(
+    res: ServerResponse,
+    statusCode: number,
+    html: string,
+    nonce: string,
+    extraHeaders: Record<string, string> = {}
+  ): void {
+    res.writeHead(statusCode, {
+      ...buildSecurityHeaders(nonce),
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(html, 'utf8')),
+      ...extraHeaders,
+    });
+    res.end(html);
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const nonce = createNonce();
+    try {
+      const remoteAddr = req.socket?.remoteAddress;
+      if (!this.cloudMode && !isLoopbackAddress(remoteAddr)) {
+        this.writeJson(
+          res,
+          403,
+          { ok: false, error: 'forbidden', message: '本地看板仅允许 127.0.0.1 回环访问' },
+          nonce
+        );
+        return;
+      }
+
+      const method = (req.method || 'GET').toUpperCase();
+      const urlObj = new URL(req.url || '/', `http://${this.host}:${this.getPort()}`);
+      const pathname = urlObj.pathname;
+
+      // 单端口托管代签路由（自身具备一次性任务令牌鉴权与限流，确保 Bark 推送点开即签）
+      if (this.helperRequestHandler && HELPER_DELEGATED_PATHS.has(pathname)) {
+        await this.helperRequestHandler(req, res);
+        return;
+      }
+
+      // PWA 静态资源路由（无需看板 Cookie，不含任何敏感数据）
+      if (method === 'GET' && pathname === '/manifest.json') {
+        const body = buildManifestJson();
+        res.writeHead(200, {
+          'Content-Type': 'application/manifest+json; charset=utf-8',
+          'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+          'Cache-Control': 'public, max-age=3600',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(body);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/apple-touch-icon.png') {
+        const iconBuf = getAppleTouchIconPng();
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(iconBuf.length),
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(iconBuf);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/sw.js') {
+        const swBody = buildServiceWorkerJs();
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Content-Length': String(Buffer.byteLength(swBody, 'utf8')),
+          'Service-Worker-Allowed': '/',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(swBody);
+        return;
+      }
+
+      const clientIp = this.resolveClientIp(req);
+      if (this.isIpAuthBanned(clientIp)) {
+        this.writeJson(
+          res,
+          429,
+          { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
+          nonce
+        );
+        return;
+      }
+
+      if (pathname === '/' && method === 'GET') {
+        await this.handleRootPage(req, res, urlObj, nonce, clientIp);
+        return;
+      }
+
+      if (pathname.startsWith('/api/')) {
+        if (!this.isAuthenticated(req, urlObj)) {
+          const bannedNow = this.recordAuthFailure(clientIp);
+          if (bannedNow) {
+            this.writeJson(
+              res,
+              429,
+              { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
+              nonce
+            );
+            return;
+          }
+          this.writeJson(
+            res,
+            401,
+            { ok: false, error: 'unauthorized', message: '未通过看板鉴权，请从启动链接或正确令牌访问' },
+            nonce
+          );
+          return;
+        }
+        this.clearAuthFailure(clientIp);
+        await this.handleApiRoute(req, res, method, pathname, urlObj, nonce);
+        return;
+      }
+
+      this.writeJson(res, 404, { ok: false, error: 'not_found', message: '接口不存在' }, nonce);
+    } catch (err) {
+      if (err instanceof BodyReadError) {
+        this.writeJson(res, err.statusCode, { ok: false, message: err.message }, nonce);
+        return;
+      }
+      if (!res.headersSent) {
+        this.writeJson(
+          res,
+          500,
+          { ok: false, error: 'internal_error', message: '本地看板处理请求时发生内部异常' },
+          nonce
+        );
+      }
+    }
+  }
+
+  private async handleRootPage(
+    req: IncomingMessage,
+    res: ServerResponse,
+    urlObj: URL,
+    nonce: string,
+    clientIp: string
+  ): Promise<void> {
+    if (urlObj.searchParams.has('token')) {
+      const tokenParam = urlObj.searchParams.get('token');
+      if (timingSafeTokenEqual(tokenParam, this.bootToken)) {
+        this.clearAuthFailure(clientIp);
+        res.writeHead(302, {
+          ...buildSecurityHeaders(nonce),
+          'Location': '/',
+          'Set-Cookie': this.buildSessionCookieHeader(req),
+        });
+        res.end();
+        return;
+      }
+      const bannedNow = this.recordAuthFailure(clientIp);
+      if (bannedNow) {
+        this.writeJson(
+          res,
+          429,
+          { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
+          nonce
+        );
+        return;
+      }
+      this.writeHtml(
+        res,
+        401,
+        renderUnauthorizedHtml({ nonce, reason: '启动令牌无效或已过期，请重新从终端复制最新本机链接打开。' }),
+        nonce
+      );
+      return;
+    }
+
+    if (!this.isAuthenticated(req, urlObj)) {
+      this.writeHtml(
+        res,
+        401,
+        renderUnauthorizedHtml({ nonce }),
+        nonce
+      );
+      return;
+    }
+    this.clearAuthFailure(clientIp);
+
+    let version = 'v6.0';
+    try {
+      const ov = await this.provider.getOverview();
+      if (ov && ov.version) {
+        version = ov.version;
+      }
+    } catch {
+      // 忽略版本读取异常，回退默认版本号
+    }
+
+    const html = renderDashboardHtml({
+      nonce,
+      title: this.title,
+      version,
+    });
+    this.writeHtml(res, 200, html, nonce);
+  }
+
+  private async handleApiRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    urlObj: URL,
+    nonce: string
+  ): Promise<void> {
+    if (pathname === '/api/events' && method === 'GET') {
+      this.handleSseStream(req, res, nonce);
+      return;
+    }
+
+    if (pathname === '/api/health' && method === 'GET') {
+      const ov = await this.provider.getOverview();
+      const nowMs = Date.now();
+      const nextPollInSec =
+        typeof ov.nextPollAt === 'number' && Number.isFinite(ov.nextPollAt)
+          ? Math.max(0, Math.round((ov.nextPollAt - nowMs) / 1000))
+          : null;
+      const accountsOnline = Array.isArray(ov.accounts)
+        ? ov.accounts.filter((a) => a.enabled && a.online).length
+        : 0;
+      const keepaliveRemainingSec = this.provider.getKeepaliveRemainingSec
+        ? this.provider.getKeepaliveRemainingSec()
+        : 0;
+      this.writeJson(
+        res,
+        200,
+        {
+          ok: true,
+          status: ov.running ? 'running' : 'paused',
+          mode: ov.schedulerMode,
+          uptimeSec: ov.uptimeSec ?? 0,
+          nextPollInSec,
+          accountsOnline,
+          keepaliveRemainingSec,
+          cloudMode: this.cloudMode,
+          ts: nowMs,
+        },
+        nonce
+      );
+      return;
+    }
+
+    if (pathname === '/api/keepalive' && (method === 'GET' || method === 'POST')) {
+      if (method === 'GET' && !this.hasExplicitTokenAuth(req, urlObj)) {
+        this.writeJson(
+          res,
+          401,
+          {
+            ok: false,
+            error: 'unauthorized',
+            message: 'GET /api/keepalive 仅支持显式 token 参数或 X-Dashboard-Token 请求头，浏览器请使用 POST',
+          },
+          nonce
+        );
+        return;
+      }
+      if (!this.provider.triggerKeepalive) {
+        this.writeJson(res, 501, { ok: false, message: '当前运行模式未启用保活热窗接口' }, nonce);
+        return;
+      }
+      let rawDuration: unknown = urlObj.searchParams.get('duration');
+      let rawScan: unknown = urlObj.searchParams.get('scan');
+      if (method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+        if (body.duration !== undefined) rawDuration = body.duration;
+        if (body.scan !== undefined) rawScan = body.scan;
+      }
+      const parsedDuration = Number(rawDuration);
+      const durationMin = Number.isFinite(parsedDuration) && rawDuration !== null && rawDuration !== ''
+        ? Math.max(5, Math.min(240, Math.round(parsedDuration)))
+        : 45;
+      const triggerScan =
+        rawScan === true ||
+        rawScan === 1 ||
+        String(rawScan || '').trim().toLowerCase() === '1' ||
+        String(rawScan || '').trim().toLowerCase() === 'true';
+      const result = await this.provider.triggerKeepalive(durationMin, triggerScan);
+      this.publishEvent('keepalive', {
+        ...result,
+        durationMin,
+        ts: Date.now(),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/scan-now' && method === 'POST') {
+      await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      if (!this.provider.triggerScanNow) {
+        this.writeJson(res, 501, { ok: false, triggered: false, message: '当前运行模式不支持立即扫描' }, nonce);
+        return;
+      }
+      const result = await this.provider.triggerScanNow();
+      this.publishEvent('scan_triggered', { ...result, ts: Date.now() });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/active-tasks' && method === 'GET') {
+      const items = this.provider.getActiveHelperTasks ? this.provider.getActiveHelperTasks() : [];
+      this.writeJson(res, 200, { ok: true, items: Array.isArray(items) ? items : [] }, nonce);
+      return;
+    }
+
+    if (pathname === '/api/manual-sign' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      const mode = String(body.mode || '').trim();
+      if (mode !== 'qr' && mode !== 'gesture' && mode !== 'password' && mode !== 'location') {
+        this.writeJson(
+          res,
+          400,
+          { ok: false, message: 'mode 参数无效，必须为 qr / gesture / password / location 之一' },
+          nonce
+        );
+        return;
+      }
+      if (!this.provider.executeManualSign) {
+        this.writeJson(res, 501, { ok: false, message: '当前运行模式不支持手动补签' }, nonce);
+        return;
+      }
+      const result = await this.provider.executeManualSign({
+        mode,
+        qrText: typeof body.qrText === 'string' ? body.qrText : undefined,
+        gestureCode: typeof body.gestureCode === 'string' ? body.gestureCode : undefined,
+        signCode: typeof body.signCode === 'string' ? body.signCode : undefined,
+        presetIndex: typeof body.presetIndex === 'number' ? body.presetIndex : undefined,
+        taskToken: typeof body.taskToken === 'string' ? body.taskToken : undefined,
+      });
+      this.publishEvent('manual_sign', { mode, ok: result.ok, message: result.message, ts: Date.now() });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/preset/select' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      const index = Number(body.index);
+      if (!Number.isInteger(index) || index < 0) {
+        this.writeJson(res, 400, { ok: false, message: 'index 参数必须为非负整数' }, nonce);
+        return;
+      }
+      if (!this.provider.selectPresetAddress) {
+        this.writeJson(res, 501, { ok: false, message: '当前运行模式不支持快捷切换预设位置' }, nonce);
+        return;
+      }
+      const result = await this.provider.selectPresetAddress(index);
+      if (result.ok) {
+        this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/overview' && method === 'GET') {
+      const overview = await this.provider.getOverview();
+      this.writeJson(res, 200, overview, nonce);
+      return;
+    }
+
+    if (pathname === '/api/records' && method === 'GET') {
+      const items = await this.provider.getAttendanceRecords();
+      this.writeJson(res, 200, { ok: true, items: Array.isArray(items) ? items : [] }, nonce);
+      return;
+    }
+
+    if (pathname === '/api/alerts' && method === 'GET') {
+      const items = await this.provider.getSentinelAlerts();
+      this.writeJson(res, 200, { ok: true, items: Array.isArray(items) ? items : [] }, nonce);
+      return;
+    }
+
+    if (pathname === '/api/config' && method === 'GET') {
+      const cfg = await this.provider.getConfig();
+      this.writeJson(res, 200, sanitizeConfigForResponse(cfg), nonce);
+      return;
+    }
+
+    if (pathname === '/api/config' && method === 'POST') {
+      const body = (await readJsonBody(
+        req,
+        this.maxBodyBytes,
+        this.bodyTimeoutMs
+      )) as Partial<DashboardEditableConfig>;
+      const validationErrors = validateConfigPatch(body);
+      if (validationErrors.length > 0) {
+        this.writeJson(
+          res,
+          400,
+          { ok: false, message: validationErrors[0], errors: validationErrors },
+          nonce
+        );
+        return;
+      }
+      const result = await this.provider.updateConfig(body);
+      if (!result.ok) {
+        this.writeJson(res, 400, result, nonce);
+        return;
+      }
+      this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+      this.writeJson(res, 200, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/records/clear' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      const activeId = String(body.activeId || '').trim();
+      const accountKey = body.accountKey ? String(body.accountKey).trim() : undefined;
+      if (!activeId) {
+        this.writeJson(res, 400, { ok: false, message: '缺少必填参数 activeId' }, nonce);
+        return;
+      }
+      const result = await this.provider.clearSignedRecord(activeId, accountKey);
+      const code = result.ok ? 200 : 400;
+      if (result.ok) {
+        this.publishEvent('record_cleared', { activeId, accountKey, clearedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, code, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/diagnostics' && method === 'POST') {
+      await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      const report = await this.provider.runDiagnostics();
+      this.publishEvent('diagnostics_completed', report);
+      this.writeJson(res, 200, report, nonce);
+      return;
+    }
+
+    if (
+      pathname === '/api/overview' ||
+      pathname === '/api/records' ||
+      pathname === '/api/alerts' ||
+      pathname === '/api/config' ||
+      pathname === '/api/records/clear' ||
+      pathname === '/api/diagnostics' ||
+      pathname === '/api/events' ||
+      pathname === '/api/health' ||
+      pathname === '/api/keepalive' ||
+      pathname === '/api/scan-now' ||
+      pathname === '/api/active-tasks' ||
+      pathname === '/api/manual-sign' ||
+      pathname === '/api/preset/select'
+    ) {
+      this.writeJson(res, 405, { ok: false, error: 'method_not_allowed', message: '请求方法不受支持' }, nonce);
+      return;
+    }
+
+    this.writeJson(res, 404, { ok: false, error: 'not_found', message: 'API 路径不存在' }, nonce);
+  }
+
+  private handleSseStream(req: IncomingMessage, res: ServerResponse, nonce: string): void {
+    if (this.sseClients.size >= this.maxSseClients) {
+      this.writeJson(
+        res,
+        503,
+        { ok: false, error: 'too_many_connections', message: '实时连接数已达上限，请关闭多余标签页后重试' },
+        nonce
+      );
+      return;
+    }
+
+    res.writeHead(200, {
+      ...buildSecurityHeaders(nonce),
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    this.sseClients.add(res);
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+
+    const cleanup = () => {
+      this.sseClients.delete(res);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+  }
+}

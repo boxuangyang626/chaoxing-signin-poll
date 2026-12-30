@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   verify:
-    name: Lint, Build & Simulation Tests
+    name: Lint, Typecheck, Build, Bundle & Full Regression
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -45,11 +45,56 @@ jobs:
             exit "$rc"
           fi
 
+      - name: Privacy & secret leak static gate
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const roots = ["src", "test", "scripts"];
+            const rules = [
+              { name: "Private Key Block", re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
+              { name: "Hardcoded Real QQ Email", re: /\b[1-9]\d{6,10}@qq\.com\b/i },
+              { name: "Hardcoded Chaoxing vc3 Cookie", re: /\bvc3=[A-Fa-f0-9]{40,}\b/ },
+              { name: "Hardcoded AWS Access Key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+            ];
+            const hits = [];
+            function walk(dir) {
+              if (!fs.existsSync(dir)) return;
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) {
+                  if (ent.name === "assets") continue;
+                  walk(full);
+                } else if (/\.(ts|js|cjs|mjs|json)$/.test(ent.name)) {
+                  const content = fs.readFileSync(full, "utf8");
+                  for (const rule of rules) {
+                    if (rule.re.test(content)) {
+                      hits.push(`${full}: matched ${rule.name}`);
+                    }
+                  }
+                }
+              }
+            }
+            roots.forEach(walk);
+            if (hits.length > 0) {
+              console.error("Privacy/secret static gate failed:\n" + hits.join("\n"));
+              process.exit(1);
+            }
+            console.log("[gate] Privacy & secret leak static scan passed.");
+          '
+
       - name: Run read-only ESLint
         run: pnpm lint
 
-      - name: Build all workspaces
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Build project
         run: pnpm build
 
-      - name: Run full simulation tests
-        run: pnpm test-sim
+      - name: Bundle single-file distribution
+        run: pnpm bundle
+
+      - name: Run all regression suites (Stage 1~6)
+        run: pnpm test:all

@@ -1,4 +1,4 @@
-name: Build & Publish Release
+name: Build & Publish Dual-Track Windows Release
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布版本号标签（例如 v5.0.0）'
+        description: '发布版本号标签（例如 v6.0.0）'
         required: true
         type: string
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-release:
-    name: Build Portable Package & Publish Release
+    name: Build Dual-Track Windows Packages & Publish Release
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -48,120 +48,88 @@ jobs:
             exit $rc
           }
 
-      - name: Build project
-        run: pnpm build
-
-      - name: Run full simulation tests
-        run: pnpm test-sim
-
-      - name: Resolve release tag
-        id: meta
+      - name: Lint, Typecheck, Build, Bundle & Full Tests
         shell: pwsh
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.tag }}".Trim()
+          pnpm lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm test:all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Resolve release tag & asset names
+        id: meta
+        shell: pwsh
+        env:
+          GH_EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:GH_EVENT_NAME -eq "workflow_dispatch") {
+            "$($env:INPUT_TAG)".Trim()
           } else {
-            "${{ github.ref_name }}".Trim()
+            "$($env:GH_REF_NAME)".Trim()
           }
           if (-not $tag) { throw "Release tag cannot be empty." }
           if (-not $tag.StartsWith("v")) { $tag = "v$tag" }
           if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
-            throw "Invalid release tag format: $tag (expected e.g. v5.1.0)"
+            throw "Invalid release tag format: $tag (expected e.g. v6.0.0)"
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "asset=chaoxing-signin-poll-$tag-portable.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "portable_asset=chaoxing-signin-poll-$tag-portable.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "standalone_asset=chaoxing-signin-poll-$tag-win-x64-standalone.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Assemble standalone portable bundle
+      - name: Assemble Track 1 (Zero node_modules Portable Bundle)
         shell: pwsh
-        env:
-          NODE_OPTIONS: --dns-result-order=ipv4first
         run: |
-          $bundleDir = Join-Path $env:RUNNER_TEMP "release-bundle"
-          if (Test-Path $bundleDir) { Remove-Item $bundleDir -Recurse -Force }
-          New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
+          $portableDir = Join-Path $env:RUNNER_TEMP "release-portable"
+          if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
 
-          # 生成便携版最小 package.json（仅含 poll/test-mail/test-sim 运行所需的 3 个纯 JS 依赖，零符号链接、零臃肿依赖与高危 CVE）
-          $serverPkg = Get-Content "apps\server\package.json" -Raw | ConvertFrom-Json
-          $portablePkg = [ordered]@{
-            name = "chaoxing-signin-poll-portable"
-            version = $serverPkg.version
-            description = $serverPkg.description
-            private = $true
-            engines = @{ node = ">=20.0.0" }
-            dependencies = [ordered]@{
-              kolorist = $serverPkg.dependencies.kolorist
-              nodemailer = $serverPkg.dependencies.nodemailer
-              prompts = $serverPkg.dependencies.prompts
-            }
-          }
-          $portablePkg | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $bundleDir "package.json") -Encoding UTF8
-
-          # 使用 npm 扁平安装生产依赖（彻底消除 Windows Compress-Archive 处理 .pnpm 符号链接与超长路径异常）
-          Push-Location $bundleDir
-          $ErrorActionPreference = 'Continue'
-          npm install --omit=dev --no-audit --no-fund
-          $npmCode = $LASTEXITCODE
-          Pop-Location
-          if ($npmCode -ne 0) {
-            Write-Output "::error title=portable npm install failed::exit code $npmCode"
-            exit $npmCode
-          }
-          $ErrorActionPreference = 'Stop'
-
-          # 拷贝完整编译产物 build/（保留 build/configs/api.js、prompts.js 等全部编译代码）
-          $destBuild = Join-Path $bundleDir "build"
-          if (Test-Path $destBuild) { Remove-Item $destBuild -Recurse -Force }
-          Copy-Item -Path "apps\server\build" -Destination $destBuild -Recurse -Force
-
-          # 仅清理运行时缓存与敏感配置，严禁删除 build/configs/*.js 编译产物
-          $cfgDir = Join-Path $destBuild "configs"
-          New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
-          Get-ChildItem -Path $cfgDir -Force | ForEach-Object {
-            if ($_.PSIsContainer) {
-              Remove-Item -Path $_.FullName -Recurse -Force
-            } elseif ($_.Extension -notin @('.js', '.map', '.d.ts')) {
-              Remove-Item -Path $_.FullName -Force
-            }
-          }
-          '{"users":[]}' | Set-Content -Path (Join-Path $cfgDir "storage.json") -Encoding UTF8 -NoNewline
+          # 复制 esbuild 单文件产物 dist/（零 node_modules，仅数百 KB）
+          Copy-Item -Path "dist" -Destination (Join-Path $portableDir "dist") -Recurse -Force
 
           # 初始化独立运行数据目录 data/
-          $dataDir = Join-Path $bundleDir "data"
+          $dataDir = Join-Path $portableDir "data"
           New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
           '{"users":[]}' | Set-Content -Path (Join-Path $dataDir "storage.json") -Encoding UTF8 -NoNewline
 
-          # 校验关键编译产物存在，避免打包空壳
-          foreach ($requiredJs in @("build\poll.js", "build\test-sim.js", "build\configs\api.js", "build\configs\prompts.js")) {
-            $checkPath = Join-Path $bundleDir $requiredJs
-            if (-not (Test-Path $checkPath)) {
-              throw "Missing required compiled file in bundle: $requiredJs"
+          foreach ($requiredFile in @("dist\main.cjs", "dist\test-mail.cjs", "dist\test-helper.cjs", "dist\assets\qr-decoder.min.js")) {
+            if (-not (Test-Path (Join-Path $portableDir $requiredFile))) {
+              throw "Missing required dist file in portable bundle: $requiredFile"
             }
           }
 
-          # 附带文档与许可证
-          Copy-Item -Path "README.md" -Destination $bundleDir -Force
-          if (Test-Path "LICENSE") { Copy-Item -Path "LICENSE" -Destination $bundleDir -Force }
+          Copy-Item -Path "README.md" -Destination $portableDir -Force
+          if (Test-Path "LICENSE") { Copy-Item -Path "LICENSE" -Destination $portableDir -Force }
 
-          # 生成免 pnpm 的小白一键启动脚本（仅需系统已安装 Node.js >= 20）
-          @'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $startBat = @'
           @echo off
           chcp 65001 >nul
-          title 超星学习通定时轮询自动签到
+          title 超星学习通定时轮询自动签到 v6.0
           cd /d "%~dp0"
           where node >nul 2>nul
           if errorlevel 1 (
-            echo [错误] 未检测到 Node.js，请先前往 https://nodejs.org/ 安装 Node.js ^(建议 20 或更高版本^)。
+            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(20+^)，或改用「win-x64-standalone」免装 Node 独立版。
             pause
             exit /b 1
           )
-          echo 正在启动超星学习通定时轮询自动签到...
-          node ".\build\poll.js"
+          echo 正在启动超星学习通定时轮询自动签到 ^(单文件便携版^)...
+          node ".\dist\main.cjs" %*
           echo.
           echo 程序已退出，按任意键关闭窗口...
           pause >nul
-          '@ | Set-Content -Path (Join-Path $bundleDir "启动自动签到.bat") -Encoding UTF8
+          '@
+          [System.IO.File]::WriteAllText((Join-Path $portableDir "启动自动签到.bat"), (($startBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
-          @'
+          $mailBat = @'
           @echo off
           chcp 65001 >nul
           title 测试邮件推送
@@ -172,65 +140,174 @@ jobs:
             pause
             exit /b 1
           )
-          node ".\build\test-mail.js"
+          node ".\dist\test-mail.cjs"
           pause >nul
-          '@ | Set-Content -Path (Join-Path $bundleDir "测试邮件推送.bat") -Encoding UTF8
+          '@
+          [System.IO.File]::WriteAllText((Join-Path $portableDir "测试邮件推送.bat"), (($mailBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
           @'
+          超星学习通定时轮询自动签到 v6.0 · 超轻单文件便携版
+          ================================================
+
+          【特点】
+          - 零 node_modules、零 pnpm、零编译，整包仅数百 KB！
+          - 需系统已安装 Node.js >= 20（如不想安装 Node.js，请直接下载同版本的 win-x64-standalone 独立免安装版）。
+
+          【快速开始】
+          1. 日常挂机前请关闭海外代理/节点（直连国内网络）。
+          2. 双击「启动自动签到.bat」，按提示登录并配置位置预设、QQ 邮箱或免费 iPhone Bark 推送。
+          3. 启动后终端会打印仅限本机访问的 Apple HIG 健康度看板链接（http://127.0.0.1:5058/?token=...）。
+          4. 如需同学 4G/5G 手机扫码/拍照代签，安装 cpolar 或 cloudflared 即可自动热备切换。
+          '@ | Set-Content -Path (Join-Path $portableDir "使用说明.txt") -Encoding UTF8
+
+      - name: Assemble Track 2 (Zero-Dependency Windows x64 Standalone Bundle)
+        shell: pwsh
+        run: |
+          $standaloneDir = Join-Path $env:RUNNER_TEMP "release-standalone"
+          if (Test-Path $standaloneDir) { Remove-Item $standaloneDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $standaloneDir -Force | Out-Null
+
+          # 内置官方 node.exe 到 runtime\node.exe（真·零环境依赖，双击即用）
+          $runtimeDir = Join-Path $standaloneDir "runtime"
+          New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+          $nodeExe = (Get-Command node).Source
+          Copy-Item -Path $nodeExe -Destination (Join-Path $runtimeDir "node.exe") -Force
+
+          # 复制单文件产物 dist/
+          Copy-Item -Path "dist" -Destination (Join-Path $standaloneDir "dist") -Recurse -Force
+
+          # 初始化独立运行数据目录 data/
+          $dataDir = Join-Path $standaloneDir "data"
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          '{"users":[]}' | Set-Content -Path (Join-Path $dataDir "storage.json") -Encoding UTF8 -NoNewline
+
+          Copy-Item -Path "README.md" -Destination $standaloneDir -Force
+          if (Test-Path "LICENSE") { Copy-Item -Path "LICENSE" -Destination $standaloneDir -Force }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $standaloneStartBat = @'
           @echo off
           chcp 65001 >nul
-          title 本地全场景模拟自检
+          title 超星学习通定时轮询自动签到 v6.0（免装 Node 独立版）
           cd /d "%~dp0"
-          where node >nul 2>nul
-          if errorlevel 1 (
-            echo [错误] 未检测到 Node.js，请先安装 Node.js ^(20+^)。
+          if not exist "runtime\node.exe" (
+            echo [错误] 缺少内置运行环境 runtime\node.exe，请完整解压整个压缩包后再运行。
             pause
             exit /b 1
           )
-          node ".\build\test-sim.js"
+          echo 正在启动超星学习通定时轮询自动签到 ^(免装 Node 独立版^)...
+          ".\runtime\node.exe" ".\dist\main.cjs" %*
+          echo.
+          echo 程序已退出，按任意键关闭窗口...
           pause >nul
-          '@ | Set-Content -Path (Join-Path $bundleDir "本地全场景自检.bat") -Encoding UTF8
+          '@
+          [System.IO.File]::WriteAllText((Join-Path $standaloneDir "一键启动(免装Node).bat"), (($standaloneStartBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
+
+          $standaloneMailBat = @'
+          @echo off
+          chcp 65001 >nul
+          title 测试邮件推送（免装 Node 独立版）
+          cd /d "%~dp0"
+          ".\runtime\node.exe" ".\dist\test-mail.cjs"
+          pause >nul
+          '@
+          [System.IO.File]::WriteAllText((Join-Path $standaloneDir "测试邮件推送(免装Node).bat"), (($standaloneMailBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
           @'
-          超星学习通定时轮询自动签到 · 便携免编译版
-          ========================================
+          超星学习通定时轮询自动签到 v6.0 · Windows 独立免安装版
+          ======================================================
 
-          【使用前准备】
-          1. 安装 Node.js（版本 >= 20，官网 https://nodejs.org/），无需安装 pnpm 或 Git。
-          2. （可选）如需使用同学手机远程扫码 / 拍照 / 填签到码 / 划 9 宫格手势代签，安装免费版 cpolar 并绑定 authtoken。
+          【真·零环境依赖】
+          - 已内置官方 Node.js 运行时（runtime\node.exe），无需安装 Node.js、pnpm 或 Git！
+          - 请先完整解压整个 ZIP 压缩包到普通文件夹，切勿在压缩包预览窗口内直接双击。
 
           【启动步骤】
-          1. 日常挂机前请先关闭海外代理/节点（直连国内网络）。
-          2. 双击「启动自动签到.bat」，首次运行按提示输入学习通手机号、密码、位置预设与邮箱提醒。
-          3. 后续启动直接回车复用本地缓存即可；你的账号与运行状态默认保存在本机 data\ 目录（兼容旧版 build\configs\storage.json）。
+          1. 日常挂机前请关闭海外代理/节点（直连国内网络）。
+          2. 双击「一键启动(免装Node).bat」按提示完成首次登录和配置。
+          3. 后续运行直接回车复用缓存，浏览器可打开终端显示的 127.0.0.1 健康度看板管理全部配置。
+          '@ | Set-Content -Path (Join-Path $standaloneDir "使用说明.txt") -Encoding UTF8
 
-          【辅助脚本】
-          - 「测试邮件推送.bat」：验证 QQ 邮箱 SMTP 授权码与提醒模板。
-          - 「本地全场景自检.bat」：本地离线模拟全部签到流程（不发真实签到）。
-          '@ | Set-Content -Path (Join-Path $bundleDir "使用说明.txt") -Encoding UTF8
-
-      - name: Pack & smoke-test standalone bundle
+      - name: Pack & Smoke-Test Both Bundles in Clean Directories
         shell: pwsh
+        env:
+          PORTABLE_ASSET: ${{ steps.meta.outputs.portable_asset }}
+          STANDALONE_ASSET: ${{ steps.meta.outputs.standalone_asset }}
         run: |
-          $bundleDir = Join-Path $env:RUNNER_TEMP "release-bundle"
-          $assetName = "${{ steps.meta.outputs.asset }}"
-          $zipPath = Join-Path $PWD $assetName
-          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-          # 解压到干净目录，模拟真实用户不装 pnpm 直接 node 运行
-          $verifyDir = Join-Path $env:RUNNER_TEMP "verify-unzip"
-          if (Test-Path $verifyDir) { Remove-Item $verifyDir -Recurse -Force }
-          Expand-Archive -Path $zipPath -DestinationPath $verifyDir -Force
-          Push-Location $verifyDir
-          node ".\build\test-sim.js"
-          $testCode = $LASTEXITCODE
-          Pop-Location
-          if ($testCode -ne 0) { exit $testCode }
+          $portableDir = Join-Path $env:RUNNER_TEMP "release-portable"
+          $standaloneDir = Join-Path $env:RUNNER_TEMP "release-standalone"
+          $portableAsset = $env:PORTABLE_ASSET
+          $standaloneAsset = $env:STANDALONE_ASSET
+          $portableZip = Join-Path $PWD $portableAsset
+          $standaloneZip = Join-Path $PWD $standaloneAsset
 
-          # 生成 SHA256 校验文件
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  $assetName" | Set-Content -Path (Join-Path $PWD "SHA256SUMS.txt") -Encoding ASCII
+          if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
+          if (Test-Path $standaloneZip) { Remove-Item $standaloneZip -Force }
+
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip -CompressionLevel Optimal
+          Compress-Archive -Path "$standaloneDir\*" -DestinationPath $standaloneZip -CompressionLevel Optimal
+
+          # 冒烟 1：干净目录解压 portable.zip，校验语法、离线 QR 资源与无头空配置退出码
+          $verifyPortable = Join-Path $env:RUNNER_TEMP "verify-portable"
+          if (Test-Path $verifyPortable) { Remove-Item $verifyPortable -Recurse -Force }
+          Expand-Archive -Path $portableZip -DestinationPath $verifyPortable -Force
+          Push-Location $verifyPortable
+          try {
+            node --check ".\dist\main.cjs"
+            if ($LASTEXITCODE -ne 0) { throw "Portable main.cjs syntax check failed" }
+            node --check ".\dist\test-mail.cjs"
+            if ($LASTEXITCODE -ne 0) { throw "Portable test-mail.cjs syntax check failed" }
+            if (-not (Test-Path ".\dist\assets\qr-decoder.min.js")) { throw "Missing qr-decoder.min.js in portable" }
+            $env:CHAOXING_HEADLESS = "1"
+            $out = node ".\dist\main.cjs" --headless 2>&1 | Out-String
+            $smokeRc1 = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($smokeRc1 -ne 1) { throw "Expected portable headless exit code 1, got $smokeRc1. Output: $out" }
+            if ($out -notmatch "HEADLESS_NO_USER" -and $out -notmatch "未找到本地缓存账号") {
+              throw "Unexpected portable headless smoke output: $out"
+            }
+          } finally {
+            Remove-Item Env:CHAOXING_HEADLESS -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+
+          # 冒烟 2：清空系统 PATH 后在干净目录实测 standalone.zip 的内置 runtime\node.exe
+          $verifyStandalone = Join-Path $env:RUNNER_TEMP "verify-standalone"
+          if (Test-Path $verifyStandalone) { Remove-Item $verifyStandalone -Recurse -Force }
+          Expand-Archive -Path $standaloneZip -DestinationPath $verifyStandalone -Force
+          $origPath = $env:PATH
+          Push-Location $verifyStandalone
+          try {
+            $env:PATH = ""
+            & ".\runtime\node.exe" -v
+            if ($LASTEXITCODE -ne 0) { throw "Standalone runtime node.exe failed under empty PATH" }
+            & ".\runtime\node.exe" --check ".\dist\main.cjs"
+            if ($LASTEXITCODE -ne 0) { throw "Standalone main.cjs check failed under empty PATH" }
+            $env:CHAOXING_HEADLESS = "1"
+            $out2 = & ".\runtime\node.exe" ".\dist\main.cjs" --headless 2>&1 | Out-String
+            $smokeRc2 = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($smokeRc2 -ne 1) { throw "Expected standalone headless exit code 1, got $smokeRc2. Output: $out2" }
+            if ($out2 -notmatch "HEADLESS_NO_USER" -and $out2 -notmatch "未找到本地缓存账号") {
+              throw "Unexpected standalone headless smoke output: $out2"
+            }
+          } finally {
+            Remove-Item Env:CHAOXING_HEADLESS -ErrorAction SilentlyContinue
+            $env:PATH = $origPath
+            Pop-Location
+          }
+
+          # 生成双轨 SHA256SUMS.txt
+          $hash1 = (Get-FileHash -Path $portableZip -Algorithm SHA256).Hash.ToLower()
+          $hash2 = (Get-FileHash -Path $standaloneZip -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$hash1  $portableAsset"
+            "$hash2  $standaloneAsset"
+          ) | Set-Content -Path (Join-Path $PWD "SHA256SUMS.txt") -Encoding ASCII
+          $global:LASTEXITCODE = 0
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -239,12 +316,17 @@ jobs:
           name: "Chaoxing Signin Poll ${{ steps.meta.outputs.tag }}"
           generate_release_notes: true
           files: |
-            ${{ steps.meta.outputs.asset }}
+            ${{ steps.meta.outputs.portable_asset }}
+            ${{ steps.meta.outputs.standalone_asset }}
             SHA256SUMS.txt
           body: |
-            ### 便携免编译版（推荐 Windows 用户）
-            1. 下载下方附件 **`${{ steps.meta.outputs.asset }}`** 并解压；
-            2. 确认电脑已安装 [Node.js](https://nodejs.org/)（`>= 20`，无需安装 `pnpm` 或 `Git`）；
-            3. 双击 **`启动自动签到.bat`** 按提示登录配置即可使用。
+            ### Windows 零门槛双轨下载（二选一）
 
-            > 源码开发者也可直接 `git clone` 后运行 `pnpm install && pnpm build && pnpm poll`。
+            1. **免装 Node 独立版（推荐小白直接下载）**：**`${{ steps.meta.outputs.standalone_asset }}`**
+               - 已内置官方 `node.exe` 运行时，**无需安装 Node.js / pnpm / Git**；
+               - 完整解压后直接双击 **`一键启动(免装Node).bat`** 即可使用。
+            2. **超轻单文件便携版（仅数百 KB，需已有 Node >= 20）**：**`${{ steps.meta.outputs.portable_asset }}`**
+               - 基于 `esbuild` 打包，零 `node_modules`、零编译；
+               - 解压后双击 **`启动自动签到.bat`** 即可运行。
+
+            > 校验文件：`SHA256SUMS.txt` · 源码开发者可 `git clone` 后运行 `pnpm install && pnpm build && pnpm bundle && pnpm poll`。

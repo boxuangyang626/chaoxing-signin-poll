@@ -1,0 +1,491 @@
+import {
+  CourseTimeWindow,
+  ScheduleStore,
+  getWeekdayAndMinute,
+  isTimeInWindow,
+} from '../protocol/actions/schedule';
+
+export type ScheduleMode = 'HOT_WINDOW' | 'NORMAL' | 'SLEEP';
+
+export interface AdaptiveSchedulerOptions {
+  enabled?: boolean;
+  hotLeadMinutes?: number;
+  hotTrailMinutes?: number;
+  hotBaseMs?: number;
+  hotMinMs?: number;
+  hotMaxMs?: number;
+  normalBaseMs?: number;
+  normalMinMs?: number;
+  normalMaxMs?: number;
+  sleepBaseMs?: number;
+  sleepMinMs?: number;
+  sleepMaxMs?: number;
+  sleepStartMinute?: number;
+  sleepEndMinute?: number;
+  nonHotCheckIntervalMs?: number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
+  rng?: () => number;
+  scheduleStore?: ScheduleStore;
+  windows?: CourseTimeWindow[];
+}
+
+export interface SchedulePlan {
+  mode: ScheduleMode;
+  hotCourseIds: string[];
+  coursesToPoll: CourseType[];
+  nextDelayMs: number;
+  nextRunAt: number;
+  skippedByBackoff: string[];
+  skippedNonHot: string[];
+}
+
+export interface CourseBackoffRecord {
+  courseId: string;
+  failures: number;
+  backoffMs: number;
+  until: number;
+}
+
+export interface SchedulerStatusSnapshot {
+  mode: ScheduleMode;
+  now: number;
+  hotCourseIds: string[];
+  activeWindows: CourseTimeWindow[];
+  backedOffCourses: Array<CourseBackoffRecord & { remainingMs: number }>;
+  nextRunAt: number | null;
+  lastDelayMs: number | null;
+  totalWindowsCount: number;
+  keepaliveRemainingSec?: number;
+}
+
+const DEFAULT_HOT_LEAD_MINUTES = 10;
+const DEFAULT_HOT_TRAIL_MINUTES = 5;
+const DEFAULT_HOT_BASE_MS = 6500;
+const DEFAULT_HOT_MIN_MS = 4500;
+const DEFAULT_HOT_MAX_MS = 9500;
+const DEFAULT_NORMAL_BASE_MS = 34000;
+const DEFAULT_NORMAL_MIN_MS = 25000;
+const DEFAULT_NORMAL_MAX_MS = 45000;
+const DEFAULT_SLEEP_BASE_MS = 260000;
+const DEFAULT_SLEEP_MIN_MS = 180000;
+const DEFAULT_SLEEP_MAX_MS = 360000;
+const DEFAULT_SLEEP_START_MINUTE = 22 * 60 + 30;
+const DEFAULT_SLEEP_END_MINUTE = 7 * 60 + 30;
+const DEFAULT_NON_HOT_CHECK_INTERVAL_MS = 90000;
+const DEFAULT_BACKOFF_BASE_MS = 30000;
+const DEFAULT_BACKOFF_MAX_MS = 300000;
+
+/**
+ * 泊松仿人抖动算法：
+ * 基于指数分布采样 -ln(u) 制造贴近真实人类操作的非等距延迟，
+ * 均值为 baseMs 且严格夹紧在 [minMs, maxMs]。
+ */
+export function samplePoissonJitterMs(
+  baseMs: number,
+  minMs: number,
+  maxMs: number,
+  rng: () => number = Math.random
+): number {
+  const lower = Math.max(0, Math.min(minMs, maxMs));
+  const upper = Math.max(lower, Math.max(minMs, maxMs));
+  const rawU = Number(rng());
+  const u = Number.isFinite(rawU) ? Math.max(1e-6, Math.min(1, rawU)) : 0.5;
+  const jittered = baseMs * (0.75 + -0.25 * Math.log(Math.max(1e-6, u)));
+  return Math.round(Math.max(lower, Math.min(upper, jittered)));
+}
+
+function makeCourseKey(course: Pick<CourseType, 'courseId' | 'classId'>): string {
+  return `${String(course.courseId)}_${String(course.classId)}`;
+}
+
+function isGlobalOrManualWindow(win: CourseTimeWindow): boolean {
+  const cid = String(win.courseId || '').trim();
+  return win.source === 'manual' || cid === '*' || cid.startsWith('manual_');
+}
+
+export type AdaptiveSchedulerConfigPatch = Partial<
+  Pick<
+    AdaptiveSchedulerOptions,
+    | 'enabled'
+    | 'hotLeadMinutes'
+    | 'hotTrailMinutes'
+    | 'hotBaseMs'
+    | 'hotMinMs'
+    | 'hotMaxMs'
+    | 'normalBaseMs'
+    | 'normalMinMs'
+    | 'normalMaxMs'
+    | 'sleepBaseMs'
+    | 'sleepMinMs'
+    | 'sleepMaxMs'
+    | 'nonHotCheckIntervalMs'
+  >
+>;
+
+/**
+ * 课表感知自适应调度器：
+ * - 热窗（课前 10min ~ 课后 5min）：4.5~9.5s 高频优先扫有课课程，非热窗课程每隔 90s 顺带巡检
+ * - 常态（白天无课）：25~45s 泊松抖动轮询
+ * - 深夜（22:30~07:30 无课）：180~360s 低功耗值守
+ * - 单课程独立指数限流退避（30s -> 60s -> 120s -> 240s -> 300s），互不拖累
+ */
+export class AdaptiveScheduler {
+  private enabled: boolean;
+  private hotLeadMinutes: number;
+  private hotTrailMinutes: number;
+  private hotBaseMs: number;
+  private hotMinMs: number;
+  private hotMaxMs: number;
+  private normalBaseMs: number;
+  private normalMinMs: number;
+  private normalMaxMs: number;
+  private sleepBaseMs: number;
+  private sleepMinMs: number;
+  private sleepMaxMs: number;
+  private readonly sleepStartMinute: number;
+  private readonly sleepEndMinute: number;
+  private nonHotCheckIntervalMs: number;
+  private readonly backoffBaseMs: number;
+  private readonly backoffMaxMs: number;
+  private readonly rng: () => number;
+
+  private scheduleStore?: ScheduleStore;
+  private inlineWindows: CourseTimeWindow[];
+
+  private readonly courseBackoffs = new Map<string, CourseBackoffRecord>();
+  private readonly lastNonHotPolledAt = new Map<string, number>();
+
+  private lastNextRunAt: number | null = null;
+  private lastDelayMs: number | null = null;
+  private keepaliveUntilMs = 0;
+
+  constructor(options: AdaptiveSchedulerOptions = {}) {
+    this.enabled = options.enabled ?? true;
+    this.hotLeadMinutes = options.hotLeadMinutes ?? DEFAULT_HOT_LEAD_MINUTES;
+    this.hotTrailMinutes = options.hotTrailMinutes ?? DEFAULT_HOT_TRAIL_MINUTES;
+    this.hotBaseMs = options.hotBaseMs ?? DEFAULT_HOT_BASE_MS;
+    this.hotMinMs = options.hotMinMs ?? DEFAULT_HOT_MIN_MS;
+    this.hotMaxMs = options.hotMaxMs ?? DEFAULT_HOT_MAX_MS;
+    this.normalBaseMs = options.normalBaseMs ?? DEFAULT_NORMAL_BASE_MS;
+    this.normalMinMs = options.normalMinMs ?? DEFAULT_NORMAL_MIN_MS;
+    this.normalMaxMs = options.normalMaxMs ?? DEFAULT_NORMAL_MAX_MS;
+    this.sleepBaseMs = options.sleepBaseMs ?? DEFAULT_SLEEP_BASE_MS;
+    this.sleepMinMs = options.sleepMinMs ?? DEFAULT_SLEEP_MIN_MS;
+    this.sleepMaxMs = options.sleepMaxMs ?? DEFAULT_SLEEP_MAX_MS;
+    this.sleepStartMinute = options.sleepStartMinute ?? DEFAULT_SLEEP_START_MINUTE;
+    this.sleepEndMinute = options.sleepEndMinute ?? DEFAULT_SLEEP_END_MINUTE;
+    this.nonHotCheckIntervalMs =
+      options.nonHotCheckIntervalMs ?? DEFAULT_NON_HOT_CHECK_INTERVAL_MS;
+    this.backoffBaseMs = options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
+    this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
+    this.rng = options.rng ?? Math.random;
+    this.scheduleStore = options.scheduleStore;
+    this.inlineWindows = (options.windows || []).map((w) => ({ ...w }));
+  }
+
+  public isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  public activateKeepalive(durationMs: number, nowMs = Date.now()): number {
+    const clampedMs = Math.max(60_000, Math.min(durationMs, 4 * 60 * 60 * 1000));
+    this.keepaliveUntilMs = Math.max(this.keepaliveUntilMs, nowMs + clampedMs);
+    return this.keepaliveUntilMs;
+  }
+
+  public getKeepaliveRemainingSec(nowMs = Date.now()): number {
+    if (nowMs >= this.keepaliveUntilMs) return 0;
+    return Math.ceil((this.keepaliveUntilMs - nowMs) / 1000);
+  }
+
+  public updateConfig(patch: AdaptiveSchedulerConfigPatch): void {
+    if (!patch || typeof patch !== 'object') return;
+    if (patch.enabled !== undefined) {
+      this.enabled = Boolean(patch.enabled);
+    }
+    if (patch.hotLeadMinutes !== undefined && Number.isFinite(patch.hotLeadMinutes) && patch.hotLeadMinutes >= 0) {
+      this.hotLeadMinutes = patch.hotLeadMinutes;
+    }
+    if (patch.hotTrailMinutes !== undefined && Number.isFinite(patch.hotTrailMinutes) && patch.hotTrailMinutes >= 0) {
+      this.hotTrailMinutes = patch.hotTrailMinutes;
+    }
+    if (patch.hotBaseMs !== undefined && Number.isFinite(patch.hotBaseMs) && patch.hotBaseMs > 0) {
+      this.hotBaseMs = patch.hotBaseMs;
+      if (patch.hotMinMs === undefined && this.hotMinMs > this.hotBaseMs) {
+        this.hotMinMs = this.hotBaseMs;
+      }
+      if (patch.hotMaxMs === undefined && this.hotMaxMs < this.hotBaseMs) {
+        this.hotMaxMs = this.hotBaseMs;
+      }
+    }
+    if (patch.hotMinMs !== undefined && Number.isFinite(patch.hotMinMs) && patch.hotMinMs >= 0) {
+      this.hotMinMs = patch.hotMinMs;
+    }
+    if (patch.hotMaxMs !== undefined && Number.isFinite(patch.hotMaxMs) && patch.hotMaxMs >= 0) {
+      this.hotMaxMs = Math.max(this.hotMinMs, patch.hotMaxMs);
+    }
+    if (patch.normalBaseMs !== undefined && Number.isFinite(patch.normalBaseMs) && patch.normalBaseMs > 0) {
+      this.normalBaseMs = patch.normalBaseMs;
+      if (patch.normalMinMs === undefined && this.normalMinMs > this.normalBaseMs) {
+        this.normalMinMs = this.normalBaseMs;
+      }
+      if (patch.normalMaxMs === undefined && this.normalMaxMs < this.normalBaseMs) {
+        this.normalMaxMs = this.normalBaseMs;
+      }
+    }
+    if (patch.normalMinMs !== undefined && Number.isFinite(patch.normalMinMs) && patch.normalMinMs >= 0) {
+      this.normalMinMs = patch.normalMinMs;
+    }
+    if (patch.normalMaxMs !== undefined && Number.isFinite(patch.normalMaxMs) && patch.normalMaxMs >= 0) {
+      this.normalMaxMs = Math.max(this.normalMinMs, patch.normalMaxMs);
+    }
+    if (patch.sleepBaseMs !== undefined && Number.isFinite(patch.sleepBaseMs) && patch.sleepBaseMs > 0) {
+      this.sleepBaseMs = patch.sleepBaseMs;
+      if (patch.sleepMinMs === undefined && this.sleepMinMs > this.sleepBaseMs) {
+        this.sleepMinMs = this.sleepBaseMs;
+      }
+      if (patch.sleepMaxMs === undefined && this.sleepMaxMs < this.sleepBaseMs) {
+        this.sleepMaxMs = this.sleepBaseMs;
+      }
+    }
+    if (patch.sleepMinMs !== undefined && Number.isFinite(patch.sleepMinMs) && patch.sleepMinMs >= 0) {
+      this.sleepMinMs = patch.sleepMinMs;
+    }
+    if (patch.sleepMaxMs !== undefined && Number.isFinite(patch.sleepMaxMs) && patch.sleepMaxMs >= 0) {
+      this.sleepMaxMs = Math.max(this.sleepMinMs, patch.sleepMaxMs);
+    }
+    if (
+      patch.nonHotCheckIntervalMs !== undefined &&
+      Number.isFinite(patch.nonHotCheckIntervalMs) &&
+      patch.nonHotCheckIntervalMs >= 0
+    ) {
+      this.nonHotCheckIntervalMs = patch.nonHotCheckIntervalMs;
+    }
+  }
+
+  public setScheduleStore(store: ScheduleStore | undefined): void {
+    this.scheduleStore = store;
+  }
+
+  public setWindows(windows: CourseTimeWindow[]): void {
+    this.inlineWindows = (windows || []).map((w) => ({ ...w }));
+  }
+
+  public getAllWindows(): CourseTimeWindow[] {
+    const storeWindows = this.scheduleStore ? this.scheduleStore.getWindows() : [];
+    if (this.inlineWindows.length === 0) return storeWindows;
+    if (storeWindows.length === 0) return this.inlineWindows.map((w) => ({ ...w }));
+    return [...storeWindows, ...this.inlineWindows.map((w) => ({ ...w }))];
+  }
+
+  public isSleepMinute(minuteOfDay: number): boolean {
+    if (this.sleepStartMinute === this.sleepEndMinute) return false;
+    if (this.sleepStartMinute > this.sleepEndMinute) {
+      return minuteOfDay >= this.sleepStartMinute || minuteOfDay < this.sleepEndMinute;
+    }
+    return minuteOfDay >= this.sleepStartMinute && minuteOfDay < this.sleepEndMinute;
+  }
+
+  private getMatchingWindows(now: Date): CourseTimeWindow[] {
+    if (!this.enabled) return [];
+    const { weekday, minuteOfDay } = getWeekdayAndMinute(now);
+    return this.getAllWindows().filter((win) =>
+      isTimeInWindow(win, weekday, minuteOfDay, this.hotLeadMinutes, this.hotTrailMinutes)
+    );
+  }
+
+  private sampleDelayForMode(mode: ScheduleMode): number {
+    if (mode === 'HOT_WINDOW') {
+      return samplePoissonJitterMs(this.hotBaseMs, this.hotMinMs, this.hotMaxMs, this.rng);
+    }
+    if (mode === 'SLEEP') {
+      return samplePoissonJitterMs(this.sleepBaseMs, this.sleepMinMs, this.sleepMaxMs, this.rng);
+    }
+    return samplePoissonJitterMs(this.normalBaseMs, this.normalMinMs, this.normalMaxMs, this.rng);
+  }
+
+  /**
+   * 规划下一轮轮询计划：判定当前档位、筛选本轮应扫课程、应用单课退避与非热窗节流
+   */
+  public planNextTick(allCourses: CourseType[], now: Date = new Date()): SchedulePlan {
+    const nowMs = now.getTime();
+    const { minuteOfDay } = getWeekdayAndMinute(now);
+    const matchingWindows = this.getMatchingWindows(now);
+    const isKeepaliveBoost = nowMs < this.keepaliveUntilMs;
+    const hasGlobalHotWindow = isKeepaliveBoost || matchingWindows.some((w) => isGlobalOrManualWindow(w));
+    const matchingCourseIdSet = new Set(matchingWindows.map((w) => String(w.courseId)));
+
+    const hotCourseIdSet = new Set<string>();
+    const hotCourseIds: string[] = [];
+    for (const course of allCourses) {
+      const cid = String(course.courseId);
+      if ((hasGlobalHotWindow || matchingCourseIdSet.has(cid)) && !hotCourseIdSet.has(cid)) {
+        hotCourseIdSet.add(cid);
+        hotCourseIds.push(cid);
+      }
+    }
+
+    let mode: ScheduleMode;
+    if (isKeepaliveBoost || hasGlobalHotWindow || hotCourseIds.length > 0) {
+      mode = 'HOT_WINDOW';
+    } else if (this.isSleepMinute(minuteOfDay)) {
+      mode = 'SLEEP';
+    } else {
+      mode = 'NORMAL';
+    }
+
+    const coursesToPoll: CourseType[] = [];
+    const hotCoursesToPoll: CourseType[] = [];
+    const nonHotCoursesToPoll: CourseType[] = [];
+    const skippedByBackoff: string[] = [];
+    const skippedNonHot: string[] = [];
+
+    for (const course of allCourses) {
+      const cid = String(course.courseId);
+      const courseKey = makeCourseKey(course);
+
+      if (this.isCourseBackedOff(cid, now)) {
+        skippedByBackoff.push(cid);
+        continue;
+      }
+
+      if (mode === 'HOT_WINDOW') {
+        if (hotCourseIdSet.has(cid)) {
+          hotCoursesToPoll.push(course);
+          this.lastNonHotPolledAt.set(courseKey, nowMs);
+        } else {
+          const lastChecked = this.lastNonHotPolledAt.get(courseKey);
+          if (lastChecked === undefined) {
+            // 首次进入热窗，优先让热窗课全速抢签，标记基准时间等待 nonHotCheckIntervalMs 后顺带巡检
+            this.lastNonHotPolledAt.set(courseKey, nowMs);
+            skippedNonHot.push(cid);
+          } else if (nowMs - lastChecked >= this.nonHotCheckIntervalMs) {
+            nonHotCoursesToPoll.push(course);
+            this.lastNonHotPolledAt.set(courseKey, nowMs);
+          } else {
+            skippedNonHot.push(cid);
+          }
+        }
+      } else {
+        coursesToPoll.push(course);
+        this.lastNonHotPolledAt.set(courseKey, nowMs);
+      }
+    }
+
+    if (mode === 'HOT_WINDOW') {
+      coursesToPoll.push(...hotCoursesToPoll, ...nonHotCoursesToPoll);
+    }
+
+    const nextDelayMs = this.sampleDelayForMode(mode);
+    const nextRunAt = nowMs + nextDelayMs;
+
+    this.lastNextRunAt = nextRunAt;
+    this.lastDelayMs = nextDelayMs;
+
+    return {
+      mode,
+      hotCourseIds,
+      coursesToPoll,
+      nextDelayMs,
+      nextRunAt,
+      skippedByBackoff,
+      skippedNonHot,
+    };
+  }
+
+  /**
+   * 记录单课程触发限流：指数退避 30s -> 60s -> 120s -> 240s -> 上限 300s，不影响其他课程
+   */
+  public recordRateLimit(courseId: string, now: Date = new Date()): CourseBackoffRecord {
+    const cid = String(courseId || '').trim();
+    const prev = this.courseBackoffs.get(cid);
+    const failures = (prev?.failures || 0) + 1;
+    const rawBackoff = this.backoffBaseMs * Math.pow(2, failures - 1);
+    const backoffMs = Math.min(this.backoffMaxMs, Math.round(rawBackoff));
+    const record: CourseBackoffRecord = {
+      courseId: cid,
+      failures,
+      backoffMs,
+      until: now.getTime() + backoffMs,
+    };
+    this.courseBackoffs.set(cid, record);
+    return { ...record };
+  }
+
+  /**
+   * 单课程恢复正常后清零其退避计数
+   */
+  public recordCourseOk(courseId: string): void {
+    const cid = String(courseId || '').trim();
+    this.courseBackoffs.delete(cid);
+  }
+
+  /**
+   * 检查单课程当前是否处于限流退避冷却期
+   */
+  public isCourseBackedOff(courseId: string, now: Date = new Date()): boolean {
+    const cid = String(courseId || '').trim();
+    const record = this.courseBackoffs.get(cid);
+    if (!record) return false;
+    return now.getTime() < record.until;
+  }
+
+  /**
+   * 输出供仪表盘/日志展示的实时调度状态快照
+   */
+  public getStatusSnapshot(now: Date = new Date()): SchedulerStatusSnapshot {
+    const nowMs = now.getTime();
+    const { weekday, minuteOfDay } = getWeekdayAndMinute(now);
+    const allWindows = this.getAllWindows();
+    const activeWindows = this.getMatchingWindows(now);
+    const activeHotIds = Array.from(new Set(activeWindows.map((w) => String(w.courseId))));
+    const keepaliveRemainingSec = this.getKeepaliveRemainingSec(nowMs);
+    const isKeepaliveBoost = keepaliveRemainingSec > 0;
+
+    let mode: ScheduleMode;
+    if (isKeepaliveBoost || activeHotIds.length > 0) {
+      mode = 'HOT_WINDOW';
+    } else if (this.isSleepMinute(minuteOfDay)) {
+      mode = 'SLEEP';
+    } else {
+      mode = 'NORMAL';
+    }
+
+    const effectiveActiveWindows = activeWindows.map((w) => ({ ...w }));
+    if (isKeepaliveBoost && effectiveActiveWindows.length === 0) {
+      effectiveActiveWindows.push({
+        courseId: '*',
+        courseName: `临时保活热窗（剩余 ${Math.ceil(keepaliveRemainingSec / 60)} 分钟）`,
+        weekday,
+        startMinute: minuteOfDay,
+        endMinute: Math.min(1439, minuteOfDay + Math.max(1, Math.ceil(keepaliveRemainingSec / 60))),
+        source: 'manual',
+      });
+    }
+
+    const backedOffCourses: Array<CourseBackoffRecord & { remainingMs: number }> = [];
+    for (const record of this.courseBackoffs.values()) {
+      const remainingMs = record.until - nowMs;
+      if (remainingMs > 0) {
+        backedOffCourses.push({
+          ...record,
+          remainingMs,
+        });
+      }
+    }
+    backedOffCourses.sort((a, b) => a.until - b.until);
+
+    return {
+      mode,
+      now: nowMs,
+      hotCourseIds: activeHotIds,
+      activeWindows: effectiveActiveWindows,
+      backedOffCourses,
+      nextRunAt: this.lastNextRunAt,
+      lastDelayMs: this.lastDelayMs,
+      totalWindowsCount: allWindows.length,
+      keepaliveRemainingSec,
+    };
+  }
+}

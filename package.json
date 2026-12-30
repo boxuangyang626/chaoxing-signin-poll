@@ -1,22 +1,22 @@
 {
   "name": "chaoxing-sign",
-  "version": "5.2.0",
-  "description": "超星学习通签到项目",
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
+  "version": "6.0.0",
+  "description": "超星学习通定时轮询自动签到与远程代签助手",
+  "main": "build/main.js",
   "scripts": {
-    "dev": "turbo run dev:serve dev --filter=./apps/*",
-    "build": "turbo run build",
-    "start": "node ./apps/server/build/index.js",
-    "serve": "node ./apps/server/build/serve.js",
-    "monitor": "node ./apps/server/build/monitor.js",
-    "poll": "node ./apps/server/build/poll.js",
-    "test-mail": "node ./apps/server/build/test-mail.js",
-    "test-helper": "node ./apps/server/build/test-helper.js",
-    "test-sim": "node ./apps/server/build/test-sim.js",
-    "lint": "turbo run lint"
+    "build": "tsc && node scripts/copy-assets.js",
+    "bundle": "node scripts/bundle.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test",
+    "lint:fix": "eslint src test --fix",
+    "poll": "node build/main.js",
+    "start": "node build/main.js",
+    "test-mail": "node build/test-mail.js",
+    "test-helper": "node build/test-helper.js",
+    "test-sim": "node build/test/test-sim.js",
+    "test:all": "node scripts/run-all-tests.js",
+    "dev:poll": "tsx src/main.ts",
+    "dev:test-sim": "tsx test/test-sim.ts"
   },
   "repository": "https://github.com/boxuangyang626/chaoxing-signin-poll.git",
   "author": "mcx",
@@ -25,7 +25,20 @@
     "node": ">=20.0.0"
   },
   "packageManager": "pnpm@8.15.9",
+  "dependencies": {
+    "kolorist": "^1.8.0",
+    "nodemailer": "^11.0.2",
+    "prompts": "^2.4.2"
+  },
   "devDependencies": {
-    "turbo": "^1.8.8"
+    "@types/node": "^22.0.0",
+    "@types/nodemailer": "^6.4.15",
+    "@types/prompts": "^2.4.9",
+    "@typescript-eslint/eslint-plugin": "^7.18.0",
+    "@typescript-eslint/parser": "^7.18.0",
+    "esbuild": "^0.24.0",
+    "eslint": "^8.57.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.5.4"
   }
 }
