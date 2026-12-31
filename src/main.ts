@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { blue, green, red, yellow } from 'kolorist';
 import prompts from 'prompts';
+import { AttendanceLedger } from './core/attendanceLedger';
+import { HomeworkRadar } from './core/homeworkRadar';
 import {
+  buildPersistableUserFields,
+  buildPollConfigFromUser,
   deduplicateCourses,
   formatTime,
   PollConfig,
@@ -32,6 +36,7 @@ import {
   userLogin,
 } from './protocol/actions/user';
 import { getOrCreateDeviceProfile, resolveAccountKey } from './protocol/chaoxingProtocol';
+import { ChaoxingImWatcher } from './protocol/imWatcher';
 import { clearAccountCookieJar, destroyHttpAgents } from './protocol/request';
 import { getJsonObject, getStoredUser, storeUser } from './utils/file';
 import { addressPrompts, monitorPromptsQuestions, PromptsOptions } from './utils/prompts';
@@ -42,7 +47,7 @@ if (!process.env.TZ) {
   process.env.TZ = 'Asia/Shanghai';
 }
 
-const APP_VERSION = 'v6.2.0';
+const APP_VERSION = 'v7.0.0';
 const COURSE_INTERVAL_MS = (() => {
   const raw = Number(process.env.CHAOXING_COURSE_INTERVAL_MS);
   return Number.isFinite(raw) && raw >= 200 ? Math.round(raw) : 900;
@@ -148,30 +153,6 @@ function isHeadlessMode(): boolean {
     process.argv.includes('--headless') ||
     process.env.CHAOXING_HEADLESS === '1' ||
     process.env.CHAOXING_HEADLESS === 'true'
-  );
-}
-
-function buildPollConfigFromUser(stored: User | null | undefined): PollConfig {
-  const monitor: MonitorConfig = stored?.monitor || { delay: 0, presetAddress: [] };
-  const mailing: MailConfig = stored?.mailing || {
-    enabled: false,
-    host: '',
-    ssl: true,
-    port: 465,
-    user: '',
-    pass: '',
-    to: '',
-  };
-  return JSON.parse(
-    JSON.stringify({
-      monitor,
-      mailing,
-      bark: stored?.bark,
-      webhook: stored?.webhook,
-      notifications: stored?.notifications,
-      schedule: stored?.schedule,
-      multiAccount: stored?.multiAccount,
-    })
   );
 }
 
@@ -352,6 +333,7 @@ const publicBaseUrlAtBoot = readPublicBaseUrlFromEnv();
 let dashboardServer: LocalDashboardServer | null = null;
 let postVerifier: PostSignVerifier | null = null;
 let scoutRelay: ScoutRelayCoordinator | null = null;
+const imWatchers = new Map<string, ChaoxingImWatcher>();
 
 const helperServer = new SignHelperServer(undefined, {
   publicBaseUrl: publicBaseUrlAtBoot,
@@ -390,6 +372,10 @@ const handleGracefulExit = (signal: string) => {
   void (async () => {
     try {
       taskRunner.abort();
+      for (const watcher of imWatchers.values()) {
+        watcher.stop();
+      }
+      imWatchers.clear();
       scoutRelay?.stop();
       postVerifier?.stop();
       if (dashboardServer) {
@@ -751,13 +737,31 @@ async function hydrateAccount(rawUser: {
     }
   };
 
-  // 4. 初始化内存活动记录、签后二次核验器与协议漂移哨兵
+  // 4. 初始化持久化出勤账本、作业/考试 DDL 雷达、签后二次核验器与协议漂移哨兵
+  const attendanceLedger = new AttendanceLedger();
+  const homeworkRadar = new HomeworkRadar({
+    enabled: primaryConfig.homeworkRadar?.enabled ?? true,
+    intervalHours: primaryConfig.homeworkRadar?.intervalHours ?? 6,
+  });
   const recentSignRecords: SignRecordCallbackPayload[] = [];
   const pushSignRecord = (rec: SignRecordCallbackPayload) => {
     recentSignRecords.unshift(rec);
     if (recentSignRecords.length > MAX_RECENT_SIGN_RECORDS) {
       recentSignRecords.length = MAX_RECENT_SIGN_RECORDS;
     }
+    attendanceLedger.append({
+      activeId: rec.activeId,
+      accountKey: rec.accountKey,
+      accountLabel: rec.accountLabel,
+      courseId: rec.courseId,
+      classId: rec.classId,
+      courseName: rec.courseName,
+      signType: rec.signType,
+      signedAt: rec.signedAt,
+      status: rec.status,
+      resultText: rec.resultText,
+      diagnosticHint: rec.diagnosticHint,
+    });
     const targetAcc = accounts.find((a) => a.accountKey === rec.accountKey);
     if (targetAcc) {
       targetAcc.runtimeState.lastSignAt = rec.signedAt;
@@ -775,6 +779,16 @@ async function hydrateAccount(rawUser: {
           `[${formatTime()}] [二次核验通过] activeId=${record.activeId} (${record.title || record.signType}) 已确认落库`
         )
       );
+      attendanceLedger.recordVerifyOutcome({
+        activeId: record.activeId,
+        accountKey: record.accountKey,
+        courseId: record.courseId,
+        classId: record.classId,
+        courseName: record.title,
+        signType: record.signType,
+        outcome: 'VERIFIED',
+        detail: record.errorMessage || record.preSignStatus || '服务端已确认',
+      });
       dashboardServer?.publishEvent('post_verify', record);
     },
     onFalseSuccess: (record) => {
@@ -809,6 +823,16 @@ async function hydrateAccount(rawUser: {
         );
       }
 
+      attendanceLedger.recordVerifyOutcome({
+        activeId: record.activeId,
+        accountKey: record.accountKey,
+        courseId: record.courseId,
+        classId: record.classId,
+        courseName: record.title,
+        signType: record.signType,
+        outcome: 'FALSE_SUCCESS',
+        detail: record.errorMessage || record.preSignStatus || '服务端仍为未签',
+      });
       dashboardServer?.publishEvent('post_verify', record);
       void primaryNotifierHub.notify({
         level: 'critical',
@@ -985,13 +1009,7 @@ async function hydrateAccount(rawUser: {
         ...(finalAlias ? { alias: finalAlias } : {}),
         enabled: true,
         params: loginRes,
-        monitor: mergedConfig.monitor,
-        mailing: mergedConfig.mailing,
-        bark: mergedConfig.bark,
-        webhook: mergedConfig.webhook,
-        notifications: mergedConfig.notifications,
-        schedule: mergedConfig.schedule,
-        multiAccount: mergedConfig.multiAccount,
+        ...buildPersistableUserFields(mergedConfig),
       });
 
       const hydrated = await hydrateAccount({
@@ -1060,6 +1078,83 @@ async function hydrateAccount(rawUser: {
       };
     };
 
+    const syncImWatchers = (enabled: boolean, strictIdlePaused = false) => {
+      if (!enabled) {
+        for (const w of imWatchers.values()) {
+          w.stop();
+        }
+        imWatchers.clear();
+        return;
+      }
+      for (const acc of accounts) {
+        if (!acc.runtimeState.online) continue;
+        let w = imWatchers.get(acc.accountKey);
+        if (!w) {
+          w = new ChaoxingImWatcher({
+            accountKey: acc.accountKey,
+            cookies: acc.params,
+            enabled: true,
+            onSignPush: (ev) => {
+              console.log(
+                blue(
+                  `[${formatTime()}] [IM实时加速(实验性)] 收到签到推送 (courseId=${ev.courseId || '?'}, aid=${ev.activeId || '?'})，立即唤醒扫描`
+                )
+              );
+              dashboardServer?.publishEvent('im_sign_push', ev);
+              if (ev.courseId && acc.runner && acc.runtimeState.online) {
+                const targetCourse = acc.courses.find((c) => String(c.courseId) === String(ev.courseId));
+                if (targetCourse) {
+                  void acc.runner.runSingleRound([targetCourse], { isRunning: () => isRunning });
+                  return;
+                }
+              }
+              triggerWakeScan();
+            },
+          });
+          imWatchers.set(acc.accountKey, w);
+          w.setStrictIdlePaused(strictIdlePaused);
+          if (!strictIdlePaused) {
+            void w.start();
+          }
+        } else {
+          w.setStrictIdlePaused(strictIdlePaused);
+        }
+      }
+    };
+
+    // 进程启动即按持久化配置生效 homeworkRadar 与 imWatcher（不再依赖前端点击保存）
+    homeworkRadar.setEnabled(primaryConfig.homeworkRadar?.enabled ?? true);
+    const bootPlan = scheduler.planNextTick(deduplicateCourses(accounts.flatMap((a) => a.courses)), new Date());
+    if (primaryConfig.imWatcher?.enabled) {
+      syncImWatchers(true, bootPlan.strictIdle);
+    }
+
+    const handleBackupRestored = () => {
+      signedManager.load();
+      scheduleStore.reload();
+      scheduleReminder.reload();
+      attendanceLedger.reload();
+      homeworkRadar.reload();
+
+      const reloadedUser = primaryPhone ? getStoredUser(primaryPhone) : null;
+      if (reloadedUser) {
+        primaryConfig = buildPollConfigFromUser(reloadedUser);
+        if (accounts[0]) {
+          accounts[0].config = primaryConfig;
+        }
+      }
+      primaryNotifierHub = buildNotifierHubFromConfig(primaryConfig);
+      accounts[0]?.runner?.updateConfig(primaryConfig, primaryNotifierHub);
+      scheduler.updateConfig(buildSchedulerTimingConfig(primaryConfig.schedule));
+      homeworkRadar.setEnabled(primaryConfig.homeworkRadar?.enabled ?? true);
+      const nextPlan = scheduler.planNextTick(deduplicateCourses(accounts.flatMap((a) => a.courses)), new Date());
+      syncImWatchers(Boolean(primaryConfig.imWatcher?.enabled), nextPlan.strictIdle);
+      scoutRelay?.updateStagger(
+        (primaryConfig.multiAccount?.staggerMinSec ?? 3) * 1000,
+        (primaryConfig.multiAccount?.staggerMaxSec ?? 18) * 1000
+      );
+    };
+
     const provider = createRuntimeDashboardProvider({
       version: APP_VERSION,
       startedAt,
@@ -1075,11 +1170,15 @@ async function hydrateAccount(rawUser: {
         primaryNotifierHub = buildNotifierHubFromConfig(nextConfig);
         accounts[0]?.runner?.updateConfig(nextConfig, primaryNotifierHub);
         scheduler.updateConfig(buildSchedulerTimingConfig(nextConfig.schedule));
+        homeworkRadar.setEnabled(nextConfig.homeworkRadar?.enabled ?? true);
+        const curPlan = scheduler.planNextTick(deduplicateCourses(accounts.flatMap((a) => a.courses)), new Date());
+        syncImWatchers(Boolean(nextConfig.imWatcher?.enabled), curPlan.strictIdle);
         scoutRelay?.updateStagger(
           (nextConfig.multiAccount?.staggerMinSec ?? 3) * 1000,
           (nextConfig.multiAccount?.staggerMaxSec ?? 18) * 1000
         );
       },
+      onBackupRestored: handleBackupRestored,
       signedManager,
       helperServer,
       notifierHub: () => primaryNotifierHub,
@@ -1088,6 +1187,8 @@ async function hydrateAccount(rawUser: {
       scheduleReminder,
       postVerifier,
       protocolSentinel,
+      homeworkRadar,
+      attendanceLedger,
       getRecentSignRecords: () => recentSignRecords,
       onSignRecord: pushSignRecord,
       triggerWakeScan,
@@ -1325,6 +1426,34 @@ async function hydrateAccount(rawUser: {
               )}s`
             )
           );
+        }
+
+        // 严格课表待机避让：静默期内暂停 IM 连接，避免后台无谓重连消耗云主机休眠额度
+        for (const w of imWatchers.values()) {
+          w.setStrictIdlePaused(plan.strictIdle);
+        }
+
+        // 低频作业/考试 DDL 雷达定时巡检（严格遵守 strictIdle 0 请求红线）
+        if (!plan.strictIdle && totalRateLimited === 0 && homeworkRadar.isDueForScheduledScan()) {
+          const onlineForRadar = accounts
+            .filter((a) => a.runtimeState.online && a.courses.length > 0)
+            .map((a) => ({
+              accountKey: a.accountKey,
+              realname: a.realname,
+              params: a.params,
+              courses: a.courses,
+            }));
+          if (onlineForRadar.length > 0) {
+            void homeworkRadar.scan(onlineForRadar, { notifierHub: primaryNotifierHub }).then((res) => {
+              if (res.scannedCourses > 0) {
+                dashboardServer?.publishEvent('academic_radar_updated', {
+                  itemCount: res.items.length,
+                  alertedCount: res.alertedCount,
+                  ts: Date.now(),
+                });
+              }
+            });
+          }
         }
 
         if (allUniqueCourses.length === 0) {

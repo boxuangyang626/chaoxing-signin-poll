@@ -6,6 +6,7 @@ import { NotificationEvent, NotifyLevel } from '../notify/types';
 import {
   checkQRCodeExpired,
   checkSignCode,
+  ClassroomActivity,
   getCourseActivities,
   getGestureSignCode,
   getPPTActiveInfo,
@@ -28,7 +29,12 @@ import { ScheduleStore } from '../protocol/actions/schedule';
 import { getPanToken } from '../protocol/actions/user';
 import { resolveAccountKey } from '../protocol/chaoxingProtocol';
 import { FaceSignContext } from '../protocol/faceHelper';
-import { computeAntiFirstPlaceDelayMs, SignKind } from '../protocol/realism';
+import {
+  computeAntiFirstPlaceDelayMs,
+  extractRemainingActivitySeconds,
+  SignKind,
+  URGENT_REMAINING_THRESHOLD_SEC,
+} from '../protocol/realism';
 import {
   buildEmailSubject,
   classifySignOutcome,
@@ -54,6 +60,57 @@ export interface PollConfig {
   notifications?: NotificationConfig;
   schedule?: ScheduleConfig;
   multiAccount?: MultiAccountConfig;
+  ai?: AiConfig;
+  homeworkRadar?: HomeworkRadarConfig;
+  imWatcher?: ImWatcherConfig;
+}
+
+/**
+ * 单一数据源：从存储的 User 对象构造完整 PollConfig，保留所有扩展配置字段。
+ */
+export function buildPollConfigFromUser(stored: User | null | undefined): PollConfig {
+  const monitor: MonitorConfig = stored?.monitor || { delay: 0, presetAddress: [] };
+  const mailing: MailConfig = stored?.mailing || {
+    enabled: false,
+    host: '',
+    ssl: true,
+    port: 465,
+    user: '',
+    pass: '',
+    to: '',
+  };
+  return JSON.parse(
+    JSON.stringify({
+      monitor,
+      mailing,
+      bark: stored?.bark,
+      webhook: stored?.webhook,
+      notifications: stored?.notifications,
+      schedule: stored?.schedule,
+      multiAccount: stored?.multiAccount,
+      ai: stored?.ai,
+      homeworkRadar: stored?.homeworkRadar,
+      imWatcher: stored?.imWatcher,
+    })
+  );
+}
+
+/**
+ * 单一数据源：提取所有需持久化回 storage.json 的配置字段，杜绝不同写盘入口遗漏新字段。
+ */
+export function buildPersistableUserFields(config: PollConfig): Partial<User> {
+  return {
+    monitor: config.monitor,
+    mailing: config.mailing,
+    bark: config.bark,
+    webhook: config.webhook,
+    notifications: config.notifications,
+    schedule: config.schedule,
+    multiAccount: config.multiAccount,
+    ai: config.ai,
+    homeworkRadar: config.homeworkRadar,
+    imWatcher: config.imWatcher,
+  };
 }
 
 export interface PollRoundStats {
@@ -320,6 +377,7 @@ export class PollRunner {
   private readonly onEvent?: (eventName: string, payload: Record<string, any>) => void;
   private readonly onSignRecord?: (record: SignRecordCallbackPayload) => void;
   public readonly failCounts: Map<string, number>;
+  private readonly notifiedClassroomActivities: Map<string, number> = new Map();
 
   constructor(deps: PollRunnerDeps) {
     this.realname = deps.realname;
@@ -1226,19 +1284,35 @@ export class PollRunner {
         console.log(blue(`[${formatTime()}] [手势] 已自动提取到手势码 (${prefetchedGestureCode})，准备直接提交`));
       }
 
-      // 执行配置的签到延时与防首签拟真延迟（处于异步任务内，不阻塞主巡检循环；qr/gesture 自动豁免）
+      // 执行智能防首签与配置延时（结合活动剩余有效时间动态调节；<25 秒自动跳过延迟立即抢签防超时）
+      const remainingSeconds = extractRemainingActivitySeconds(pptInfo);
+      const isUrgentSign =
+        remainingSeconds !== null && remainingSeconds < URGENT_REMAINING_THRESHOLD_SEC;
+
       const delaySeconds = Number(this.config.monitor?.delay) || 0;
-      if (delaySeconds > 0) {
-        console.log(blue(`[${formatTime()}] 等待 ${delaySeconds} 秒后执行${signType}...`));
-        await sleepMs(delaySeconds * 1000, signal);
-        if (signal?.aborted) return;
+      if (isUrgentSign) {
+        console.log(
+          yellow(
+            `[${formatTime()}] [智能防首签] 活动剩余仅约 ${remainingSeconds} 秒 (<${URGENT_REMAINING_THRESHOLD_SEC}s)，自动跳过延迟立即抢签防超时！`
+          )
+        );
+      } else if (delaySeconds > 0) {
+        const safeDelaySec =
+          remainingSeconds !== null ? Math.min(delaySeconds, Math.max(0, remainingSeconds - 15)) : delaySeconds;
+        if (safeDelaySec > 0) {
+          console.log(blue(`[${formatTime()}] 等待 ${safeDelaySec} 秒后执行${signType}...`));
+          await sleepMs(safeDelaySec * 1000, signal);
+          if (signal?.aborted) return;
+        }
       }
 
       const signKind = mapToSignKind(otherId, ifphoto);
       const antiFirstDelayMs = computeAntiFirstPlaceDelayMs(
         activity.courseId,
         signKind,
-        this.config.monitor?.antiFirstPlace
+        this.config.monitor?.antiFirstPlace,
+        Math.random,
+        { remainingSeconds }
       );
       if (antiFirstDelayMs > 0) {
         console.log(
@@ -1593,6 +1667,55 @@ export class PollRunner {
     }
   }
 
+  private notifyClassroomActivities(
+    items: ClassroomActivity[] | undefined,
+    course: CourseType
+  ): void {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const now = Date.now();
+    // 清理超过 2 小时的去重缓存，防止常驻内存增长
+    if (this.notifiedClassroomActivities.size > 300) {
+      for (const [k, ts] of this.notifiedClassroomActivities.entries()) {
+        if (now - ts >= 2 * 3600 * 1000) {
+          this.notifiedClassroomActivities.delete(k);
+        }
+      }
+    }
+
+    for (const item of items) {
+      const dedupeKey = `${this.accountKey}:${item.activeId}`;
+      const lastSent = this.notifiedClassroomActivities.get(dedupeKey) || 0;
+      if (now - lastSent < 2 * 3600 * 1000) continue;
+      this.notifiedClassroomActivities.set(dedupeKey, now);
+
+      const courseLabel = item.courseName || course.courseName || `课程 ${course.courseId}`;
+      console.log(
+        yellow(
+          `[${formatTime()}] [随堂活动捕获] ${courseLabel} · ${item.typeLabel}「${item.name}」(activeId=${item.activeId})，仅强提醒不自动提交`
+        )
+      );
+      this.onEvent?.('classroom_activity', {
+        accountKey: this.accountKey,
+        courseId: course.courseId,
+        courseName: courseLabel,
+        activeId: item.activeId,
+        activeType: item.activeType,
+        typeLabel: item.typeLabel,
+        name: item.name,
+        timestamp: now,
+      });
+      this.dispatchNotification({
+        aid: item.activeId,
+        uid: this.params._uid,
+        realname: this.realname,
+        level: 'warn',
+        subject: `【随堂${item.typeLabel}】${courseLabel}`,
+        status: `${courseLabel} 发起「${item.name}」（${item.typeLabel}），请立即打开手机学习通手动参与（系统不会盲目自动提交）`,
+        hint: '系统已拦截非签到随堂活动，请亲自作答以防误选扣分。',
+      });
+    }
+  }
+
   /**
    * B3: 执行单轮全课程巡检，发现新活动后通过 AsyncTaskRunner 非阻塞派发，
    * 主循环立即继续扫描后续课程，不再被单活动延时或拉隧道阻塞。
@@ -1648,10 +1771,12 @@ export class PollRunner {
         } else if (actResult.status === 'empty') {
           consecutiveRateLimited = 0;
           this.scheduler?.recordCourseOk(course.courseId);
+          this.notifyClassroomActivities(actResult.classroomActivities, course);
         } else if (actResult.status === 'ok') {
           consecutiveRateLimited = 0;
           this.scheduler?.recordCourseOk(course.courseId);
           options.onActivityOk?.();
+          this.notifyClassroomActivities(actResult.classroomActivities, course);
           if (actResult.activities.length > 0) {
             try {
               this.scheduleStore?.recordActivityHit(

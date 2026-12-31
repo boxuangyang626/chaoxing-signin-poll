@@ -1,6 +1,9 @@
 import crypto from 'crypto';
 import http, { IncomingMessage, Server, ServerResponse } from 'http';
 import { AddressInfo, Socket } from 'net';
+import { CourseAttendanceSummary } from '../core/attendanceLedger';
+import { EncryptedBackupEnvelope } from '../core/backupSnapshot';
+import { AcademicDdlItem } from '../core/homeworkRadar';
 import { NextScheduledWindowInfo } from '../core/scheduler';
 import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
 import { maskSecret, maskUrlToken } from '../utils/redact';
@@ -150,6 +153,14 @@ export interface DashboardWebhookView {
   hasSecret?: boolean;
 }
 
+export interface DashboardAiView {
+  hasGeminiApiKey?: boolean;
+  geminiApiKeyMasked?: string;
+  geminiApiKey?: string;
+  clearGeminiApiKey?: boolean;
+  geminiModel?: string;
+}
+
 export interface DashboardEditableConfig {
   presetAddress: AddressItem[];
   signDelaySec: number;
@@ -170,6 +181,9 @@ export interface DashboardEditableConfig {
   bark?: DashboardBarkView;
   mail?: DashboardMailView;
   webhooks?: DashboardWebhookView[];
+  ai?: DashboardAiView;
+  homeworkRadarEnabled?: boolean;
+  imWatcherEnabled?: boolean;
 }
 
 export interface DiagnosticCheckItem {
@@ -260,6 +274,93 @@ export interface IcsImportResult {
   warnings: string[];
 }
 
+export interface ImageScheduleImportRequest {
+  imageBase64: string;
+  mimeType?: string;
+  termStartDate?: string;
+}
+
+export interface ImageScheduleImportResult {
+  ok: boolean;
+  message: string;
+  windows: DashboardScheduleWindow[];
+  inferredTermStartDate?: string;
+  matchedCourseCount: number;
+  warnings: string[];
+}
+
+export interface QuickIntakeApiRequest {
+  text?: string;
+  imageBase64?: string;
+  mimeType?: string;
+  mode?: 'auto' | 'qr' | 'password' | 'gesture';
+}
+
+export interface QuickIntakeApiResult {
+  ok: boolean;
+  detectedMode?: 'qr' | 'password' | 'gesture';
+  detectedValue?: string;
+  source?: 'text' | 'image_qr' | 'image_ai';
+  message: string;
+  detail?: string;
+}
+
+export interface WidgetDdlItem {
+  id: string;
+  kind: 'homework' | 'exam';
+  courseName: string;
+  title: string;
+  dueAt: string;
+  remainingHours: number;
+}
+
+export interface WidgetSummaryResponse {
+  ok: boolean;
+  version: string;
+  status: 'running' | 'paused';
+  mode: SchedulerMode;
+  strictIdle: boolean;
+  accountsOnline: number;
+  accountsTotal: number;
+  nextClass: NextScheduledWindowInfo | null;
+  todaySigned: number;
+  todayTotal: number;
+  upcomingDdls: WidgetDdlItem[];
+  updatedAt: string;
+}
+
+export interface AcademicRadarSnapshot {
+  enabled: boolean;
+  lastScanAt: string | null;
+  items: AcademicDdlItem[];
+}
+
+export interface BackupExportRequest {
+  passphrase: string;
+  githubToken?: string;
+  gistId?: string;
+}
+
+export interface BackupExportResult {
+  ok: boolean;
+  message: string;
+  fileName?: string;
+  envelope?: EncryptedBackupEnvelope;
+  gist?: { ok: boolean; gistId?: string; htmlUrl?: string; message: string };
+}
+
+export interface BackupImportRequest {
+  passphrase: string;
+  envelope: EncryptedBackupEnvelope;
+}
+
+export interface BackupImportResult {
+  ok: boolean;
+  message: string;
+  restoredFiles?: string[];
+  exportedAt?: string;
+}
+
 export interface DashboardDataProvider {
   getOverview(): DashboardOverview | Promise<DashboardOverview>;
   getAttendanceRecords(): AttendanceRecordItem[] | Promise<AttendanceRecordItem[]>;
@@ -277,6 +378,14 @@ export interface DashboardDataProvider {
   selectPresetAddress?(index: number): Promise<{ ok: boolean; message: string; presetAddress?: AddressItem[] }>;
   loginAccount?(req: AccountLoginRequest): Promise<AccountLoginResult>;
   importIcsSchedule?(req: IcsImportRequest): Promise<IcsImportResult>;
+  importImageSchedule?(req: ImageScheduleImportRequest): Promise<ImageScheduleImportResult>;
+  handleQuickIntake?(req: QuickIntakeApiRequest): Promise<QuickIntakeApiResult>;
+  getWidgetSummary?(): WidgetSummaryResponse | Promise<WidgetSummaryResponse>;
+  getAcademicRadar?(): AcademicRadarSnapshot | Promise<AcademicRadarSnapshot>;
+  triggerAcademicRadarScan?(): Promise<{ ok: boolean; message: string; snapshot: AcademicRadarSnapshot }>;
+  getCourseLedgerSummary?(): CourseAttendanceSummary[] | Promise<CourseAttendanceSummary[]>;
+  exportEncryptedBackup?(req: BackupExportRequest): Promise<BackupExportResult>;
+  importEncryptedBackup?(req: BackupImportRequest): Promise<BackupImportResult>;
 }
 
 export interface LocalDashboardServerOptions {
@@ -302,6 +411,7 @@ const DEFAULT_MAX_SSE_CLIENTS = 20;
 const DEFAULT_SSE_HEARTBEAT_MS = 25000;
 const DEFAULT_MAX_BODY_BYTES = 128 * 1024;
 const MAX_ICS_BODY_BYTES = 512 * 1024;
+const MAX_IMAGE_BODY_BYTES = 6 * 1024 * 1024;
 const DEFAULT_BODY_TIMEOUT_MS = 10000;
 const ALLOWED_DASHBOARD_TABS = new Set(['overview', 'quick', 'records', 'schedule', 'config']);
 
@@ -548,11 +658,22 @@ function sanitizeConfigForResponse(config: DashboardEditableConfig): DashboardEd
     }))
     : undefined;
 
+  const safeAi = config.ai
+    ? {
+      hasGeminiApiKey: Boolean(config.ai.hasGeminiApiKey || config.ai.geminiApiKey || config.ai.geminiApiKeyMasked),
+      geminiApiKeyMasked:
+        config.ai.geminiApiKeyMasked ||
+        (config.ai.geminiApiKey ? maskSecret(config.ai.geminiApiKey, 4, 4) : ''),
+      geminiModel: config.ai.geminiModel || 'gemini-2.5-flash',
+    }
+    : undefined;
+
   return {
     ...config,
     bark: safeBark,
     mail: safeMail,
     webhooks: safeWebhooks,
+    ...(safeAi ? { ai: safeAi } : {}),
   };
 }
 
@@ -1176,7 +1297,7 @@ export class LocalDashboardServer {
     }
     this.clearAuthFailure(clientIp);
 
-    let version = 'v6.2.0';
+    let version = 'v7.0.0';
     try {
       const ov = await this.provider.getOverview();
       if (ov && ov.version) {
@@ -1495,6 +1616,189 @@ export class LocalDashboardServer {
       return;
     }
 
+    if (pathname === '/api/schedule/import-image' && method === 'POST') {
+      const body = await readJsonBody(
+        req,
+        Math.max(this.maxBodyBytes, MAX_IMAGE_BODY_BYTES),
+        Math.max(this.bodyTimeoutMs, 20000)
+      );
+      const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+      const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : undefined;
+      const termStartDate =
+        typeof body.termStartDate === 'string' ? body.termStartDate.trim() : undefined;
+      if (!imageBase64.trim()) {
+        this.writeJson(res, 400, { ok: false, message: '请提供有效的课表图片 Base64 数据' }, nonce);
+        return;
+      }
+      if (!this.provider.importImageSchedule) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用 AI 截图识课表能力' }, nonce);
+        return;
+      }
+      const result = await this.provider.importImageSchedule({
+        imageBase64,
+        ...(mimeType ? { mimeType } : {}),
+        ...(termStartDate ? { termStartDate } : {}),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/quick-intake' && method === 'POST') {
+      const body = await readJsonBody(
+        req,
+        Math.max(this.maxBodyBytes, MAX_IMAGE_BODY_BYTES),
+        Math.max(this.bodyTimeoutMs, 20000)
+      );
+      const text = typeof body.text === 'string' ? body.text : undefined;
+      const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined;
+      const mimeType = typeof body.mimeType === 'string' ? body.mimeType.trim() : undefined;
+      const rawMode = String(body.mode || 'auto').trim().toLowerCase();
+      const mode: 'auto' | 'qr' | 'password' | 'gesture' =
+        rawMode === 'qr' || rawMode === 'password' || rawMode === 'gesture' ? rawMode : 'auto';
+      if (!text?.trim() && !imageBase64?.trim()) {
+        this.writeJson(
+          res,
+          400,
+          { ok: false, message: '请提供 text（签到码/手势/二维码文本）或 imageBase64（截图）之一' },
+          nonce
+        );
+        return;
+      }
+      if (!this.provider.handleQuickIntake) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用快捷指令秒签入口' }, nonce);
+        return;
+      }
+      const result = await this.provider.handleQuickIntake({
+        text,
+        imageBase64,
+        mimeType,
+        mode,
+      });
+      this.publishEvent('quick_intake', {
+        ok: result.ok,
+        detectedMode: result.detectedMode,
+        message: result.message,
+        ts: Date.now(),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/widget' && method === 'GET') {
+      if (this.provider.getWidgetSummary) {
+        const summary = await this.provider.getWidgetSummary();
+        this.writeJson(res, 200, summary, nonce);
+        return;
+      }
+      const ov = await this.provider.getOverview();
+      const accountsOnline = Array.isArray(ov.accounts)
+        ? ov.accounts.filter((a) => a.enabled && a.online).length
+        : 0;
+      this.writeJson(
+        res,
+        200,
+        {
+          ok: true,
+          version: ov.version,
+          status: ov.running ? 'running' : 'paused',
+          mode: ov.schedulerMode,
+          strictIdle: Boolean(ov.strictIdle),
+          accountsOnline,
+          accountsTotal: Array.isArray(ov.accounts) ? ov.accounts.length : 0,
+          nextClass: ov.nextWindow || null,
+          todaySigned: ov.stats?.successCount || 0,
+          todayTotal: ov.stats?.totalAttempts || 0,
+          upcomingDdls: [],
+          updatedAt: new Date().toISOString(),
+        } as WidgetSummaryResponse,
+        nonce
+      );
+      return;
+    }
+
+    if (pathname === '/api/academic/radar' && method === 'GET') {
+      const snapshot: AcademicRadarSnapshot = this.provider.getAcademicRadar
+        ? await this.provider.getAcademicRadar()
+        : { enabled: false, lastScanAt: null, items: [] };
+      this.writeJson(res, 200, { ok: true, ...snapshot }, nonce);
+      return;
+    }
+
+    if (pathname === '/api/academic/radar/scan' && method === 'POST') {
+      await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs).catch(
+        () => ({} as Record<string, unknown>)
+      );
+      if (!this.provider.triggerAcademicRadarScan) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用学业雷达巡检' }, nonce);
+        return;
+      }
+      const result = await this.provider.triggerAcademicRadarScan();
+      this.publishEvent('academic_radar_updated', {
+        itemCount: result.snapshot.items.length,
+        ts: Date.now(),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/ledger/summary' && method === 'GET') {
+      const items = this.provider.getCourseLedgerSummary
+        ? await this.provider.getCourseLedgerSummary()
+        : [];
+      this.writeJson(res, 200, { ok: true, items: Array.isArray(items) ? items : [] }, nonce);
+      return;
+    }
+
+    if (pathname === '/api/backup/export' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      const passphrase = typeof body.passphrase === 'string' ? body.passphrase : '';
+      const githubToken = typeof body.githubToken === 'string' ? body.githubToken.trim() : undefined;
+      const gistId = typeof body.gistId === 'string' ? body.gistId.trim() : undefined;
+      if (!passphrase || passphrase.length < 6) {
+        this.writeJson(res, 400, { ok: false, message: '请设置至少 6 位的加密口令' }, nonce);
+        return;
+      }
+      if (!this.provider.exportEncryptedBackup) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用加密快照导出' }, nonce);
+        return;
+      }
+      const result = await this.provider.exportEncryptedBackup({
+        passphrase,
+        ...(githubToken ? { githubToken } : {}),
+        ...(gistId ? { gistId } : {}),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/backup/import' && method === 'POST') {
+      const body = await readJsonBody(
+        req,
+        Math.max(this.maxBodyBytes, MAX_IMAGE_BODY_BYTES),
+        Math.max(this.bodyTimeoutMs, 20000)
+      );
+      const passphrase = typeof body.passphrase === 'string' ? body.passphrase : '';
+      const envelope = body.envelope as EncryptedBackupEnvelope | undefined;
+      if (!passphrase || !envelope || typeof envelope !== 'object') {
+        this.writeJson(res, 400, { ok: false, message: '请提供有效的加密快照与解密口令' }, nonce);
+        return;
+      }
+      if (!this.provider.importEncryptedBackup) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用加密快照恢复' }, nonce);
+        return;
+      }
+      const result = await this.provider.importEncryptedBackup({ passphrase, envelope });
+      if (result.ok) {
+        this.publishEvent('backup_restored', {
+          restoredFiles: result.restoredFiles || [],
+          restoredAt: new Date().toISOString(),
+        });
+        this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
     if (
       pathname === '/api/overview' ||
       pathname === '/api/records' ||
@@ -1511,7 +1815,15 @@ export class LocalDashboardServer {
       pathname === '/api/preset/select' ||
       pathname === '/api/schedule-reminder/snooze' ||
       pathname === '/api/account/login' ||
-      pathname === '/api/schedule/import-ics'
+      pathname === '/api/schedule/import-ics' ||
+      pathname === '/api/schedule/import-image' ||
+      pathname === '/api/quick-intake' ||
+      pathname === '/api/widget' ||
+      pathname === '/api/academic/radar' ||
+      pathname === '/api/academic/radar/scan' ||
+      pathname === '/api/ledger/summary' ||
+      pathname === '/api/backup/export' ||
+      pathname === '/api/backup/import'
     ) {
       this.writeJson(res, 405, { ok: false, error: 'method_not_allowed', message: '请求方法不受支持' }, nonce);
       return;

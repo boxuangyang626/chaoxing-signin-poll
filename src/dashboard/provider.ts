@@ -1,6 +1,24 @@
 import fs from 'fs';
 import path from 'path';
-import { PollConfig, SignRecordCallbackPayload } from '../core/pollRunner';
+import {
+  DEFAULT_GEMINI_VISION_MODEL,
+  GeminiVisionFetchImpl,
+  parseScheduleFromImageWithGemini,
+} from '../core/aiScheduleVision';
+import { AttendanceLedger, CourseAttendanceSummary } from '../core/attendanceLedger';
+import {
+  exportEncryptedDataDirBackup,
+  GistFetchImpl,
+  importEncryptedDataDirBackup,
+  syncEncryptedBackupToPrivateGist,
+} from '../core/backupSnapshot';
+import { HomeworkRadar } from '../core/homeworkRadar';
+import {
+  buildPersistableUserFields,
+  PollConfig,
+  SignRecordCallbackPayload,
+} from '../core/pollRunner';
+import { processQuickIntake } from '../core/quickIntake';
 import { PostSignVerifier, PostVerifyRecord } from '../core/postVerifier';
 import { DriftAlert, ProtocolDriftSentinel } from '../core/protocolSentinel';
 import { AdaptiveScheduler } from '../core/scheduler';
@@ -41,10 +59,15 @@ import { getStoredUser, storeUser } from '../utils/file';
 import { maskPhone, maskSecret, maskUrlToken } from '../utils/redact';
 import { getDataDir } from '../utils/storagePath';
 import {
+  AcademicRadarSnapshot,
   AccountLoginRequest,
   AccountLoginResult,
   ActiveHelperTaskItem,
   AttendanceRecordItem,
+  BackupExportRequest,
+  BackupExportResult,
+  BackupImportRequest,
+  BackupImportResult,
   ClearRecordResult,
   ConfigUpdateResult,
   DashboardAccountHealth,
@@ -57,10 +80,16 @@ import {
   DiagnosticReport,
   IcsImportRequest,
   IcsImportResult,
+  ImageScheduleImportRequest,
+  ImageScheduleImportResult,
   KeepaliveTriggerResult,
   ManualSignRequest,
   ManualSignResult,
+  QuickIntakeApiRequest,
+  QuickIntakeApiResult,
   SentinelAlertItem,
+  WidgetDdlItem,
+  WidgetSummaryResponse,
 } from './server';
 
 export interface RuntimeAccountState {
@@ -108,6 +137,13 @@ export interface RuntimeDashboardDeps {
   triggerWakeScan?: () => void;
   getManagedAccounts?: () => RuntimeManagedAccount[];
   onAccountLogin?: (req: AccountLoginRequest) => Promise<AccountLoginResult>;
+  aiVisionFetchImpl?: GeminiVisionFetchImpl;
+  qrDecoderImpl?: (buf: Buffer) => string | null;
+  getUpcomingDdls?: () => WidgetDdlItem[];
+  homeworkRadar?: HomeworkRadar;
+  attendanceLedger?: AttendanceLedger;
+  gistFetchImpl?: GistFetchImpl;
+  onBackupRestored?: (restoredFiles: string[]) => Promise<void> | void;
 }
 
 function isMaskedPlaceholder(value?: string | null): boolean {
@@ -267,6 +303,31 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
             : rec.diagnosticHint,
         canClear: true,
       });
+    }
+
+    if (deps.attendanceLedger) {
+      for (const entry of deps.attendanceLedger.getRecentEntries(200)) {
+        const k = `${entry.accountKey}:${entry.activeId}`;
+        if (byKey.has(k)) continue;
+        byKey.set(k, {
+          activeId: entry.activeId,
+          accountKey: entry.accountKey,
+          accountLabel: entry.accountLabel,
+          courseName: entry.courseName,
+          signType: entry.signType,
+          signedAt: entry.signedAt,
+          status: entry.status,
+          verifyStatus:
+            entry.verifyOutcome === 'VERIFIED'
+              ? 'verified'
+              : entry.verifyOutcome === 'FALSE_SUCCESS'
+                ? 'failed'
+                : 'skipped',
+          resultText: entry.resultText,
+          diagnosticHint: entry.diagnosticHint,
+          canClear: true,
+        });
+      }
     }
 
     const snapshot = deps.signedManager.getSnapshot();
@@ -553,6 +614,17 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
           urlMasked: wh.url ? maskUrlToken(wh.url) : '',
           hasSecret: Boolean(wh.secret),
         })),
+        ai: {
+          hasGeminiApiKey: Boolean(cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY),
+          geminiApiKeyMasked: cfg.ai?.geminiApiKey
+            ? maskSecret(cfg.ai.geminiApiKey, 4, 4)
+            : process.env.GEMINI_API_KEY
+              ? `${maskSecret(process.env.GEMINI_API_KEY, 4, 4)} (env)`
+              : '',
+          geminiModel: cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL,
+        },
+        homeworkRadarEnabled: cfg.homeworkRadar?.enabled ?? true,
+        imWatcherEnabled: Boolean(cfg.imWatcher?.enabled),
       };
     },
 
@@ -758,6 +830,40 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         };
       }
 
+      if (patch.ai !== undefined) {
+        const prevAi = next.ai || {};
+        const nextAi: AiConfig = {
+          ...prevAi,
+          geminiModel:
+            patch.ai.geminiModel !== undefined
+              ? String(patch.ai.geminiModel || '').trim() || DEFAULT_GEMINI_VISION_MODEL
+              : prevAi.geminiModel || DEFAULT_GEMINI_VISION_MODEL,
+        };
+        if (patch.ai.clearGeminiApiKey) {
+          delete nextAi.geminiApiKey;
+        } else if (patch.ai.geminiApiKey !== undefined) {
+          const incoming = String(patch.ai.geminiApiKey || '').trim();
+          if (incoming && !isMaskedPlaceholder(incoming)) {
+            nextAi.geminiApiKey = incoming;
+          }
+        }
+        next.ai = nextAi;
+      }
+
+      if (patch.homeworkRadarEnabled !== undefined) {
+        next.homeworkRadar = {
+          ...(next.homeworkRadar || {}),
+          enabled: Boolean(patch.homeworkRadarEnabled),
+        };
+      }
+
+      if (patch.imWatcherEnabled !== undefined) {
+        next.imWatcher = {
+          ...(next.imWatcher || {}),
+          enabled: Boolean(patch.imWatcherEnabled),
+        };
+      }
+
       // 原子写入独立 DATA_DIR/storage.json，绝不触碰旧 apps/server/build/configs/storage.json
       const activePrimaryPhone = resolvePrimaryPhone();
       if (activePrimaryPhone) {
@@ -765,13 +871,7 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         storeUser(activePrimaryPhone, {
           ...(stored || {}),
           phone: activePrimaryPhone,
-          monitor: next.monitor,
-          mailing: next.mailing,
-          bark: next.bark,
-          webhook: next.webhook,
-          notifications: next.notifications,
-          schedule: next.schedule,
-          multiAccount: next.multiAccount,
+          ...buildPersistableUserFields(next),
         });
       }
 
@@ -1003,13 +1103,7 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         storeUser(activePrimaryPhone, {
           ...(stored || {}),
           phone: activePrimaryPhone,
-          monitor: next.monitor,
-          mailing: next.mailing,
-          bark: next.bark,
-          webhook: next.webhook,
-          notifications: next.notifications,
-          schedule: next.schedule,
-          multiAccount: next.multiAccount,
+          ...buildPersistableUserFields(next),
         });
       }
       deps.onConfigUpdated(next);
@@ -1528,6 +1622,191 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         matchedCourseCount: parsed.matchedCourseCount,
         warnings: parsed.warnings,
       };
+    },
+
+    async importImageSchedule(req: ImageScheduleImportRequest): Promise<ImageScheduleImportResult> {
+      const cfg = deps.getPrimaryConfig();
+      const apiKey = String(cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      const model = String(cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL).trim();
+      const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
+      const availableCourses: Array<{ courseId: string; courseName?: string }> = [];
+      const seen = new Set<string>();
+      for (const acc of managed) {
+        for (const c of acc.courses || []) {
+          const cid = String(c.courseId || '').trim();
+          if (!cid || seen.has(cid)) continue;
+          seen.add(cid);
+          availableCourses.push({ courseId: cid, courseName: c.courseName });
+        }
+      }
+      return parseScheduleFromImageWithGemini({
+        imageBase64: req.imageBase64,
+        mimeType: req.mimeType,
+        apiKey,
+        model,
+        termStartDate: req.termStartDate || cfg.schedule?.termStartDate,
+        availableCourses,
+        fetchImpl: deps.aiVisionFetchImpl,
+      });
+    },
+
+    async handleQuickIntake(req: QuickIntakeApiRequest): Promise<QuickIntakeApiResult> {
+      const cfg = deps.getPrimaryConfig();
+      const apiKey = String(cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+      const model = String(cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL).trim();
+      return processQuickIntake(req, {
+        executeManualSign: (manualReq) => this.executeManualSign!(manualReq),
+        geminiApiKey: apiKey || undefined,
+        geminiModel: model,
+        fetchImpl: deps.aiVisionFetchImpl,
+        qrDecoderImpl: deps.qrDecoderImpl,
+      });
+    },
+
+    getWidgetSummary(): WidgetSummaryResponse {
+      const now = new Date();
+      const schedulerSnap = deps.scheduler.getStatusSnapshot(now);
+      const accounts = deps.getAccounts();
+      const accountsOnline = accounts.filter((a) => a.enabled && a.online).length;
+      const records = buildMergedRecords();
+
+      // 按北京时间（UTC+8）统计今日已签 / 总计
+      const bjNow = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+      const bjTodayStr = bjNow.toISOString().slice(0, 10);
+      let todayTotal = 0;
+      let todaySigned = 0;
+      for (const rec of records) {
+        const ts = Date.parse(rec.signedAt);
+        if (!Number.isFinite(ts)) continue;
+        const bjRecStr = new Date(ts + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        if (bjRecStr !== bjTodayStr) continue;
+        todayTotal += 1;
+        if (rec.status === 'success' || rec.status === 'verified') {
+          todaySigned += 1;
+        }
+      }
+
+      const upcomingDdls = deps.getUpcomingDdls
+        ? deps.getUpcomingDdls().slice(0, 2)
+        : deps.homeworkRadar
+          ? deps.homeworkRadar.getUpcomingWidgetItems(2, now.getTime())
+          : [];
+
+      return {
+        ok: true,
+        version: deps.version,
+        status: deps.isRunning() ? 'running' : 'paused',
+        mode: schedulerSnap.mode,
+        strictIdle: Boolean(schedulerSnap.strictIdle),
+        accountsOnline,
+        accountsTotal: accounts.length,
+        nextClass: schedulerSnap.nextWindow || null,
+        todaySigned,
+        todayTotal,
+        upcomingDdls,
+        updatedAt: now.toISOString(),
+      };
+    },
+
+    getAcademicRadar(): AcademicRadarSnapshot {
+      if (!deps.homeworkRadar) {
+        return { enabled: false, lastScanAt: null, items: [] };
+      }
+      return deps.homeworkRadar.getSnapshot();
+    },
+
+    async triggerAcademicRadarScan(): Promise<{
+      ok: boolean;
+      message: string;
+      snapshot: AcademicRadarSnapshot;
+    }> {
+      if (!deps.homeworkRadar) {
+        return {
+          ok: false,
+          message: '当前实例未初始化作业/考试 DDL 雷达',
+          snapshot: { enabled: false, lastScanAt: null, items: [] },
+        };
+      }
+      const managed = (deps.getManagedAccounts?.() || []).filter((a) => a.online);
+      const res = await deps.homeworkRadar.scan(
+        managed.map((a) => ({
+          accountKey: a.accountKey,
+          realname: a.realname,
+          params: a.params,
+          courses: a.courses,
+        })),
+        { notifierHub: deps.notifierHub(), force: true }
+      );
+      const snapshot = deps.homeworkRadar.getSnapshot();
+      return {
+        ok: res.ok,
+        message: `已巡检 ${res.scannedCourses} 门在修课程，发现 ${snapshot.items.length} 条未交作业/待考 DDL`,
+        snapshot,
+      };
+    },
+
+    getCourseLedgerSummary(): CourseAttendanceSummary[] {
+      if (!deps.attendanceLedger) {
+        return [];
+      }
+      return deps.attendanceLedger.getCourseSummaries();
+    },
+
+    async exportEncryptedBackup(req: BackupExportRequest): Promise<BackupExportResult> {
+      try {
+        const envelope = exportEncryptedDataDirBackup({
+          passphrase: req.passphrase,
+          appVersion: deps.version,
+        });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const fileName = `chaoxing-backup-${stamp}.cxbackup.json`;
+        let gistResult: BackupExportResult['gist'];
+        if (req.githubToken) {
+          gistResult = await syncEncryptedBackupToPrivateGist({
+            envelope,
+            githubToken: req.githubToken,
+            gistId: req.gistId,
+            fetchImpl: deps.gistFetchImpl,
+          });
+        }
+        return {
+          ok: true,
+          message: gistResult
+            ? `已打包 ${envelope.fileNames.length} 个加密文件（${gistResult.message}）`
+            : `已生成 AES-256-GCM 加密快照（共 ${envelope.fileNames.length} 个数据文件）`,
+          fileName,
+          envelope,
+          ...(gistResult ? { gist: gistResult } : {}),
+        };
+      } catch (err: any) {
+        return {
+          ok: false,
+          message: `导出加密快照失败：${err?.message || err}`,
+        };
+      }
+    },
+
+    async importEncryptedBackup(req: BackupImportRequest): Promise<BackupImportResult> {
+      try {
+        const res = importEncryptedDataDirBackup({
+          envelope: req.envelope,
+          passphrase: req.passphrase,
+        });
+        if (deps.onBackupRestored) {
+          await deps.onBackupRestored(res.restoredFiles);
+        }
+        return {
+          ok: true,
+          message: `已成功解密并恢复 ${res.restoredFiles.length} 个数据文件（${res.restoredFiles.join(', ')}），建议重启服务或刷新页面以完全加载账号配置`,
+          restoredFiles: res.restoredFiles,
+          exportedAt: res.exportedAt,
+        };
+      } catch (err: any) {
+        return {
+          ok: false,
+          message: String(err?.message || '解密或恢复失败'),
+        };
+      }
     },
   };
 }

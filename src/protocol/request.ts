@@ -615,11 +615,26 @@ function sendSingleRequest(
  * 3. 自动解压 gzip / deflate / br 响应，强制响应体大小上限与总超时截止
  * 4. 发往 mobilelearn.chaoxing.com 的请求自动域前置到 data-xxt.aichaoxing.com，带熔断冷却与非幂等 POST 防重投保护
  */
+export type RequestMockHandler = (
+  url: string,
+  options: RequestOptions,
+  payload?: any
+) => Promise<ResponseType> | ResponseType;
+
+let requestMockHandler: RequestMockHandler | null = null;
+
+export function setRequestMockHandler(handler: RequestMockHandler | null): void {
+  requestMockHandler = handler;
+}
+
 const request = async (
   url: string,
   options: RequestOptions = {},
   payload?: any
 ): Promise<ResponseType> => {
+  if (requestMockHandler) {
+    return await requestMockHandler(url, options, payload);
+  }
   const method = String(options.method || 'GET').toUpperCase();
   const timeout = options.timeout ?? 15000;
   const responseType = options.responseType || 'text';

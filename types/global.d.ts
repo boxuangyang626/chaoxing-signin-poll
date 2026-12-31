@@ -84,6 +84,20 @@ interface MultiAccountConfig {
   staggerMaxSec?: number;
 }
 
+interface AiConfig {
+  geminiApiKey?: string;
+  geminiModel?: string;
+}
+
+interface HomeworkRadarConfig {
+  enabled?: boolean;
+  intervalHours?: number;
+}
+
+interface ImWatcherConfig {
+  enabled?: boolean;
+}
+
 interface cqServerConfig {
   cq_enabled: boolean;
   target_type: string;
@@ -116,12 +130,16 @@ interface User {
   notifications?: NotificationConfig;
   schedule?: ScheduleConfig;
   multiAccount?: MultiAccountConfig;
+  ai?: AiConfig;
+  homeworkRadar?: HomeworkRadarConfig;
+  imWatcher?: ImWatcherConfig;
   cqserver?: cqServerConfig;
 }
 
 interface CourseType {
   courseId: string;
   classId: string;
+  cpi?: string;
   courseName?: string;
   teacherName?: string;
   ended?: boolean;

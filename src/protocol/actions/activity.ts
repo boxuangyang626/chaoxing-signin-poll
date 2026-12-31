@@ -23,9 +23,34 @@ const PRIMARY_ATTEND_STATUS_PATTERN = /"primaryAttend"\s*:\s*\{[^{}]*?"status"\s
 const SIGN_STATUS_PATTERN = /signstatus\s*=\s*(\d+)/;
 const WEIXIN_SIGN_CODE_PATTERN = /id="signCode"\s+value="([^"]+)"/;
 
+export interface ClassroomActivity {
+  activeId: string;
+  activeType: number;
+  typeLabel: string;
+  name: string;
+  courseId: string;
+  classId: string;
+  courseName?: string;
+  startTime?: number;
+}
+
+const CLASSROOM_ACTIVITY_TYPE_LABELS: Record<number, string> = {
+  4: '抢答',
+  11: '选人',
+  14: '问卷/投票',
+  23: '评分',
+  27: '在线互动',
+  42: '随堂测验',
+  43: '投票',
+};
+
+export function getClassroomActivityTypeLabel(activeType: number): string {
+  return CLASSROOM_ACTIVITY_TYPE_LABELS[activeType] || `随堂互动(type=${activeType})`;
+}
+
 export type CourseActivitiesResult =
-  | { status: 'ok'; activities: Activity[] }
-  | { status: 'empty'; activities: [] }
+  | { status: 'ok'; activities: Activity[]; classroomActivities?: ClassroomActivity[] }
+  | { status: 'empty'; activities: []; classroomActivities?: ClassroomActivity[] }
   | { status: 'rate_limited'; activities: [] }
   | { status: 'auth_failed'; activities: [] };
 
@@ -105,18 +130,39 @@ export const getCourseActivities = async (
   const activeList: any[] = Array.isArray(data.data.activeList) ? data.data.activeList : [];
   const now = Date.now();
   const matched: Activity[] = [];
+  const classroomActivities: ClassroomActivity[] = [];
 
   for (const item of activeList) {
     if (!item || Number(item.status) !== 1) continue;
-    // 仅匹配签到类活动（activeType === 2），避免把随堂测验/投票/抢答误判为普通签到
-    if (item.activeType !== undefined && item.activeType !== null && Number(item.activeType) !== 2) continue;
-    if (item.otherId === undefined || item.otherId === null || String(item.otherId).trim() === '') continue;
-    const otherId = Number(item.otherId);
-    if (Number.isNaN(otherId) || otherId < 0 || otherId > 5) continue;
     // 活动开始超过两小时则忽略
     if (item.startTime && (now - Number(item.startTime)) / 1000 >= 7200) continue;
 
-    const activeId = String(item.id);
+    const activeId = String(item.id || '').trim();
+    if (!activeId) continue;
+
+    const hasExplicitType = item.activeType !== undefined && item.activeType !== null;
+    const activeType = hasExplicitType ? Number(item.activeType) : 2;
+
+    // 非签到类随堂活动（随堂测验/抢答/投票/选人等）：单独捕获用于强提醒，绝不走自动签到提交
+    if (hasExplicitType && activeType !== 2) {
+      if (!skipSet?.has(activeId)) {
+        classroomActivities.push({
+          activeId,
+          activeType,
+          typeLabel: getClassroomActivityTypeLabel(activeType),
+          name: String(item.nameOne || item.name || getClassroomActivityTypeLabel(activeType)).trim(),
+          courseId: course.courseId,
+          classId: course.classId,
+          courseName: course.courseName,
+          startTime: item.startTime ? Number(item.startTime) : undefined,
+        });
+      }
+      continue;
+    }
+
+    if (item.otherId === undefined || item.otherId === null || String(item.otherId).trim() === '') continue;
+    const otherId = Number(item.otherId);
+    if (Number.isNaN(otherId) || otherId < 0 || otherId > 5) continue;
     if (skipSet?.has(activeId)) continue;
 
     console.log(`检测到活动：${item.nameOne}`);
@@ -130,9 +176,17 @@ export const getCourseActivities = async (
   }
 
   if (matched.length === 0) {
-    return { status: 'empty', activities: [] };
+    return {
+      status: 'empty',
+      activities: [],
+      ...(classroomActivities.length > 0 ? { classroomActivities } : {}),
+    };
   }
-  return { status: 'ok', activities: matched };
+  return {
+    status: 'ok',
+    activities: matched,
+    ...(classroomActivities.length > 0 ? { classroomActivities } : {}),
+  };
 };
 
 /**

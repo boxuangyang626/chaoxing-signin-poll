@@ -243,6 +243,7 @@ export function parseBackClazzDataPayload(
     if (seen.has(key)) continue;
     seen.add(key);
 
+    const cpi = String(ch.cpi ?? content.cpi ?? courseData?.cpi ?? '').trim() || undefined;
     const courseName = String(courseData?.name || content.name || '').trim() || undefined;
     const teacherRaw =
       courseData?.teacherfactor ??
@@ -255,6 +256,7 @@ export function parseBackClazzDataPayload(
     allCourses.push({
       courseId,
       classId,
+      ...(cpi ? { cpi } : {}),
       ...(courseName ? { courseName } : {}),
       ...(teacherName ? { teacherName } : {}),
       ...(ended ? { ended: true } : {}),

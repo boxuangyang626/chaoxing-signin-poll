@@ -735,17 +735,80 @@ function isExemptFromAntiFirstPlace(signKind: SignKind): boolean {
   );
 }
 
+export const URGENT_REMAINING_THRESHOLD_SEC = 25;
+
 /**
- * 计算防首签（反抢第一）拟真延迟毫秒数：
+ * 从 pptInfo / signDetail 提取活动剩余有效秒数（支持 timeLong / endtime / endTime / overTime / remainingTime）
+ */
+export function extractRemainingActivitySeconds(
+  pptInfo: Record<string, any> | null | undefined,
+  nowMs = Date.now()
+): number | null {
+  if (!pptInfo || typeof pptInfo !== 'object') return null;
+
+  // 1. 优先检查明确的绝对结束时间戳（endtime / endTime / overTime）
+  for (const field of ['endtime', 'endTime', 'overTime']) {
+    const raw = pptInfo[field];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 1e9) {
+      const endMs = num < 1e12 ? num * 1000 : num;
+      return Math.max(0, Math.round((endMs - nowMs) / 1000));
+    }
+  }
+
+  // 2. 明确剩余时长字段（remainingTime / remainTime）
+  for (const field of ['remainingTime', 'remainTime']) {
+    const raw = pptInfo[field];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) continue;
+    const seconds = num > 10000 ? num / 1000 : num;
+    if (seconds > 0 && seconds <= 24 * 3600) {
+      return Math.round(seconds);
+    }
+  }
+
+  // 3. 仅有活动总时长 timeLong 时，必须结合 startTime/starttime 计算真实剩余秒数；
+  // 缺少 startTime 时无法判断已过去多久，返回 null 避免把总时长误当剩余时间
+  const rawTimeLong = pptInfo.timeLong;
+  if (rawTimeLong !== undefined && rawTimeLong !== null && rawTimeLong !== '') {
+    const timeLongNum = Number(rawTimeLong);
+    if (Number.isFinite(timeLongNum) && timeLongNum > 0) {
+      const durationMs = timeLongNum > 10000 ? timeLongNum : timeLongNum * 1000;
+      const rawStart = pptInfo.startTime ?? pptInfo.starttime ?? pptInfo.start_time;
+      if (rawStart !== undefined && rawStart !== null && rawStart !== '') {
+        const startNum = Number(rawStart);
+        if (Number.isFinite(startNum) && startNum > 1e9) {
+          const startMs = startNum < 1e12 ? startNum * 1000 : startNum;
+          return Math.max(0, Math.round((startMs + durationMs - nowMs) / 1000));
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface SmartAntiFirstPlaceOptions {
+  remainingSeconds?: number | null;
+}
+
+/**
+ * 计算智能防首签（反抢第一）拟真延迟毫秒数：
  * - 二维码（qr）与手势（gesture）签到强制返回 0，避免限时动态码超时
  * - 未配置或未启用时返回 0
+ * - 结合活动剩余有效时间动态调节：
+ *   - 剩余 < 25 秒时自动跳过延迟（返回 0）立即抢签防超时
+ *   - 剩余充裕时自动将上限夹紧在安全中游区间 min(maxSeconds, remaining - 15, remaining * 0.45)
  * - 支持课程级 courseOverrides 覆盖全局 enabled / minSeconds / maxSeconds
  */
 export function computeAntiFirstPlaceDelayMs(
   courseId: string | number | undefined | null,
   signKind: SignKind,
   config?: AntiFirstPlaceConfig | null,
-  rng: () => number = Math.random
+  rng: () => number = Math.random,
+  options?: SmartAntiFirstPlaceOptions
 ): number {
   if (isExemptFromAntiFirstPlace(signKind)) {
     return 0;
@@ -762,6 +825,16 @@ export function computeAntiFirstPlaceDelayMs(
     return 0;
   }
 
+  const remainingSec = options?.remainingSeconds;
+  if (
+    remainingSec !== undefined &&
+    remainingSec !== null &&
+    Number.isFinite(remainingSec) &&
+    remainingSec < URGENT_REMAINING_THRESHOLD_SEC
+  ) {
+    return 0;
+  }
+
   const rawMin = override?.minSeconds !== undefined ? override.minSeconds : config.minSeconds;
   const rawMax = override?.maxSeconds !== undefined ? override.maxSeconds : config.maxSeconds;
 
@@ -771,8 +844,15 @@ export function computeAntiFirstPlaceDelayMs(
     return 0;
   }
 
-  const clampedMin = Math.max(0, minSec);
-  const clampedMax = Math.max(clampedMin, maxSec);
+  let clampedMin = Math.max(0, minSec);
+  let clampedMax = Math.max(clampedMin, maxSec);
+
+  if (remainingSec !== undefined && remainingSec !== null && Number.isFinite(remainingSec)) {
+    const safeMidCap = Math.max(0, Math.min(remainingSec - 15, remainingSec * 0.45));
+    clampedMax = Math.min(clampedMax, safeMidCap);
+    clampedMin = Math.min(clampedMin, clampedMax);
+  }
+
   if (clampedMax <= 0) {
     return 0;
   }

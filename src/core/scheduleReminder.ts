@@ -63,6 +63,10 @@ export class ScheduleReminderManager {
     this.state = this.loadState();
   }
 
+  public reload(): void {
+    this.state = this.loadState();
+  }
+
   private loadState(): PersistedReminderState {
     const empty: PersistedReminderState = {
       version: 1,

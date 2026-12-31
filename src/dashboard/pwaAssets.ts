@@ -173,10 +173,10 @@ export function getAppleTouchIconPng(): Buffer {
   return cachedAppleTouchIconPng;
 }
 
-export function buildServiceWorkerJs(version = 'v6.2.0'): string {
-  const safeVersion = String(version || 'v6.2.0').replace(/[^A-Za-z0-9._-]/g, '');
+export function buildServiceWorkerJs(version = 'v7.0.0'): string {
+  const safeVersion = String(version || 'v7.0.0').replace(/[^A-Za-z0-9._-]/g, '');
   return [
-    `const CACHE_NAME = 'chaoxing-pwa-${safeVersion || 'v6.2.0'}';`,
+    `const CACHE_NAME = 'chaoxing-pwa-${safeVersion || 'v7.0.0'}';`,
     'const PRECACHE_URLS = [\'/manifest.json\', \'/apple-touch-icon.png\'];',
     '',
     'self.addEventListener(\'install\', (event) => {',

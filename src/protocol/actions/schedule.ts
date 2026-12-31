@@ -308,7 +308,7 @@ export function isTimeInWindow(
   return false;
 }
 
-function normalizeWeeksField(weeks?: unknown): string | number[] | undefined {
+export function normalizeWeeksField(weeks?: unknown): string | number[] | undefined {
   if (weeks === undefined || weeks === null) return undefined;
   if (Array.isArray(weeks)) {
     const nums = Array.from(
