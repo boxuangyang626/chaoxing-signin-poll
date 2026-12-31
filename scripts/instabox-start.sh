@@ -158,9 +158,22 @@ warn_if_no_storage() {
     echo ""
     echo "[WARN] 未检测到账号配置文件: $STORAGE_FILE"
     echo "       首次使用请任选以下方式之一完成登录："
-    echo "       1) 前台交互登录一次：bash scripts/instabox-start.sh fg（登录成功后按 Ctrl+C 再用 start 后台启动）"
-    echo "       2) 上传本地已登录的 storage.json 到：$STORAGE_FILE"
+    echo "       1) 启动后直接在手机 PWA「设置 -> 超星账号登录」页面完成登录（推荐，零终端操作）"
+    echo "       2) 前台交互登录一次：bash scripts/instabox-start.sh fg（登录成功后按 Ctrl+C 再用 start 后台启动）"
+    echo "       3) 上传本地已登录的 storage.json 到：$STORAGE_FILE"
     echo ""
+  fi
+}
+
+rotate_log_if_needed() {
+  local max_bytes="${INSTABOX_LOG_MAX_BYTES:-5242880}"
+  if [[ -f "$LOG_FILE" ]]; then
+    local size=0
+    size="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+    if [[ "$size" =~ ^[0-9]+$ ]] && [[ "$size" -ge "$max_bytes" ]]; then
+      mv -f "$LOG_FILE" "${LOG_FILE}.1"
+      echo "[INFO] 检测到日志文件超过 $((max_bytes / 1024 / 1024))MB，已自动轮转归档为: ${LOG_FILE}.1"
+    fi
   fi
 }
 
@@ -225,6 +238,7 @@ cmd_start() {
   rm -f "$PID_FILE"
   ensure_bundle
   warn_if_no_storage
+  rotate_log_if_needed
 
   echo "[INFO] 正在后台启动超星云端服务 (端口: ${DASHBOARD_HOST}:${DASHBOARD_PORT})..."
   (

@@ -86,6 +86,8 @@ jobs:
 
       - name: Assemble Track 1 (Zero node_modules Portable Bundle)
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $portableDir = Join-Path $env:RUNNER_TEMP "release-portable"
           if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
@@ -113,7 +115,7 @@ jobs:
           $startBat = @'
           @echo off
           chcp 65001 >nul
-          title 超星学习通定时轮询自动签到 v6.0
+          title 超星学习通定时轮询自动签到 __VERSION__
           cd /d "%~dp0"
           where node >nul 2>nul
           if errorlevel 1 (
@@ -126,7 +128,7 @@ jobs:
           echo.
           echo 程序已退出，按任意键关闭窗口...
           pause >nul
-          '@
+          '@.Replace('__VERSION__', $env:RELEASE_TAG)
           [System.IO.File]::WriteAllText((Join-Path $portableDir "启动自动签到.bat"), (($startBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
           $mailBat = @'
@@ -146,7 +148,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $portableDir "测试邮件推送.bat"), (($mailBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
           @'
-          超星学习通定时轮询自动签到 v6.0 · 超轻单文件便携版
+          超星学习通定时轮询自动签到 __VERSION__ · 超轻单文件便携版
           ================================================
 
           【特点】
@@ -158,10 +160,12 @@ jobs:
           2. 双击「启动自动签到.bat」，按提示登录并配置位置预设、QQ 邮箱或免费 iPhone Bark 推送。
           3. 启动后终端会打印仅限本机访问的 Apple HIG 健康度看板链接（http://127.0.0.1:5058/?token=...）。
           4. 如需同学 4G/5G 手机扫码/拍照代签，安装 cpolar 或 cloudflared 即可自动热备切换。
-          '@ | Set-Content -Path (Join-Path $portableDir "使用说明.txt") -Encoding UTF8
+          '@.Replace('__VERSION__', $env:RELEASE_TAG) | Set-Content -Path (Join-Path $portableDir "使用说明.txt") -Encoding UTF8
 
       - name: Assemble Track 2 (Zero-Dependency Windows x64 Standalone Bundle)
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $standaloneDir = Join-Path $env:RUNNER_TEMP "release-standalone"
           if (Test-Path $standaloneDir) { Remove-Item $standaloneDir -Recurse -Force }
@@ -189,7 +193,7 @@ jobs:
           $standaloneStartBat = @'
           @echo off
           chcp 65001 >nul
-          title 超星学习通定时轮询自动签到 v6.0（免装 Node 独立版）
+          title 超星学习通定时轮询自动签到 __VERSION__（免装 Node 独立版）
           cd /d "%~dp0"
           if not exist "runtime\node.exe" (
             echo [错误] 缺少内置运行环境 runtime\node.exe，请完整解压整个压缩包后再运行。
@@ -201,7 +205,7 @@ jobs:
           echo.
           echo 程序已退出，按任意键关闭窗口...
           pause >nul
-          '@
+          '@.Replace('__VERSION__', $env:RELEASE_TAG)
           [System.IO.File]::WriteAllText((Join-Path $standaloneDir "一键启动(免装Node).bat"), (($standaloneStartBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
           $standaloneMailBat = @'
@@ -215,7 +219,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $standaloneDir "测试邮件推送(免装Node).bat"), (($standaloneMailBat -replace "`r?`n", "`r`n") + "`r`n"), $utf8NoBom)
 
           @'
-          超星学习通定时轮询自动签到 v6.0 · Windows 独立免安装版
+          超星学习通定时轮询自动签到 __VERSION__ · Windows 独立免安装版
           ======================================================
 
           【真·零环境依赖】
@@ -226,7 +230,7 @@ jobs:
           1. 日常挂机前请关闭海外代理/节点（直连国内网络）。
           2. 双击「一键启动(免装Node).bat」按提示完成首次登录和配置。
           3. 后续运行直接回车复用缓存，浏览器可打开终端显示的 127.0.0.1 健康度看板管理全部配置。
-          '@ | Set-Content -Path (Join-Path $standaloneDir "使用说明.txt") -Encoding UTF8
+          '@.Replace('__VERSION__', $env:RELEASE_TAG) | Set-Content -Path (Join-Path $standaloneDir "使用说明.txt") -Encoding UTF8
 
       - name: Pack & Smoke-Test Both Bundles in Clean Directories
         shell: pwsh

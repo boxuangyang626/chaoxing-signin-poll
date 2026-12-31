@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import http, { IncomingMessage, Server, ServerResponse } from 'http';
 import { AddressInfo, Socket } from 'net';
+import { NextScheduledWindowInfo } from '../core/scheduler';
 import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
 import { maskSecret, maskUrlToken } from '../utils/redact';
 import { buildManifestJson, buildServiceWorkerJs, getAppleTouchIconPng } from './pwaAssets';
@@ -65,7 +66,9 @@ export interface DashboardOverview {
   startedAt?: string;
   uptimeSec?: number;
   schedulerMode: SchedulerMode;
+  strictIdle?: boolean;
   hotCourseName?: string | null;
+  nextWindow?: NextScheduledWindowInfo | null;
   nextPollAt: number | null;
   pollIntervalSec?: number;
   keepaliveUntil?: number | null;
@@ -229,6 +232,34 @@ export interface KeepaliveTriggerResult {
   message: string;
 }
 
+export interface AccountLoginRequest {
+  phone: string;
+  password: string;
+  alias?: string;
+}
+
+export interface AccountLoginResult {
+  ok: boolean;
+  message: string;
+  account?: DashboardAccountHealth;
+  coursesCount?: number;
+}
+
+export interface IcsImportRequest {
+  icsContent: string;
+  termStartDate?: string;
+}
+
+export interface IcsImportResult {
+  ok: boolean;
+  message: string;
+  windows: DashboardScheduleWindow[];
+  inferredTermStartDate?: string;
+  totalEvents: number;
+  matchedCourseCount: number;
+  warnings: string[];
+}
+
 export interface DashboardDataProvider {
   getOverview(): DashboardOverview | Promise<DashboardOverview>;
   getAttendanceRecords(): AttendanceRecordItem[] | Promise<AttendanceRecordItem[]>;
@@ -244,6 +275,8 @@ export interface DashboardDataProvider {
   getActiveHelperTasks?(): ActiveHelperTaskItem[];
   executeManualSign?(req: ManualSignRequest): Promise<ManualSignResult>;
   selectPresetAddress?(index: number): Promise<{ ok: boolean; message: string; presetAddress?: AddressItem[] }>;
+  loginAccount?(req: AccountLoginRequest): Promise<AccountLoginResult>;
+  importIcsSchedule?(req: IcsImportRequest): Promise<IcsImportResult>;
 }
 
 export interface LocalDashboardServerOptions {
@@ -268,7 +301,14 @@ export const DEFAULT_DASHBOARD_PORT = 5058;
 const DEFAULT_MAX_SSE_CLIENTS = 20;
 const DEFAULT_SSE_HEARTBEAT_MS = 25000;
 const DEFAULT_MAX_BODY_BYTES = 128 * 1024;
+const MAX_ICS_BODY_BYTES = 512 * 1024;
 const DEFAULT_BODY_TIMEOUT_MS = 10000;
+const ALLOWED_DASHBOARD_TABS = new Set(['overview', 'quick', 'records', 'schedule', 'config']);
+
+export function sanitizeDashboardTab(raw?: string | null): string | null {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  return ALLOWED_DASHBOARD_TABS.has(cleaned) ? cleaned : null;
+}
 const AUTH_FAIL_WINDOW_MS = 60 * 1000;
 const AUTH_FAIL_MAX_ATTEMPTS = 15;
 const AUTH_FAIL_BAN_MS = 5 * 60 * 1000;
@@ -1087,13 +1127,16 @@ export class LocalDashboardServer {
     nonce: string,
     clientIp: string
   ): Promise<void> {
+    const safeTab = sanitizeDashboardTab(urlObj.searchParams.get('tab'));
+
     if (urlObj.searchParams.has('token')) {
       const tokenParam = urlObj.searchParams.get('token');
       if (timingSafeTokenEqual(tokenParam, this.bootToken)) {
         this.clearAuthFailure(clientIp);
+        const redirectTarget = safeTab ? `/?tab=${encodeURIComponent(safeTab)}` : '/';
         res.writeHead(302, {
           ...buildSecurityHeaders(nonce),
-          'Location': '/',
+          'Location': redirectTarget,
           'Set-Cookie': this.buildSessionCookieHeader(req),
         });
         res.end();
@@ -1112,7 +1155,11 @@ export class LocalDashboardServer {
       this.writeHtml(
         res,
         401,
-        renderUnauthorizedHtml({ nonce, reason: '启动令牌无效或已过期，请重新从终端复制最新本机链接打开。' }),
+        renderUnauthorizedHtml({
+          nonce,
+          reason: '启动令牌无效或已过期，请重新从终端复制最新本机链接打开。',
+          tab: safeTab || undefined,
+        }),
         nonce
       );
       return;
@@ -1122,14 +1169,14 @@ export class LocalDashboardServer {
       this.writeHtml(
         res,
         401,
-        renderUnauthorizedHtml({ nonce }),
+        renderUnauthorizedHtml({ nonce, tab: safeTab || undefined }),
         nonce
       );
       return;
     }
     this.clearAuthFailure(clientIp);
 
-    let version = 'v6.0';
+    let version = 'v6.2.0';
     try {
       const ov = await this.provider.getOverview();
       if (ov && ov.version) {
@@ -1392,6 +1439,62 @@ export class LocalDashboardServer {
       return;
     }
 
+    if (pathname === '/api/account/login' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      const phone = String(body.phone || '').trim();
+      const password = String(body.password || '');
+      const alias = typeof body.alias === 'string' ? body.alias.trim() : undefined;
+      if (!phone || !password) {
+        this.writeJson(
+          res,
+          400,
+          { ok: false, message: '手机号和密码均不能为空' },
+          nonce
+        );
+        return;
+      }
+      if (!this.provider.loginAccount) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用看板内登录刷新能力' }, nonce);
+        return;
+      }
+      const result = await this.provider.loginAccount({
+        phone,
+        password,
+        ...(alias ? { alias } : {}),
+      });
+      if (result.ok) {
+        this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+        this.publishEvent('overview', { updatedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/schedule/import-ics' && method === 'POST') {
+      const body = await readJsonBody(
+        req,
+        Math.max(this.maxBodyBytes, MAX_ICS_BODY_BYTES),
+        this.bodyTimeoutMs
+      );
+      const icsContent = typeof body.icsContent === 'string' ? body.icsContent : '';
+      const termStartDate =
+        typeof body.termStartDate === 'string' ? body.termStartDate.trim() : undefined;
+      if (!icsContent.trim()) {
+        this.writeJson(res, 400, { ok: false, message: '请提供有效的 .ics 日历内容' }, nonce);
+        return;
+      }
+      if (!this.provider.importIcsSchedule) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用 .ics 课表导入能力' }, nonce);
+        return;
+      }
+      const result = await this.provider.importIcsSchedule({
+        icsContent,
+        ...(termStartDate ? { termStartDate } : {}),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
     if (
       pathname === '/api/overview' ||
       pathname === '/api/records' ||
@@ -1405,7 +1508,10 @@ export class LocalDashboardServer {
       pathname === '/api/scan-now' ||
       pathname === '/api/active-tasks' ||
       pathname === '/api/manual-sign' ||
-      pathname === '/api/preset/select'
+      pathname === '/api/preset/select' ||
+      pathname === '/api/schedule-reminder/snooze' ||
+      pathname === '/api/account/login' ||
+      pathname === '/api/schedule/import-ics'
     ) {
       this.writeJson(res, 405, { ok: false, error: 'method_not_allowed', message: '请求方法不受支持' }, nonce);
       return;

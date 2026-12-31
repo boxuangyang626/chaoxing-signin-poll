@@ -60,15 +60,34 @@ export const getCourseActivities = async (
     rawBody.slice(0, 512)
   );
   const lowerBody = rawBody.toLowerCase();
-  if (
+  const locationHeader = String(
+    (result.headers as Record<string, string | string[] | undefined>)?.location || ''
+  ).toLowerCase();
+  const isLoginRedirect =
     result.statusCode === 302 ||
     result.statusCode === 401 ||
-    result.statusCode === 403 ||
-    lowerBody.includes('<html') ||
-    lowerBody.includes('<!doctype') ||
-    lowerBody.includes('passport2.chaoxing.com')
-  ) {
+    locationHeader.includes('passport2.chaoxing.com') ||
+    locationHeader.includes('/login') ||
+    locationHeader.includes('mlogin');
+  const isHtmlResponse = lowerBody.includes('<html') || lowerBody.includes('<!doctype');
+  const hasLoginMarker =
+    lowerBody.includes('passport2.chaoxing.com') ||
+    lowerBody.includes('fanyalogin') ||
+    lowerBody.includes('mlogin') ||
+    lowerBody.includes('loginform') ||
+    rawBody.includes('用户登录') ||
+    rawBody.includes('请先登录') ||
+    rawBody.includes('请登录');
+
+  if (isLoginRedirect || (isHtmlResponse && hasLoginMarker)) {
     return { status: 'auth_failed', activities: [] };
+  }
+
+  if (result.statusCode === 403 || isHtmlResponse) {
+    console.log(
+      `[限流/风控] 课程 ${course.courseId} 返回 HTTP ${result.statusCode || 200} 拦截响应，已按限流退避（未误判为登录过期）`
+    );
+    return { status: 'rate_limited', activities: [] };
   }
 
   let data: any;
@@ -290,7 +309,10 @@ export const checkQRCodeExpired = async (
       userKey: accountKey,
     });
     const json = JSON.parse(res.data);
-    return Number(json?.isOver) === 1 || String(json?.signCode || '') !== String(code);
+    if (json?.isOver === undefined && !json?.signCode) {
+      return null;
+    }
+    return Number(json?.isOver) === 1 || (Boolean(json?.signCode) && String(json.signCode) !== String(code));
   } catch {
     return null;
   }

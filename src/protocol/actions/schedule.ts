@@ -308,6 +308,31 @@ export function isTimeInWindow(
   return false;
 }
 
+function normalizeWeeksField(weeks?: unknown): string | number[] | undefined {
+  if (weeks === undefined || weeks === null) return undefined;
+  if (Array.isArray(weeks)) {
+    const nums = Array.from(
+      new Set(
+        weeks
+          .map((item) => Math.trunc(Number(item)))
+          .filter((n) => Number.isFinite(n) && n >= 1 && n <= 52)
+      )
+    ).sort((a, b) => a - b);
+    return nums.length > 0 ? nums : undefined;
+  }
+  const str = String(weeks).trim();
+  if (!str) return undefined;
+  return parseWeeksSpec(str) ? str : undefined;
+}
+
+function getWeeksDedupeKey(weeks?: string | number[]): string {
+  const parsed = parseWeeksSpec(weeks);
+  if (!parsed) return '';
+  return Array.from(parsed)
+    .sort((a, b) => a - b)
+    .join(',');
+}
+
 function normalizeWindow(
   input: Partial<CourseTimeWindow>,
   fallbackSource: CourseTimeWindowSource = 'manual'
@@ -332,6 +357,7 @@ function normalizeWindow(
       : fallbackSource;
 
   const courseName = input.courseName ? String(input.courseName).trim() : undefined;
+  const weeks = normalizeWeeksField(input.weeks);
   const hits =
     typeof input.hits === 'number' && Number.isFinite(input.hits) && input.hits > 0
       ? Math.trunc(input.hits)
@@ -347,6 +373,7 @@ function normalizeWindow(
     weekday,
     startMinute,
     endMinute,
+    ...(weeks !== undefined ? { weeks } : {}),
     source,
     ...(hits !== undefined ? { hits } : {}),
     updatedAt,
@@ -551,7 +578,8 @@ function collectRawLessonItems(
 function deduplicateWindows(windows: CourseTimeWindow[]): CourseTimeWindow[] {
   const map = new Map<string, CourseTimeWindow>();
   for (const win of windows) {
-    const key = `${win.source}|${win.courseId}|${win.weekday}|${win.startMinute}|${win.endMinute}`;
+    const weeksKey = getWeeksDedupeKey(win.weeks);
+    const key = `${win.source}|${win.courseId}|${win.weekday}|${win.startMinute}|${win.endMinute}|${weeksKey}`;
     const existing = map.get(key);
     if (!existing) {
       map.set(key, { ...win });
@@ -559,6 +587,7 @@ function deduplicateWindows(windows: CourseTimeWindow[]): CourseTimeWindow[] {
       map.set(key, {
         ...existing,
         courseName: win.courseName || existing.courseName,
+        ...(win.weeks !== undefined ? { weeks: win.weeks } : {}),
         hits:
           existing.hits !== undefined || win.hits !== undefined
             ? Math.max(existing.hits || 0, win.hits || 0)
@@ -572,7 +601,8 @@ function deduplicateWindows(windows: CourseTimeWindow[]): CourseTimeWindow[] {
       a.weekday - b.weekday ||
       a.startMinute - b.startMinute ||
       a.endMinute - b.endMinute ||
-      a.courseId.localeCompare(b.courseId)
+      a.courseId.localeCompare(b.courseId) ||
+      getWeeksDedupeKey(a.weeks).localeCompare(getWeeksDedupeKey(b.weeks))
   );
 }
 
@@ -618,6 +648,9 @@ export function parseCourseSchedulePayload(payload: unknown): CourseTimeWindow[]
     const range = resolveTimeRangeFromItem(item, slots);
     if (!range) continue;
 
+    const rawWeeks =
+      item.weeks ?? item.weekStr ?? item.weekDesc ?? item.zc ?? item.weekList ?? item.weekRange;
+
     const normalized = normalizeWindow(
       {
         courseId,
@@ -625,6 +658,7 @@ export function parseCourseSchedulePayload(payload: unknown): CourseTimeWindow[]
         weekday,
         startMinute: range.startMinute,
         endMinute: range.endMinute,
+        weeks: rawWeeks,
         source: 'api',
         updatedAt: now,
       },
@@ -871,4 +905,511 @@ export class ScheduleStore {
     this.save();
     return { ...mergedWindow };
   }
+}
+
+// ---------------- 零依赖 RFC 5545 (.ics) 课表导入解析器 ----------------
+
+export interface IcsImportedWindow {
+  days: number[];
+  start: string;
+  end: string;
+  courseId?: string;
+  courseName: string;
+  weeks?: string;
+}
+
+export interface IcsParseResult {
+  windows: IcsImportedWindow[];
+  inferredTermStartDate?: string;
+  totalEvents: number;
+  matchedCourseCount: number;
+  warnings: string[];
+}
+
+const ICS_BYDAY_MAP: Record<string, number> = {
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6,
+  SU: 7,
+};
+
+function unescapeIcsText(raw: string): string {
+  return String(raw || '')
+    .replace(/\\n/gi, ' ')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
+function formatYmdUtc(utcMidnightMs: number): string {
+  const d = new Date(utcMidnightMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatMinuteHHMM(minute: number): string {
+  const c = clampMinute(minute);
+  return `${String(Math.floor(c / 60)).padStart(2, '0')}:${String(c % 60).padStart(2, '0')}`;
+}
+
+/**
+ * 解析 ICS 日期时间为北京时间（UTC+8）的「公历日午夜 UTC 时间戳 + 当日分钟数 + 星期(1..7)」。
+ * 全天日期（YYYYMMDD 无时间部分）返回 null，避免把节假日/考试倒计时误导入课表。
+ */
+function parseIcsDateTimeToBeijing(
+  rawVal: string,
+  paramsRaw = ''
+): { dayUtcMs: number; minuteOfDay: number; weekday: number; instantMs: number } | null {
+  const val = String(rawVal || '').trim();
+  if (!val || /VALUE=DATE\b/i.test(paramsRaw)) return null;
+  const match = val.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})?(Z)?$/i);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6] || 0);
+  const isUtc = Boolean(match[7]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
+    return null;
+  }
+
+  const bjOffsetMs = 8 * 60 * 60 * 1000;
+  let instantMs: number;
+  if (isUtc) {
+    instantMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  } else {
+    // 浮动时间或 TZID=Asia/Shanghai 均直接视作北京时间（UTC+8）
+    instantMs = Date.UTC(year, month - 1, day, hour, minute, second) - bjOffsetMs;
+  }
+
+  const bj = new Date(instantMs + bjOffsetMs);
+  const dayUtcMs = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate());
+  const jsDay = bj.getUTCDay();
+  const weekday = jsDay === 0 ? 7 : jsDay;
+  const minuteOfDay = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  return { dayUtcMs, minuteOfDay, weekday, instantMs };
+}
+
+function parseIcsUntilMs(rawUntil: string): number | null {
+  const trimmed = String(rawUntil || '').trim();
+  const dt = parseIcsDateTimeToBeijing(trimmed);
+  if (dt) return dt.instantMs;
+  const dateOnly = trimmed.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (dateOnly) {
+    const bjOffsetMs = 8 * 60 * 60 * 1000;
+    return (
+      Date.UTC(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]), 23, 59, 59) -
+      bjOffsetMs
+    );
+  }
+  return null;
+}
+
+/**
+ * 将排序后的周次数字压缩为人类可读且与 parseWeeksSpec 100% 互通的格式：
+ * - [1..16] -> "1-16"
+ * - [1,3,5,...,15] -> "1-15单"
+ * - [2,4,6,...,16] -> "2-16双"
+ * - [1,3,5,6,7,8] -> "1,3,5-8"
+ */
+export function formatWeeksCompact(weekNumbers: number[]): string {
+  const sorted = Array.from(
+    new Set(
+      weekNumbers
+        .map((n) => Math.trunc(Number(n)))
+        .filter((n) => Number.isFinite(n) && n >= 1 && n <= 52)
+    )
+  ).sort((a, b) => a - b);
+
+  if (sorted.length === 0) return '';
+  if (sorted.length === 1) return String(sorted[0]);
+
+  if (sorted.length >= 3) {
+    let allStep2 = true;
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] - sorted[i - 1] !== 2) {
+        allStep2 = false;
+        break;
+      }
+    }
+    if (allStep2) {
+      const suffix = sorted[0] % 2 === 1 ? '单' : '双';
+      return `${sorted[0]}-${sorted[sorted.length - 1]}${suffix}`;
+    }
+  }
+
+  const ranges: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i];
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      ranges.push(start === prev ? String(start) : `${start}-${prev}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  ranges.push(start === prev ? String(start) : `${start}-${prev}`);
+  return ranges.join(',');
+}
+
+function normalizeTitleForCourseMatch(raw: string): string {
+  return String(raw || '')
+    .split(/[@＠]/)[0]
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, '')
+    .toLowerCase()
+    .replace(/[\s\-—_·.,，。:：/\\]+/g, '');
+}
+
+function fuzzyMatchCourse(
+  summary: string,
+  courses: Array<{ courseId: string; courseName?: string }>
+): { courseId: string; courseName?: string } | null {
+  if (!courses || courses.length === 0) return null;
+  const target = normalizeTitleForCourseMatch(summary);
+  if (!target) return null;
+
+  for (const c of courses) {
+    const norm = normalizeTitleForCourseMatch(c.courseName || '');
+    if (norm && norm === target) return c;
+  }
+
+  let best: { courseId: string; courseName?: string } | null = null;
+  let bestScore = 0;
+  for (const c of courses) {
+    const norm = normalizeTitleForCourseMatch(c.courseName || '');
+    if (!norm) continue;
+    let score = 0;
+    if (norm.includes(target) || target.includes(norm)) {
+      score = Math.min(norm.length, target.length) * 10;
+    } else {
+      let common = 0;
+      for (const ch of target) {
+        if (norm.includes(ch)) common += 1;
+      }
+      if (common >= 2 && common / Math.max(target.length, 1) >= 0.6) {
+        score = common;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  return best;
+}
+
+/**
+ * 零依赖解析 WakeUp / 高校教务导出的 .ics（RFC 5545）日历文件，
+ * 支持折行、TZID/UTC 时区、RRULE(FREQ=WEEKLY/INTERVAL/COUNT/UNTIL/BYDAY)、EXDATE，
+ * 并自动推断开学第一周周一、聚合单双周/分段周次及模糊绑定真实 courseId。
+ */
+export function parseIcsSchedule(
+  icsText: string,
+  options: {
+    termStartDate?: string;
+    availableCourses?: Array<{ courseId: string; courseName?: string }>;
+  } = {}
+): IcsParseResult {
+  const warnings: string[] = [];
+  const raw = String(icsText || '');
+  if (!raw.trim()) {
+    return { windows: [], totalEvents: 0, matchedCourseCount: 0, warnings: ['ICS 内容为空'] };
+  }
+
+  // RFC 5545 行折叠还原
+  const unfoldedLines = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\n[ \t]/g, '')
+    .split('\n');
+
+  interface RawEvent {
+    summary: string;
+    dtStartVal: string;
+    dtStartParams: string;
+    dtEndVal: string;
+    dtEndParams: string;
+    rrule: string;
+    exdates: Array<{ val: string; params: string }>;
+  }
+
+  const events: RawEvent[] = [];
+  let current: RawEvent | null = null;
+
+  for (const line of unfoldedLines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.toUpperCase() === 'BEGIN:VEVENT') {
+      current = {
+        summary: '',
+        dtStartVal: '',
+        dtStartParams: '',
+        dtEndVal: '',
+        dtEndParams: '',
+        rrule: '',
+        exdates: [],
+      };
+      continue;
+    }
+    if (trimmed.toUpperCase() === 'END:VEVENT') {
+      if (current && current.dtStartVal) {
+        events.push(current);
+      }
+      current = null;
+      continue;
+    }
+    if (!current) continue;
+
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const keyAndParams = trimmed.slice(0, colonIdx);
+    const val = trimmed.slice(colonIdx + 1);
+    const semiIdx = keyAndParams.indexOf(';');
+    const propName = (semiIdx >= 0 ? keyAndParams.slice(0, semiIdx) : keyAndParams).toUpperCase();
+    const params = semiIdx >= 0 ? keyAndParams.slice(semiIdx + 1) : '';
+
+    if (propName === 'SUMMARY') {
+      current.summary = unescapeIcsText(val);
+    } else if (propName === 'DTSTART') {
+      current.dtStartVal = val.trim();
+      current.dtStartParams = params;
+    } else if (propName === 'DTEND') {
+      current.dtEndVal = val.trim();
+      current.dtEndParams = params;
+    } else if (propName === 'RRULE') {
+      current.rrule = val.trim();
+    } else if (propName === 'EXDATE') {
+      for (const part of val.split(',')) {
+        const cleaned = part.trim();
+        if (cleaned) current.exdates.push({ val: cleaned, params });
+      }
+    }
+  }
+
+  interface ExpandedOccurrence {
+    summary: string;
+    dayUtcMs: number;
+    weekday: number;
+    startMinute: number;
+    endMinute: number;
+  }
+
+  const occurrences: ExpandedOccurrence[] = [];
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  for (const ev of events) {
+    const startDt = parseIcsDateTimeToBeijing(ev.dtStartVal, ev.dtStartParams);
+    if (!startDt) continue;
+
+    const endDt = ev.dtEndVal ? parseIcsDateTimeToBeijing(ev.dtEndVal, ev.dtEndParams) : null;
+    const startMinute = startDt.minuteOfDay;
+    let endMinute = endDt && endDt.dayUtcMs === startDt.dayUtcMs ? endDt.minuteOfDay : startMinute + 90;
+    if (endMinute <= startMinute) {
+      endMinute = Math.min(1439, startMinute + 90);
+    }
+    const summary = ev.summary || '未命名课程';
+
+    const exdateSet = new Set<number>();
+    for (const ex of ev.exdates) {
+      const exParsed = parseIcsDateTimeToBeijing(ex.val, ex.params);
+      if (exParsed) exdateSet.add(exParsed.dayUtcMs);
+    }
+
+    if (!ev.rrule) {
+      if (!exdateSet.has(startDt.dayUtcMs)) {
+        occurrences.push({
+          summary,
+          dayUtcMs: startDt.dayUtcMs,
+          weekday: startDt.weekday,
+          startMinute,
+          endMinute,
+        });
+      }
+      continue;
+    }
+
+    const rruleMap: Record<string, string> = {};
+    for (const part of ev.rrule.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        rruleMap[part.slice(0, eq).trim().toUpperCase()] = part.slice(eq + 1).trim();
+      }
+    }
+
+    if (rruleMap.FREQ && rruleMap.FREQ.toUpperCase() !== 'WEEKLY') {
+      if (!exdateSet.has(startDt.dayUtcMs)) {
+        occurrences.push({
+          summary,
+          dayUtcMs: startDt.dayUtcMs,
+          weekday: startDt.weekday,
+          startMinute,
+          endMinute,
+        });
+      }
+      continue;
+    }
+
+    const interval = Math.max(1, Math.min(8, Math.trunc(Number(rruleMap.INTERVAL) || 1)));
+    const countLimit = rruleMap.COUNT ? Math.max(1, Math.min(200, Math.trunc(Number(rruleMap.COUNT)))) : null;
+    const untilMs = rruleMap.UNTIL ? parseIcsUntilMs(rruleMap.UNTIL) : null;
+    const byDays = rruleMap.BYDAY
+      ? rruleMap.BYDAY.split(',')
+        .map((d) => ICS_BYDAY_MAP[d.trim().slice(-2).toUpperCase()])
+        .filter((n): n is number => Number.isInteger(n) && n >= 1 && n <= 7)
+      : [startDt.weekday];
+    const targetDays = Array.from(new Set(byDays.length > 0 ? byDays : [startDt.weekday])).sort(
+      (a, b) => a - b
+    );
+
+    const startWeekMondayUtcMs = startDt.dayUtcMs - (startDt.weekday - 1) * DAY_MS;
+    const maxWeeks = countLimit === null && untilMs === null ? 20 : 52;
+    let emitted = 0;
+
+    for (let weekIdx = 0; weekIdx < maxWeeks; weekIdx += interval) {
+      let stoppedByUntil = false;
+      for (const wd of targetDays) {
+        const occDayUtcMs = startWeekMondayUtcMs + weekIdx * 7 * DAY_MS + (wd - 1) * DAY_MS;
+        if (occDayUtcMs < startDt.dayUtcMs) continue;
+        const occInstantMs = occDayUtcMs - 8 * 60 * 60 * 1000 + startMinute * 60 * 1000;
+        if (untilMs !== null && occInstantMs > untilMs) {
+          stoppedByUntil = true;
+          break;
+        }
+        if (!exdateSet.has(occDayUtcMs)) {
+          occurrences.push({
+            summary,
+            dayUtcMs: occDayUtcMs,
+            weekday: wd,
+            startMinute,
+            endMinute,
+          });
+        }
+        emitted += 1;
+        if (countLimit !== null && emitted >= countLimit) {
+          break;
+        }
+      }
+      if (stoppedByUntil || (countLimit !== null && emitted >= countLimit)) {
+        break;
+      }
+    }
+  }
+
+  if (occurrences.length === 0) {
+    warnings.push('未在 .ics 文件中解析到任何带起止时间的课程事件（已跳过全天事件）');
+    return {
+      windows: [],
+      totalEvents: events.length,
+      matchedCourseCount: 0,
+      warnings,
+    };
+  }
+
+  // 确定开学第一周周一（优先使用传入值，否则按最早课程日期所在周的周一自动推断）
+  const explicitStart = String(options.termStartDate || '').trim();
+  let termStartMondayUtcMs: number;
+  let inferredTermStartDate: string | undefined;
+
+  const explicitMatch = explicitStart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (explicitMatch) {
+    termStartMondayUtcMs = Date.UTC(
+      Number(explicitMatch[1]),
+      Number(explicitMatch[2]) - 1,
+      Number(explicitMatch[3])
+    );
+  } else {
+    let minDayUtcMs = occurrences[0].dayUtcMs;
+    for (const occ of occurrences) {
+      if (occ.dayUtcMs < minDayUtcMs) minDayUtcMs = occ.dayUtcMs;
+    }
+    const minDate = new Date(minDayUtcMs);
+    const jsDay = minDate.getUTCDay();
+    const minWeekday = jsDay === 0 ? 7 : jsDay;
+    termStartMondayUtcMs = minDayUtcMs - (minWeekday - 1) * DAY_MS;
+    inferredTermStartDate = formatYmdUtc(termStartMondayUtcMs);
+  }
+
+  // 1. 按 (cleanName, weekday, start, end) 聚合命中的教学周次
+  interface SlotBucket {
+    courseName: string;
+    weekday: number;
+    start: string;
+    end: string;
+    weeksSet: Set<number>;
+  }
+  const slotMap = new Map<string, SlotBucket>();
+
+  for (const occ of occurrences) {
+    const cleanName = occ.summary.split(/[@＠]/)[0].trim() || occ.summary;
+    const start = formatMinuteHHMM(occ.startMinute);
+    const end = formatMinuteHHMM(occ.endMinute);
+    const key = `${cleanName}|${occ.weekday}|${start}|${end}`;
+    let bucket = slotMap.get(key);
+    if (!bucket) {
+      bucket = { courseName: cleanName, weekday: occ.weekday, start, end, weeksSet: new Set() };
+      slotMap.set(key, bucket);
+    }
+    const diffDays = Math.floor((occ.dayUtcMs - termStartMondayUtcMs) / DAY_MS);
+    const academicWeek = Math.floor(diffDays / 7) + 1;
+    if (academicWeek >= 1 && academicWeek <= 52) {
+      bucket.weeksSet.add(academicWeek);
+    }
+  }
+
+  // 2. 合并同一门课、相同时段且相同周次的跨星期窗口
+  const mergedMap = new Map<string, IcsImportedWindow>();
+  const availableCourses = options.availableCourses || [];
+
+  for (const bucket of slotMap.values()) {
+    const weeksStr = formatWeeksCompact(Array.from(bucket.weeksSet));
+    const matched = fuzzyMatchCourse(bucket.courseName, availableCourses);
+    const courseId = matched?.courseId;
+    const finalCourseName = matched?.courseName || bucket.courseName;
+    const mergeKey = `${courseId || finalCourseName}|${bucket.start}|${bucket.end}|${weeksStr}`;
+
+    const existing = mergedMap.get(mergeKey);
+    if (existing) {
+      if (!existing.days.includes(bucket.weekday)) {
+        existing.days.push(bucket.weekday);
+        existing.days.sort((a, b) => a - b);
+      }
+    } else {
+      mergedMap.set(mergeKey, {
+        days: [bucket.weekday],
+        start: bucket.start,
+        end: bucket.end,
+        ...(courseId ? { courseId } : {}),
+        courseName: finalCourseName,
+        ...(weeksStr ? { weeks: weeksStr } : {}),
+      });
+    }
+  }
+
+  const windows = Array.from(mergedMap.values()).sort(
+    (a, b) =>
+      (a.days[0] || 0) - (b.days[0] || 0) ||
+      a.start.localeCompare(b.start) ||
+      a.courseName.localeCompare(b.courseName)
+  );
+  const matchedCourseCount = windows.filter((w) => Boolean(w.courseId)).length;
+
+  return {
+    windows,
+    ...(inferredTermStartDate ? { inferredTermStartDate } : {}),
+    totalEvents: events.length,
+    matchedCourseCount,
+    warnings,
+  };
 }

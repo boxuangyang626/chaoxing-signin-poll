@@ -1897,11 +1897,11 @@ function httpRequest(
       assert.ok(res403.includes('FORBIDDEN') && !isSignSuccessResult(res403), '403 必须返回 FORBIDDEN 失败');
       signStatusCode = 200;
 
-      // 17.2 getCourseActivities 302 / 403 / HTML 登录页 -> auth_failed & getPPTActiveInfo 非 JSON -> null
+      // 17.2 getCourseActivities 302 / HTML 登录页 -> auth_failed；403 WAF 拦截 -> rate_limited；getPPTActiveInfo 非 JSON -> null
       activeListMode = '302';
       assert.strictEqual((await getCourseActivities({ course: { courseId: '1', classId: '2' }, ...mockCookies })).status, 'auth_failed');
       activeListMode = '403';
-      assert.strictEqual((await getCourseActivities({ course: { courseId: '1', classId: '2' }, ...mockCookies })).status, 'auth_failed');
+      assert.strictEqual((await getCourseActivities({ course: { courseId: '1', classId: '2' }, ...mockCookies })).status, 'rate_limited');
       activeListMode = 'html_login';
       assert.strictEqual((await getCourseActivities({ course: { courseId: '1', classId: '2' }, ...mockCookies })).status, 'auth_failed');
       activeListMode = 'empty';

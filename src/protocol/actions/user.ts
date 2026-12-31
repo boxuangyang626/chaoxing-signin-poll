@@ -1,6 +1,6 @@
 import { blue } from 'kolorist';
 import { getJsonObject } from '../../utils/file';
-import { ACCOUNTMANAGE, COURSELIST, LOGIN, PANTOKEN, USER_INFO_SSO } from '../api';
+import { ACCOUNTMANAGE, BACKCLAZZDATA, COURSELIST, LOGIN, PANTOKEN, USER_INFO_SSO } from '../api';
 import {
   buildEncryptedDeviceInfo,
   encryptLoginFieldAES,
@@ -176,8 +176,158 @@ export const userLogin = async (uname: string, password: string): Promise<string
   return 'AuthFailed';
 };
 
-// 返回全部课程
-export const getCourses = async (_uid: string, _d: string, vc3: string): Promise<CourseType[] | string> => {
+export interface BackClazzParseResult {
+  authFailed: boolean;
+  courses: CourseType[];
+  totalRaw: number;
+  filteredEnded: number;
+}
+
+/**
+ * 纯函数解析官方 JSON 课程列表接口（mooc1-api.chaoxing.com/mycourse/backclazzdata）：
+ * - 对齐 ChaoxingCourseHelper.kt 与超星真实字段：content.state === 0 为在修，非 0 为已结课；content.roletype === 1 为教师课
+ * - 兼容新版 content.course.data[0] 与旧版扁平 content.course
+ * - 安全兜底：若存在课程但全部标记为已结课，则保留全部课程不误杀
+ */
+export function parseBackClazzDataPayload(
+  rawBody: string,
+  options: { includeEnded?: boolean } = {}
+): BackClazzParseResult | null {
+  const text = String(rawBody || '').trim();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (
+    lower.includes('passport2.chaoxing.com') ||
+    lower.includes('fanyalogin') ||
+    text.includes('用户登录')
+  ) {
+    return { authFailed: true, courses: [], totalRaw: 0, filteredEnded: 0 };
+  }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (parsed.result !== undefined && Number(parsed.result) === 0) {
+    return { authFailed: true, courses: [], totalRaw: 0, filteredEnded: 0 };
+  }
+  if (!Array.isArray(parsed.channelList)) {
+    return null;
+  }
+
+  const allCourses: CourseType[] = [];
+  const seen = new Set<string>();
+
+  for (const ch of parsed.channelList) {
+    if (!ch || typeof ch !== 'object') continue;
+    const content = ch.content;
+    if (!content || typeof content !== 'object' || !content.course) continue;
+    // 跳过我教的课（roletype === 1），仅保留学生身份或未标明角色类型的课程
+    if (content.roletype !== undefined && content.roletype !== null && Number(content.roletype) === 1) {
+      continue;
+    }
+
+    const courseObj = content.course;
+    const dataArr = Array.isArray(courseObj?.data) ? courseObj.data : null;
+    const courseData = dataArr && dataArr.length > 0 && dataArr[0] && typeof dataArr[0] === 'object'
+      ? dataArr[0]
+      : courseObj;
+
+    const courseId = String(courseData?.id ?? '').trim();
+    const classId = String(content.id ?? courseData?.classId ?? courseData?.clazzid ?? '').trim();
+    if (!courseId || !classId) continue;
+
+    const key = `${courseId}_${classId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const courseName = String(courseData?.name || content.name || '').trim() || undefined;
+    const teacherRaw =
+      courseData?.teacherfactor ??
+      (content.teacher && typeof content.teacher === 'object' ? content.teacher.name : '') ??
+      '';
+    const teacherName = String(teacherRaw || '').trim() || undefined;
+    const ended =
+      content.state !== undefined && content.state !== null && Number(content.state) !== 0;
+
+    allCourses.push({
+      courseId,
+      classId,
+      ...(courseName ? { courseName } : {}),
+      ...(teacherName ? { teacherName } : {}),
+      ...(ended ? { ended: true } : {}),
+    });
+  }
+
+  const activeCourses = allCourses.filter((c) => !c.ended);
+  const filteredEnded = allCourses.length - activeCourses.length;
+  // 若全部课程均被标为已结课（例如期末刚自动结课或特殊教务配置），兜底保留全部课程避免误杀
+  const finalCourses =
+    options.includeEnded || activeCourses.length === 0 ? allCourses : activeCourses;
+
+  return {
+    authFailed: false,
+    courses: finalCourses,
+    totalRaw: allCourses.length,
+    filteredEnded: options.includeEnded || activeCourses.length === 0 ? 0 : filteredEnded,
+  };
+}
+
+// 返回全部课程（优先官方 JSON 接口 backclazzdata 并自动过滤已结课，失败平滑回退 COURSELIST HTML）
+export const getCourses = async (
+  _uid: string,
+  _d: string,
+  vc3: string,
+  options: { includeEnded?: boolean; skipBackClazz?: boolean } = {}
+): Promise<CourseType[] | string> => {
+  const cookieHeader = `_uid=${_uid}; UID=${_uid}; _d=${_d}; vc3=${vc3}`;
+
+  if (!options.skipBackClazz) {
+    try {
+      const jsonUrl = `${BACKCLAZZDATA.URL}?view=json&rss=1`;
+      const jsonRes = await request(jsonUrl, {
+        method: BACKCLAZZDATA.METHOD,
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          'Accept-Encoding': 'gzip, deflate',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          Cookie: cookieHeader,
+        },
+        userKey: _uid || 'default',
+        disableSignRoute: true,
+      });
+
+      if (jsonRes.statusCode === 302 || jsonRes.statusCode === 401) {
+        console.log('身份过期，请重新登录刷新凭证！\n');
+        return 'AuthFailed';
+      }
+
+      if (!jsonRes.statusCode || (jsonRes.statusCode >= 200 && jsonRes.statusCode < 300)) {
+        const parsed = parseBackClazzDataPayload(String(jsonRes.data || ''), {
+          includeEnded: options.includeEnded,
+        });
+        if (parsed?.authFailed) {
+          console.log('身份过期，请重新登录刷新凭证！\n');
+          return 'AuthFailed';
+        }
+        if (parsed && parsed.courses.length > 0) {
+          if (parsed.filteredEnded > 0) {
+            console.log(
+              blue(
+                `[课程同步] 官方 JSON 接口加载 ${parsed.courses.length} 门在修课程（已自动过滤 ${parsed.filteredEnded} 门已结课）`
+              )
+            );
+          }
+          return parsed.courses;
+        }
+      }
+    } catch {
+      // backclazzdata 异常时静默回退至 COURSELIST HTML 接口
+    }
+  }
+
   const formdata = 'courseType=1&courseFolderId=0&courseFolderSize=0';
   const result = await request(
     COURSELIST.URL,
@@ -188,7 +338,7 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
         'Accept-Encoding': 'gzip, deflate',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6',
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8;',
-        Cookie: `_uid=${_uid}; UID=${_uid}; _d=${_d}; vc3=${vc3}`,
+        Cookie: cookieHeader,
       },
       userKey: _uid || 'default',
       disableSignRoute: true,
@@ -196,8 +346,8 @@ export const getCourses = async (_uid: string, _d: string, vc3: string): Promise
     formdata
   );
 
-  if (result.statusCode === 302) {
-    console.log('身份过期，程序将关闭，请你使用手动填写用户名密码的方式登录！手动登录后身份信息刷新，之后可继续使用本地凭证！\n');
+  if (result.statusCode === 302 || result.statusCode === 401) {
+    console.log('身份过期，请重新登录刷新凭证！\n');
     return 'AuthFailed';
   }
 

@@ -81,16 +81,36 @@ export function isLoopbackAddress(address?: string | null): boolean {
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1';
 }
 
+export function isPrivateOrLoopbackAddress(address?: string | null): boolean {
+  const raw = String(address || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (isLoopbackAddress(raw)) return true;
+  const v4 = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+  if (
+    /^127\./.test(v4) ||
+    /^10\./.test(v4) ||
+    /^192\.168\./.test(v4) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(v4)
+  ) {
+    return true;
+  }
+  if (/^f[cd][0-9a-f]{2}:/.test(raw) || /^fe[89ab][0-9a-f]:/.test(raw)) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * B2: 仅当直连来源为本地回环（如 cpolar/nginx 本地反代）时才解析 X-Forwarded-For，
- * 并取最右非回环 IP（避免客户端伪造前置 XFF 绕过限流）；非回环直连一律以 remoteAddress 为准。
+ * B2: 当直连来源为本地回环或内网反代（如 cpolar/nginx/InstaBox 容器网关）时解析 X-Forwarded-For，
+ * 并优先取最右非回环且非私网 IP（避免客户端伪造前置 XFF 绕过限流，也避免云端反代共享单桶）；
+ * 公网直连一律以 remoteAddress 为准。
  */
 export function resolveClientIp(
   remoteAddress?: string | null,
   xForwardedFor?: string | string[] | null
 ): string {
   const remote = String(remoteAddress || '').trim() || 'unknown';
-  if (!isLoopbackAddress(remote)) {
+  if (!isPrivateOrLoopbackAddress(remote)) {
     return remote;
   }
   const rawXff = Array.isArray(xForwardedFor) ? xForwardedFor.join(',') : String(xForwardedFor || '');
@@ -100,6 +120,11 @@ export function resolveClientIp(
     .filter(Boolean);
   if (parts.length === 0) {
     return remote;
+  }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (!isPrivateOrLoopbackAddress(parts[i])) {
+      return parts[i];
+    }
   }
   for (let i = parts.length - 1; i >= 0; i--) {
     if (!isLoopbackAddress(parts[i])) {
@@ -390,6 +415,7 @@ export class SignHelperServer {
   private tunnelMode: HelperTunnelMode;
   private readonly maxRateBuckets: number;
   private started = false;
+  private embeddedMode = false;
   private stopping = false;
   private assetCache: Buffer | null = null;
   private assetGzipCache: Buffer | null = null;
@@ -503,6 +529,24 @@ export class SignHelperServer {
 
   public isStarted(): boolean {
     return this.started;
+  }
+
+  public isEmbeddedMode(): boolean {
+    return this.embeddedMode;
+  }
+
+  /**
+   * 云端单端口托管模式：不单独监听 5055 端口，由看板服务统一转发代签路由，
+   * 但仍开启 started 状态与任务过期定时清扫，确保二维码/签到码/手势/拍照远程代签全链路可用。
+   */
+  public enableEmbeddedMode(): void {
+    this.stopping = false;
+    this.started = true;
+    this.embeddedMode = true;
+    if (!this.expirySweepTimer) {
+      this.expirySweepTimer = setInterval(() => this.cleanupExpiredTasks(), 15000);
+      this.expirySweepTimer.unref?.();
+    }
   }
 
   public getRateBucketCountForTest(): number {
@@ -958,8 +1002,9 @@ export class SignHelperServer {
       this.server.close();
       this.server.closeAllConnections?.();
       this.server = null;
-      this.started = false;
     }
+    this.started = false;
+    this.embeddedMode = false;
   }
 
   public createTask(input: CreateHelperTaskInput): {

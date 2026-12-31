@@ -42,7 +42,7 @@ if (!process.env.TZ) {
   process.env.TZ = 'Asia/Shanghai';
 }
 
-const APP_VERSION = 'v6.1.0';
+const APP_VERSION = 'v6.2.0';
 const COURSE_INTERVAL_MS = (() => {
   const raw = Number(process.env.CHAOXING_COURSE_INTERVAL_MS);
   return Number.isFinite(raw) && raw >= 200 ? Math.round(raw) : 900;
@@ -217,7 +217,7 @@ async function configure(phone: string, headless: boolean): Promise<PollConfig> 
   let useLocal = false;
 
   console.log(
-    blue('定时轮询自动签到 v6.0 支持 [普通/手势/拍照/签到码/位置/二维码远程代签 + 课表自适应 + Bark 推送 + 本地看板]')
+    blue(`定时轮询自动签到 ${APP_VERSION} 支持 [普通/手势/拍照/签到码/位置/二维码远程代签 + 课表自适应 + Bark 推送 + 本地看板]`)
   );
   if (stored?.monitor) {
     useLocal = (
@@ -526,29 +526,37 @@ async function hydrateAccount(rawUser: {
     const validUsers = storedUsers.filter((u) => u && u.phone && u.params && u.enabled !== false);
 
     if (headless) {
+      const allowEmptyCloudStart =
+        cloudModeAtBoot || process.env.CHAOXING_ALLOW_EMPTY_START === '1';
       if (validUsers.length === 0) {
-        console.log(red('[无头模式][HEADLESS_NO_USER] 未找到本地缓存账号，请先交互运行一次完成登录配置！'));
-        process.exit(1);
+        if (!allowEmptyCloudStart) {
+          console.log(red('[无头模式][HEADLESS_NO_USER] 未找到本地缓存账号，请先交互运行一次完成登录配置！'));
+          process.exit(1);
+        }
+        console.log(
+          yellow('[云端无头模式] 暂未检测到本地缓存账号，将以待登录状态启动 PWA 看板，请在手机端「设置 -> 账号登录」完成登录。')
+        );
+      } else {
+        const useMulti =
+          process.env.CHAOXING_MULTI_ACCOUNT === '1' ||
+          (validUsers.length > 1 && validUsers.some((u) => u.multiAccount?.enabled));
+        const targets = useMulti ? validUsers : [validUsers[0]];
+        for (const u of targets) {
+          selectedUsers.push({
+            phone: String(u.phone),
+            alias: u.alias,
+            params: u.params as UserCookieType,
+            config: buildPollConfigFromUser(u),
+          });
+        }
+        console.log(
+          blue(
+            `[无头模式] 已自动加载 ${selectedUsers.length} 个本地账号（${selectedUsers
+              .map((u) => maskPhone(u.phone))
+              .join(', ')}）`
+          )
+        );
       }
-      const useMulti =
-        process.env.CHAOXING_MULTI_ACCOUNT === '1' ||
-        (validUsers.length > 1 && validUsers.some((u) => u.multiAccount?.enabled));
-      const targets = useMulti ? validUsers : [validUsers[0]];
-      for (const u of targets) {
-        selectedUsers.push({
-          phone: String(u.phone),
-          alias: u.alias,
-          params: u.params as UserCookieType,
-          config: buildPollConfigFromUser(u),
-        });
-      }
-      console.log(
-        blue(
-          `[无头模式] 已自动加载 ${selectedUsers.length} 个本地账号（${selectedUsers
-            .map((u) => maskPhone(u.phone))
-            .join(', ')}）`
-        )
-      );
     } else {
       const choices = getLocalUsers();
       if (validUsers.length >= 2) {
@@ -619,26 +627,41 @@ async function hydrateAccount(rawUser: {
     accounts.push(ctx);
   }
 
+  const allowEmptyCloudStart =
+    cloudModeAtBoot || process.env.CHAOXING_ALLOW_EMPTY_START === '1';
+
   if (accounts.length === 1 && !accounts[0].runtimeState.online) {
-    console.log(red('身份凭证已过期，请重新运行并选择“手动登录”刷新凭证！'));
-    process.exit(1);
+    if (!allowEmptyCloudStart) {
+      console.log(red('身份凭证已过期，请重新运行并选择“手动登录”刷新凭证！'));
+      process.exit(1);
+    }
+    console.log(
+      yellow('[云端无头模式] 检测到当前账号凭证已过期，将继续启动 PWA 看板，请在手机端「设置 -> 账号登录」一键刷新凭证！')
+    );
   }
 
-  const primaryAccount = accounts[0];
-  console.log(
-    blue(
-      accounts.length === 1
-        ? `你好，${primaryAccount.realname || maskPhone(primaryAccount.phone)}`
-        : `多账号联动托管已就绪：共 ${accounts.length} 个账号（主账号：${primaryAccount.realname || maskPhone(primaryAccount.phone)}）`
-    )
-  );
+  let primaryPhone = accounts[0]?.phone || '';
+  let primaryConfig: PollConfig = accounts[0]?.config || buildPollConfigFromUser(undefined);
+
+  if (accounts.length === 0) {
+    console.log(yellow('[云端待登录] 当前 0 个托管账号，等待通过手机 PWA 完成首次登录...'));
+  } else {
+    const primaryAccount = accounts[0];
+    console.log(
+      blue(
+        accounts.length === 1
+          ? `你好，${primaryAccount.realname || maskPhone(primaryAccount.phone)}`
+          : `多账号联动托管已就绪：共 ${accounts.length} 个账号（主账号：${primaryAccount.realname || maskPhone(primaryAccount.phone)}）`
+      )
+    );
+  }
 
   // 3. 初始化统一通知中心、课表存储与自适应调度器
-  let primaryNotifierHub = buildNotifierHubFromConfig(primaryAccount.config);
+  let primaryNotifierHub = buildNotifierHubFromConfig(primaryConfig);
   const scheduleStore = new ScheduleStore();
 
   // 启动时将 storage.json 中保存的手动课表时间窗同步回 ScheduleStore（完整保留真实 courseId）
-  const savedManualWindows = primaryAccount.config.schedule?.windows;
+  const savedManualWindows = primaryConfig.schedule?.windows;
   if (Array.isArray(savedManualWindows) && savedManualWindows.length > 0) {
     const manualEntries: Array<{
       courseId: string;
@@ -693,17 +716,18 @@ async function hydrateAccount(rawUser: {
 
   const scheduler = new AdaptiveScheduler({
     scheduleStore,
-    ...buildSchedulerTimingConfig(primaryAccount.config.schedule),
+    ...buildSchedulerTimingConfig(primaryConfig.schedule),
   });
   const scheduleReminder = new ScheduleReminderManager();
 
   const checkAndNotifyScheduleReminder = async (): Promise<void> => {
     try {
+      if (accounts.length === 0) return;
       const allCourses = deduplicateCourses(accounts.flatMap((a) => a.courses));
       const evalRes = scheduleReminder.evaluate({
-        strictScheduleMode: Boolean(primaryAccount.config.schedule?.strictScheduleMode),
-        termStartDate: primaryAccount.config.schedule?.termStartDate,
-        courseWhitelist: primaryAccount.config.schedule?.courseWhitelist,
+        strictScheduleMode: Boolean(primaryConfig.schedule?.strictScheduleMode),
+        termStartDate: primaryConfig.schedule?.termStartDate,
+        courseWhitelist: primaryConfig.schedule?.courseWhitelist,
         courses: allCourses,
         windows: scheduler.getAllWindows(),
       });
@@ -755,9 +779,12 @@ async function hydrateAccount(rawUser: {
     },
     onFalseSuccess: (record) => {
       const targetAcc = accountByKey.get(record.accountKey);
+      const fallbackPrimary = accounts[0];
       const targetRealname = targetAcc
         ? targetAcc.realname || maskPhone(targetAcc.phone)
-        : primaryAccount.realname || maskPhone(primaryAccount.phone);
+        : fallbackPrimary
+          ? fallbackPrimary.realname || maskPhone(fallbackPrimary.phone)
+          : record.accountKey;
       const retryKey = `${record.accountKey}:${record.activeId}`;
       const isFirstFalseSuccess = !falseSuccessRetried.has(retryKey);
 
@@ -818,7 +845,7 @@ async function hydrateAccount(rawUser: {
   });
 
   // 5. 初始化多账号侦察协调器（多账号模式下自动减载与错峰联动）
-  const multiCfg = primaryAccount.config.multiAccount;
+  const multiCfg = primaryConfig.multiAccount;
   scoutRelay = new ScoutRelayCoordinator({
     staggerMinMs: (multiCfg?.staggerMinSec ?? 3) * 1000,
     staggerMaxMs: (multiCfg?.staggerMaxSec ?? 18) * 1000,
@@ -834,28 +861,32 @@ async function hydrateAccount(rawUser: {
     },
   };
 
-  for (const acc of accounts) {
-    const accHub =
-      acc === primaryAccount ? primaryNotifierHub : buildNotifierHubFromConfig(acc.config);
+  const attachPollRunner = (acc: ManagedAccountContext) => {
+    const isPrimary = accounts[0] === acc || acc.phone === primaryPhone;
+    const accHub = isPrimary ? primaryNotifierHub : buildNotifierHubFromConfig(acc.config);
     const handleAuthFailure = (reason: string) => {
       clearAccountCookieJar(acc.accountKey);
       acc.runtimeState.online = false;
       acc.runtimeState.statusText = '凭证失效';
       console.log(
         red(
-          `[${formatTime()}] [凭证告警:${maskPhone(acc.phone)}] ${reason}，已清理内存 CookieJar，请尽快刷新登录凭证！`
+          `[${formatTime()}] [凭证告警:${maskPhone(acc.phone)}] ${reason}，已清理内存 CookieJar，请在 PWA「设置 -> 账号登录」刷新凭证！`
         )
       );
       if (!acc.authAlertSent) {
         acc.authAlertSent = true;
+        const base = publicBaseUrlAtBoot || (dashboardServer ? dashboardServer.getBaseUrl() : '');
+        const configUrl = base ? `${base.replace(/\/+$/, '')}/?tab=config` : undefined;
         void (acc.runner?.getNotifierHub() ?? accHub).notify({
           level: 'critical',
-          title: '【凭证过期】请重新手动登录超星',
-          body: `账号 ${maskPhone(acc.phone)} 登录凭证异常（${reason}），请重新手动登录刷新凭证`,
+          title: '【凭证过期】请重新登录刷新超星凭证',
+          body: `账号 ${maskPhone(acc.phone)} 登录凭证异常（${reason}），请打开手机 PWA 一键刷新登录`,
           aid: 'AUTH_EXPIRED',
           uid: acc.params._uid,
           realname: acc.realname,
-          hint: '检测到超星返回登录失效或 403 拒绝访问，请立即重启程序并选择“手动登录”刷新凭证。',
+          actionUrl: configUrl,
+          actionLabel: '打开 PWA 刷新登录',
+          hint: '检测到超星返回登录态失效，请打开手机 PWA「设置 -> 账号登录」重新输入密码刷新凭证。',
         });
       }
     };
@@ -870,25 +901,30 @@ async function hydrateAccount(rawUser: {
       onAuthFailure: handleAuthFailure,
       courseIntervalMs: COURSE_INTERVAL_MS,
       notifierHub: accHub,
-      postVerifier,
+      postVerifier: postVerifier ?? undefined,
       protocolSentinel,
       scheduleStore,
       scheduler,
-      scoutRelay: accounts.length > 1 ? scoutRelay : undefined,
+      scoutRelay: accounts.length > 1 ? scoutRelay ?? undefined : undefined,
       relayHandlers: accounts.length > 1 ? relayHandlers : undefined,
       onSignRecord: pushSignRecord,
       onEvent: (eventName, payload) => {
         dashboardServer?.publishEvent(eventName, payload);
       },
     });
+  };
+
+  for (const acc of accounts) {
+    attachPollRunner(acc);
   }
 
   // 6. 启动本地代签网页服务与多隧道热备（Static -> cpolar -> cloudflared）
   if (cloudModeAtBoot && publicBaseUrlAtBoot) {
+    helperServer.enableEmbeddedMode();
     await helperServer.startCpolarTunnel(3000);
     console.log(
       blue(
-        `[代签服务] 云端单端口托管模式已就绪，代签路由由看板统一提供服务 | 公网入口: ${publicBaseUrlAtBoot}`
+        `[代签服务] 云端单端口托管模式已就绪（内嵌路由 + 过期清扫已激活）| 公网入口: ${publicBaseUrlAtBoot}`
       )
     );
   } else {
@@ -923,17 +959,121 @@ async function hydrateAccount(rawUser: {
       : '127.0.0.1';
     const dashTokens = resolveDashboardTokens(cloudModeAtBoot);
 
+    const loginOrRefreshAccount = async (req: {
+      phone: string;
+      password: string;
+      alias?: string;
+    }) => {
+      const phone = String(req.phone || '').trim();
+      const loginRes = await userLogin(phone, req.password);
+      if (typeof loginRes === 'string') {
+        return {
+          ok: false,
+          message: '超星登录失败，请核对手机号和密码（或确认未开启海外代理节点）',
+        };
+      }
+
+      const existingStored = getStoredUser(phone);
+      const mergedConfig: PollConfig = existingStored
+        ? buildPollConfigFromUser(existingStored)
+        : JSON.parse(JSON.stringify(primaryConfig));
+      const finalAlias = req.alias || existingStored?.alias;
+
+      storeUser(phone, {
+        ...(existingStored || {}),
+        phone,
+        ...(finalAlias ? { alias: finalAlias } : {}),
+        enabled: true,
+        params: loginRes,
+        monitor: mergedConfig.monitor,
+        mailing: mergedConfig.mailing,
+        bark: mergedConfig.bark,
+        webhook: mergedConfig.webhook,
+        notifications: mergedConfig.notifications,
+        schedule: mergedConfig.schedule,
+        multiAccount: mergedConfig.multiAccount,
+      });
+
+      const hydrated = await hydrateAccount({
+        phone,
+        alias: finalAlias,
+        params: loginRes,
+        config: mergedConfig,
+      });
+      clearAccountCookieJar(hydrated.accountKey);
+
+      const existingIdx = accounts.findIndex(
+        (a) => a.phone === phone || a.accountKey === hydrated.accountKey
+      );
+      if (existingIdx >= 0) {
+        const oldKey = accounts[existingIdx].accountKey;
+        if (oldKey !== hydrated.accountKey) {
+          accountByKey.delete(oldKey);
+        }
+        accounts[existingIdx] = hydrated;
+      } else {
+        accounts.push(hydrated);
+      }
+      accountByKey.set(hydrated.accountKey, hydrated);
+
+      if (!primaryPhone) {
+        primaryPhone = phone;
+        primaryConfig = hydrated.config;
+        primaryNotifierHub = buildNotifierHubFromConfig(primaryConfig);
+        scheduler.updateConfig(buildSchedulerTimingConfig(primaryConfig.schedule));
+      } else if (phone === primaryPhone) {
+        hydrated.config = primaryConfig;
+      }
+
+      // 多账号数量变化时重新挂载 runner
+      for (const acc of accounts) {
+        attachPollRunner(acc);
+      }
+
+      const apiWindows = await fetchCourseScheduleFromApi(hydrated.params);
+      if (apiWindows.length > 0) {
+        scheduleStore.mergeApiWindows(apiWindows);
+      }
+      await checkAndNotifyScheduleReminder();
+      triggerWakeScan();
+
+      const profile = getOrCreateDeviceProfile(hydrated.accountKey);
+      const accountHealth: 'ok' | 'warn' | 'error' = hydrated.runtimeState.online
+        ? profile.clientId
+          ? 'ok'
+          : 'warn'
+        : 'error';
+      return {
+        ok: true,
+        message: `账号 ${maskPhone(phone)}（${hydrated.realname || '超星用户'}）登录成功，已同步 ${hydrated.courses.length} 门课程并立即生效`,
+        coursesCount: hydrated.courses.length,
+        account: {
+          accountKey: hydrated.accountKey,
+          alias: hydrated.alias || hydrated.realname,
+          phoneMasked: maskPhone(hydrated.phone),
+          enabled: true,
+          online: hydrated.runtimeState.online,
+          clientIdBound: Boolean(profile.clientId),
+          statusText: hydrated.runtimeState.statusText,
+          health: accountHealth,
+        },
+      };
+    };
+
     const provider = createRuntimeDashboardProvider({
       version: APP_VERSION,
       startedAt,
-      primaryPhone: primaryAccount.phone,
+      getPrimaryPhone: () => primaryPhone,
       isRunning: () => isRunning,
       getAccounts: () => accounts.map((a) => a.runtimeState),
-      getPrimaryConfig: () => primaryAccount.config,
+      getPrimaryConfig: () => primaryConfig,
       onConfigUpdated: (nextConfig) => {
-        primaryAccount.config = nextConfig;
+        primaryConfig = nextConfig;
+        if (accounts[0]) {
+          accounts[0].config = nextConfig;
+        }
         primaryNotifierHub = buildNotifierHubFromConfig(nextConfig);
-        primaryAccount.runner?.updateConfig(nextConfig, primaryNotifierHub);
+        accounts[0]?.runner?.updateConfig(nextConfig, primaryNotifierHub);
         scheduler.updateConfig(buildSchedulerTimingConfig(nextConfig.schedule));
         scoutRelay?.updateStagger(
           (nextConfig.multiAccount?.staggerMinSec ?? 3) * 1000,
@@ -949,7 +1089,9 @@ async function hydrateAccount(rawUser: {
       postVerifier,
       protocolSentinel,
       getRecentSignRecords: () => recentSignRecords,
+      onSignRecord: pushSignRecord,
       triggerWakeScan,
+      onAccountLogin: loginOrRefreshAccount,
       getManagedAccounts: () =>
         accounts.map((a) => ({
           accountKey: a.accountKey,
@@ -995,12 +1137,14 @@ async function hydrateAccount(rawUser: {
   }
 
   // 8. 输出运行摘要并自检预设位置坐标
-  const presetAddresses = Array.isArray(primaryAccount.config.monitor?.presetAddress)
-    ? primaryAccount.config.monitor.presetAddress
+  const presetAddresses = Array.isArray(primaryConfig.monitor?.presetAddress)
+    ? primaryConfig.monitor.presetAddress
     : [];
   const presetCount = presetAddresses.length;
-  const delaySeconds = Number(primaryAccount.config.monitor?.delay) || 0;
-  const cachedSignedCount = signedManager.getSignedIds(primaryAccount.accountKey).length;
+  const delaySeconds = Number(primaryConfig.monitor?.delay) || 0;
+  const cachedSignedCount = accounts[0]
+    ? signedManager.getSignedIds(accounts[0].accountKey).length
+    : 0;
   const enabledChannels = primaryNotifierHub
     .getChannelHealth()
     .filter((c) => c.enabled)
@@ -1008,7 +1152,7 @@ async function hydrateAccount(rawUser: {
 
   console.log(
     blue(
-      `[轮询配置] 托管账号: ${accounts.length}个 | 主账号课程: ${primaryAccount.courses.length}门 | ` +
+      `[轮询配置] 托管账号: ${accounts.length}个 | 主账号课程: ${accounts[0]?.courses.length ?? 0}门 | ` +
         `调度: 自适应三档(热窗5-8s/常态50-85s/休眠180-360s) | 签到延时: ${delaySeconds}秒 | ` +
         `预设位置: ${presetCount}个 | 推送渠道: ${enabledChannels.length > 0 ? enabledChannels.join('+') : '未开启'} | ` +
         `课表热窗: ${scheduleStore.getWindows().length}条 | 已签缓存(2h内): ${cachedSignedCount}条`
@@ -1023,13 +1167,13 @@ async function hydrateAccount(rawUser: {
   });
   if (
     presetCount === 0 &&
-    primaryAccount.config.monitor?.lon !== undefined &&
-    primaryAccount.config.monitor?.lat !== undefined
+    primaryConfig.monitor?.lon !== undefined &&
+    primaryConfig.monitor?.lat !== undefined
   ) {
     const warn = validateLocationCoords({
-      lon: String(primaryAccount.config.monitor.lon),
-      lat: String(primaryAccount.config.monitor.lat),
-      address: String(primaryAccount.config.monitor.address || ''),
+      lon: String(primaryConfig.monitor.lon),
+      lat: String(primaryConfig.monitor.lat),
+      address: String(primaryConfig.monitor.address || ''),
     });
     if (warn) {
       console.log(yellow(`[坐标自检警告] 单点位置配置: ${warn}`));
@@ -1045,150 +1189,174 @@ async function hydrateAccount(rawUser: {
     let nextDelayMs = 25000;
 
     try {
-      // 刷新过期课程列表
-      let anyCoursesRefreshed = false;
-      for (const acc of accounts) {
-        if (!isRunning) break;
-        if (acc.courses.length === 0 || Date.now() - acc.lastCourseRefresh >= COURSE_REFRESH_INTERVAL_MS) {
-          try {
-            const refreshed = await getCourses(acc.params._uid, acc.params._d, acc.params.vc3);
-            if (refreshed === 'AuthFailed') {
-              acc.runtimeState.online = false;
-              acc.runtimeState.statusText = '凭证失效';
-              clearAccountCookieJar(acc.accountKey);
-            } else if (Array.isArray(refreshed)) {
-              acc.courses = deduplicateCourses(refreshed);
-              acc.lastCourseRefresh = Date.now();
-              acc.authAlertSent = false;
-              acc.runtimeState.online = true;
-              acc.runtimeState.coursesCount = acc.courses.length;
-              acc.runtimeState.statusText = `运行中 (${acc.courses.length}门课)`;
-              anyCoursesRefreshed = true;
-            }
-          } catch (err: any) {
-            console.error(
-              yellow(`[${formatTime()}] [警告:${maskPhone(acc.phone)}] 刷新课程列表失败，沿用缓存:`),
-              err?.message || err
-            );
-          }
-        }
-      }
-      if (anyCoursesRefreshed) {
-        await checkAndNotifyScheduleReminder();
-      }
-
-      // 多账号编组侦察减载，单账号直接扫描全课
-      let scoutMap: Map<string, CourseType[]> | null = null;
-      if (accounts.length > 1 && scoutRelay) {
-        const assignment = scoutRelay.assignScouts(
-          accounts.map((a) => ({
-            accountKey: a.accountKey,
-            label: a.realname || maskPhone(a.phone),
-            courses: a.courses,
-          }))
-        );
-        scoutMap = assignment.scoutAssignments;
-        if (round === 1 && assignment.totalRawPolls > assignment.scoutPolls) {
-          console.log(
-            blue(
-              `[多账号侦察] 已合并同课巡检：原始 ${assignment.totalRawPolls} 门次 -> 侦察 ${assignment.scoutPolls} 门次（减载 ${Math.round(
-                assignment.savedPollRatio * 100
-              )}%）`
-            )
-          );
-        }
-      }
-
-      const allUniqueCourses = deduplicateCourses(accounts.flatMap((a) => a.courses));
-      const plan = scheduler.planNextTick(allUniqueCourses, new Date());
-      nextDelayMs = plan.nextDelayMs;
       const forceScanThisRound = manualWakePending;
       manualWakePending = false;
 
-      let effectiveCoursesToPoll = plan.coursesToPoll;
-      if (forceScanThisRound && plan.strictIdle) {
-        const wl = scheduler.getCourseWhitelist();
-        const wlSet = wl.length > 0 ? new Set(wl) : null;
-        effectiveCoursesToPoll = allUniqueCourses.filter((c) => !wlSet || wlSet.has(String(c.courseId)));
-      }
-
-      const pollCourseKeySet = new Set(
-        effectiveCoursesToPoll.map((c) => `${c.courseId}_${c.classId}`)
-      );
-
-      let totalDispatched = 0;
-      let totalSkippedSigned = 0;
-      let totalSkippedInFlight = 0;
-      let totalRateLimited = 0;
-      let totalFailed = 0;
-      let totalPolledCourses = 0;
-      let anyAuthFailed = false;
-
-      for (const acc of accounts) {
-        if (!isRunning || !acc.runner) break;
-        const assignedCourses = scoutMap ? scoutMap.get(acc.accountKey) || [] : acc.courses;
-        const coursesThisTick = assignedCourses.filter((c) =>
-          pollCourseKeySet.has(`${c.courseId}_${c.classId}`)
-        );
-        if (coursesThisTick.length === 0) continue;
-
-        totalPolledCourses += coursesThisTick.length;
-        const stats = await acc.runner.runSingleRound(coursesThisTick, {
-          isRunning: () => isRunning,
-          onActivityOk: () => {
-            acc.authAlertSent = false;
-            acc.runtimeState.online = true;
-          },
-        });
-        acc.runtimeState.lastCheckAt = new Date().toISOString();
-        totalDispatched += stats.dispatchedCount;
-        totalSkippedSigned += stats.skippedSignedCount;
-        totalSkippedInFlight += stats.skippedInFlightCount;
-        totalRateLimited += stats.rateLimitedCount;
-        totalFailed += stats.failedCourseCount;
-        if (stats.authFailed) anyAuthFailed = true;
-      }
-
-      if (totalRateLimited >= 3 && nextDelayMs < GLOBAL_RATE_LIMIT_COOLDOWN_MS) {
-        nextDelayMs = GLOBAL_RATE_LIMIT_COOLDOWN_MS;
-        console.log(
-          yellow(
-            `[${formatTime()}] [全局限流冷静] 本轮已有 ${totalRateLimited} 门课限流，下轮巡检自动拉长至 ${Math.round(
-              nextDelayMs / 1000
-            )}s`
-          )
-        );
-      }
-
-      if (allUniqueCourses.length === 0) {
-        console.log(
-          yellow(
-            `[${formatTime()}] 第 ${round} 轮：暂无可用课程，${Math.round(nextDelayMs / 1000)} 秒后重试...`
-          )
-        );
-      } else if (plan.strictIdle && !forceScanThisRound) {
+      if (accounts.length === 0) {
+        nextDelayMs = 60_000;
         if (round === 1 || round % 10 === 0) {
           console.log(
-            blue(
-              `[${formatTime()}] [严格课表待机] 当前无上课时间窗，0 请求静默待机中（${Math.round(
+            yellow(`[${formatTime()}] [等待登录] 暂无托管账号，请通过手机 PWA「设置 -> 账号登录」完成登录`)
+          );
+        }
+      } else {
+        // 先预评估是否处于严格课表待机：非上课时间窗且已有课程缓存时，彻底跳过 30 分钟刷课请求，确保真·0 请求！
+        const preCourses = deduplicateCourses(accounts.flatMap((a) => a.courses));
+        const prePlan = scheduler.planNextTick(preCourses, new Date());
+        const skipCourseRefreshInStrictIdle =
+          Boolean(prePlan.strictIdle) && !forceScanThisRound;
+
+        // 仅在非严格待机、手动唤醒或账号尚无课程缓存时刷新过期课程列表
+        let anyCoursesRefreshed = false;
+        for (const acc of accounts) {
+          if (!isRunning) break;
+          if (!acc.runtimeState.online) continue;
+          const needInitialLoad = acc.courses.length === 0;
+          const isRefreshDue = Date.now() - acc.lastCourseRefresh >= COURSE_REFRESH_INTERVAL_MS;
+          if (needInitialLoad || (!skipCourseRefreshInStrictIdle && isRefreshDue)) {
+            try {
+              const refreshed = await getCourses(acc.params._uid, acc.params._d, acc.params.vc3);
+              if (refreshed === 'AuthFailed') {
+                acc.runtimeState.online = false;
+                acc.runtimeState.statusText = '凭证失效';
+                clearAccountCookieJar(acc.accountKey);
+              } else if (Array.isArray(refreshed)) {
+                acc.courses = deduplicateCourses(refreshed);
+                acc.lastCourseRefresh = Date.now();
+                acc.authAlertSent = false;
+                acc.runtimeState.online = true;
+                acc.runtimeState.coursesCount = acc.courses.length;
+                acc.runtimeState.statusText = `运行中 (${acc.courses.length}门课)`;
+                anyCoursesRefreshed = true;
+              }
+            } catch (err: any) {
+              console.error(
+                yellow(`[${formatTime()}] [警告:${maskPhone(acc.phone)}] 刷新课程列表失败，沿用缓存:`),
+                err?.message || err
+              );
+            }
+          }
+        }
+        if (anyCoursesRefreshed) {
+          await checkAndNotifyScheduleReminder();
+        }
+
+        // 多账号编组侦察减载，单账号直接扫描全课
+        let scoutMap: Map<string, CourseType[]> | null = null;
+        if (accounts.length > 1 && scoutRelay) {
+          const assignment = scoutRelay.assignScouts(
+            accounts.map((a) => ({
+              accountKey: a.accountKey,
+              label: a.realname || maskPhone(a.phone),
+              courses: a.courses,
+            }))
+          );
+          scoutMap = assignment.scoutAssignments;
+          if (round === 1 && assignment.totalRawPolls > assignment.scoutPolls) {
+            console.log(
+              blue(
+                `[多账号侦察] 已合并同课巡检：原始 ${assignment.totalRawPolls} 门次 -> 侦察 ${assignment.scoutPolls} 门次（减载 ${Math.round(
+                  assignment.savedPollRatio * 100
+                )}%）`
+              )
+            );
+          }
+        }
+
+        const allUniqueCourses = anyCoursesRefreshed
+          ? deduplicateCourses(accounts.flatMap((a) => a.courses))
+          : preCourses;
+        const plan = anyCoursesRefreshed
+          ? scheduler.planNextTick(allUniqueCourses, new Date())
+          : prePlan;
+        nextDelayMs = plan.nextDelayMs;
+
+        let effectiveCoursesToPoll = plan.coursesToPoll;
+        if (forceScanThisRound && plan.strictIdle) {
+          const wl = scheduler.getCourseWhitelist();
+          const wlSet = wl.length > 0 ? new Set(wl) : null;
+          effectiveCoursesToPoll = allUniqueCourses.filter((c) => !wlSet || wlSet.has(String(c.courseId)));
+        }
+
+        const pollCourseKeySet = new Set(
+          effectiveCoursesToPoll.map((c) => `${c.courseId}_${c.classId}`)
+        );
+
+        let totalDispatched = 0;
+        let totalSkippedSigned = 0;
+        let totalSkippedInFlight = 0;
+        let totalRateLimited = 0;
+        let totalFailed = 0;
+        let totalPolledCourses = 0;
+        let anyAuthFailed = false;
+
+        for (const acc of accounts) {
+          if (!isRunning) break;
+          if (!acc.runner || !acc.runtimeState.online) continue;
+          const assignedCourses = scoutMap ? scoutMap.get(acc.accountKey) || [] : acc.courses;
+          const coursesThisTick = assignedCourses.filter((c) =>
+            pollCourseKeySet.has(`${c.courseId}_${c.classId}`)
+          );
+          if (coursesThisTick.length === 0) continue;
+
+          totalPolledCourses += coursesThisTick.length;
+          const stats = await acc.runner.runSingleRound(coursesThisTick, {
+            isRunning: () => isRunning,
+            onActivityOk: () => {
+              acc.authAlertSent = false;
+              acc.runtimeState.online = true;
+            },
+          });
+          acc.runtimeState.lastCheckAt = new Date().toISOString();
+          totalDispatched += stats.dispatchedCount;
+          totalSkippedSigned += stats.skippedSignedCount;
+          totalSkippedInFlight += stats.skippedInFlightCount;
+          totalRateLimited += stats.rateLimitedCount;
+          totalFailed += stats.failedCourseCount;
+          if (stats.authFailed) anyAuthFailed = true;
+        }
+
+        if (totalRateLimited >= 3 && nextDelayMs < GLOBAL_RATE_LIMIT_COOLDOWN_MS) {
+          nextDelayMs = GLOBAL_RATE_LIMIT_COOLDOWN_MS;
+          console.log(
+            yellow(
+              `[${formatTime()}] [全局限流冷静] 本轮已有 ${totalRateLimited} 门课限流，下轮巡检自动拉长至 ${Math.round(
                 nextDelayMs / 1000
-              )}s 后复查时间窗，可随时在手机 PWA 手动扫描或由快捷指令唤醒）`
+              )}s`
             )
           );
         }
-      } else if (totalDispatched === 0 && !anyAuthFailed) {
-        const hints: string[] = [];
-        if (totalSkippedSigned > 0) hints.push(`跳过 ${totalSkippedSigned} 个已签旧活动`);
-        if (totalSkippedInFlight > 0) hints.push(`${totalSkippedInFlight} 个执行中`);
-        if (totalRateLimited > 0) hints.push(`${totalRateLimited} 门限流退避`);
-        if (totalFailed > 0) hints.push(`${totalFailed} 门查询失败`);
-        if (plan.skippedByBackoff.length > 0) hints.push(`${plan.skippedByBackoff.length} 门冷却中`);
-        const extra = hints.length > 0 ? `，${hints.join('，')}` : '';
-        console.log(
-          `[${formatTime()}] 第 ${round} 轮轮询完成 [${plan.mode}]（扫描 ${totalPolledCourses}/${allUniqueCourses.length} 门课${extra}，下轮约 ${Math.round(
-            nextDelayMs / 1000
-          )}s）`
-        );
+
+        if (allUniqueCourses.length === 0) {
+          console.log(
+            yellow(
+              `[${formatTime()}] 第 ${round} 轮：暂无可用课程，${Math.round(nextDelayMs / 1000)} 秒后重试...`
+            )
+          );
+        } else if (plan.strictIdle && !forceScanThisRound) {
+          if (round === 1 || round % 10 === 0) {
+            console.log(
+              blue(
+                `[${formatTime()}] [严格课表待机] 当前无上课时间窗，0 请求静默待机中（${Math.round(
+                  nextDelayMs / 1000
+                )}s 后复查时间窗，可随时在手机 PWA 手动扫描或由快捷指令唤醒）`
+              )
+            );
+          }
+        } else if (totalDispatched === 0 && !anyAuthFailed) {
+          const hints: string[] = [];
+          if (totalSkippedSigned > 0) hints.push(`跳过 ${totalSkippedSigned} 个已签旧活动`);
+          if (totalSkippedInFlight > 0) hints.push(`${totalSkippedInFlight} 个执行中`);
+          if (totalRateLimited > 0) hints.push(`${totalRateLimited} 门限流退避`);
+          if (totalFailed > 0) hints.push(`${totalFailed} 门查询失败`);
+          if (plan.skippedByBackoff.length > 0) hints.push(`${plan.skippedByBackoff.length} 门冷却中`);
+          const extra = hints.length > 0 ? `，${hints.join('，')}` : '';
+          console.log(
+            `[${formatTime()}] 第 ${round} 轮轮询完成 [${plan.mode}]（扫描 ${totalPolledCourses}/${allUniqueCourses.length} 门课${extra}，下轮约 ${Math.round(
+              nextDelayMs / 1000
+            )}s）`
+          );
+        }
       }
     } catch (err: any) {
       console.error(

@@ -13,6 +13,7 @@ const testFiles = [
   'build/test/stage5.test.js',
   'build/test/stage6-integration.test.js',
   'build/test/stage7-pwa-cloud.test.js',
+  'build/test/stage8-v62-upgrades.test.js',
 ];
 
 let passed = 0;

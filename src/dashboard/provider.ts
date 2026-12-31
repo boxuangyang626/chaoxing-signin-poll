@@ -10,21 +10,39 @@ import { SignHelperServer } from '../helper/gateway';
 import { validateGestureCode } from '../helper/taskStore';
 import { NotifierHub } from '../notify/hub';
 import {
+  checkQRCodeExpired,
   checkSignCode,
   getCourseActivities,
+  getPPTActiveInfo,
   preSign,
 } from '../protocol/actions/activity';
 import { GeneralSign, GestureSign } from '../protocol/actions/general';
-import { AddressItem, LocationSign, validateLocationCoords } from '../protocol/actions/location';
+import {
+  ActivityCenterLocation,
+  AddressItem,
+  LocationSign,
+  validateLocationCoords,
+} from '../protocol/actions/location';
 import { parseChaoxingQRCode, QRCodeSign } from '../protocol/actions/qrcode';
-import { CourseTimeWindow, parseTimeStringToMinute, ScheduleStore } from '../protocol/actions/schedule';
+import {
+  CourseTimeWindow,
+  parseIcsSchedule,
+  parseTimeStringToMinute,
+  ScheduleStore,
+} from '../protocol/actions/schedule';
 import { getOrCreateDeviceProfile } from '../protocol/chaoxingProtocol';
-import { findLocalCustomFaceFile } from '../protocol/faceHelper';
-import { isSignSuccessResult } from '../protocol/signFeedback';
+import {
+  FaceSignContext,
+  findLocalCustomFaceFile,
+  resolveFaceImageForSign,
+} from '../protocol/faceHelper';
+import { classifySignOutcome, isSignSuccessResult } from '../protocol/signFeedback';
 import { getStoredUser, storeUser } from '../utils/file';
 import { maskPhone, maskSecret, maskUrlToken } from '../utils/redact';
 import { getDataDir } from '../utils/storagePath';
 import {
+  AccountLoginRequest,
+  AccountLoginResult,
   ActiveHelperTaskItem,
   AttendanceRecordItem,
   ClearRecordResult,
@@ -37,6 +55,8 @@ import {
   DashboardScheduleWindow,
   DiagnosticCheckItem,
   DiagnosticReport,
+  IcsImportRequest,
+  IcsImportResult,
   KeepaliveTriggerResult,
   ManualSignRequest,
   ManualSignResult,
@@ -69,7 +89,8 @@ export interface RuntimeManagedAccount {
 export interface RuntimeDashboardDeps {
   version: string;
   startedAt: number;
-  primaryPhone: string;
+  primaryPhone?: string;
+  getPrimaryPhone?: () => string;
   isRunning: () => boolean;
   getAccounts: () => RuntimeAccountState[];
   getPrimaryConfig: () => PollConfig;
@@ -83,8 +104,10 @@ export interface RuntimeDashboardDeps {
   postVerifier: PostSignVerifier;
   protocolSentinel: ProtocolDriftSentinel;
   getRecentSignRecords: () => SignRecordCallbackPayload[];
+  onSignRecord?: (record: SignRecordCallbackPayload) => void;
   triggerWakeScan?: () => void;
   getManagedAccounts?: () => RuntimeManagedAccount[];
+  onAccountLogin?: (req: AccountLoginRequest) => Promise<AccountLoginResult>;
 }
 
 function isMaskedPlaceholder(value?: string | null): boolean {
@@ -206,6 +229,11 @@ function convertScheduleWindowsToDashboard(
 }
 
 export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): DashboardDataProvider {
+  const resolvePrimaryPhone = (): string => {
+    const dynamicPhone = deps.getPrimaryPhone ? deps.getPrimaryPhone() : '';
+    return String(dynamicPhone || deps.primaryPhone || '').trim();
+  };
+
   const buildMergedRecords = (): AttendanceRecordItem[] => {
     const recentList = deps.getRecentSignRecords();
     const verifyList = deps.postVerifier.getRecentRecords(200);
@@ -394,7 +422,9 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         startedAt: new Date(deps.startedAt).toISOString(),
         uptimeSec: Math.max(0, Math.floor((Date.now() - deps.startedAt) / 1000)),
         schedulerMode: schedulerSnap.mode,
+        strictIdle: schedulerSnap.strictIdle,
         hotCourseName,
+        nextWindow: schedulerSnap.nextWindow,
         nextPollAt: schedulerSnap.nextRunAt,
         pollIntervalSec:
           schedulerSnap.lastDelayMs !== null
@@ -729,21 +759,29 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
       }
 
       // 原子写入独立 DATA_DIR/storage.json，绝不触碰旧 apps/server/build/configs/storage.json
-      const stored = getStoredUser(deps.primaryPhone);
-      storeUser(deps.primaryPhone, {
-        ...(stored || {}),
-        phone: deps.primaryPhone,
-        monitor: next.monitor,
-        mailing: next.mailing,
-        bark: next.bark,
-        webhook: next.webhook,
-        notifications: next.notifications,
-        schedule: next.schedule,
-        multiAccount: next.multiAccount,
-      });
+      const activePrimaryPhone = resolvePrimaryPhone();
+      if (activePrimaryPhone) {
+        const stored = getStoredUser(activePrimaryPhone);
+        storeUser(activePrimaryPhone, {
+          ...(stored || {}),
+          phone: activePrimaryPhone,
+          monitor: next.monitor,
+          mailing: next.mailing,
+          bark: next.bark,
+          webhook: next.webhook,
+          notifications: next.notifications,
+          schedule: next.schedule,
+          multiAccount: next.multiAccount,
+        });
+      }
 
       deps.onConfigUpdated(next);
-      return { ok: true, message: '配置已原子保存至 data/storage.json 并实时生效' };
+      return {
+        ok: true,
+        message: activePrimaryPhone
+          ? '配置已原子保存至 data/storage.json 并实时生效'
+          : '配置已在内存生效（请先在「设置 -> 账号登录」登录超星账号以持久落盘）',
+      };
     },
 
     async clearSignedRecord(activeId: string, accountKey?: string): Promise<ClearRecordResult> {
@@ -959,18 +997,21 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
       presets.unshift(selected);
       next.monitor.presetAddress = presets;
 
-      const stored = getStoredUser(deps.primaryPhone);
-      storeUser(deps.primaryPhone, {
-        ...(stored || {}),
-        phone: deps.primaryPhone,
-        monitor: next.monitor,
-        mailing: next.mailing,
-        bark: next.bark,
-        webhook: next.webhook,
-        notifications: next.notifications,
-        schedule: next.schedule,
-        multiAccount: next.multiAccount,
-      });
+      const activePrimaryPhone = resolvePrimaryPhone();
+      if (activePrimaryPhone) {
+        const stored = getStoredUser(activePrimaryPhone);
+        storeUser(activePrimaryPhone, {
+          ...(stored || {}),
+          phone: activePrimaryPhone,
+          monitor: next.monitor,
+          mailing: next.mailing,
+          bark: next.bark,
+          webhook: next.webhook,
+          notifications: next.notifications,
+          schedule: next.schedule,
+          multiAccount: next.multiAccount,
+        });
+      }
       deps.onConfigUpdated(next);
 
       return {
@@ -998,10 +1039,10 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         }
       }
 
-      // 2. 无现成代签任务时，走直连协议补签
+      // 2. 无现成代签任务时，走与主引擎对齐的完整直连协议补签（含 getPPTActiveInfo / preSign / faceContext / 活动中心点 / 签后核验 / 时间线落库）
       const managedAccounts = (deps.getManagedAccounts?.() || []).filter((a) => a.online);
       if (managedAccounts.length === 0) {
-        return { ok: false, message: '当前无在线托管账号，无法执行手动补签' };
+        return { ok: false, message: '当前无在线托管账号，请先在「设置 -> 账号登录」登录或刷新凭证' };
       }
 
       const primaryCfg = deps.getPrimaryConfig();
@@ -1009,6 +1050,60 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         ? primaryCfg.monitor.presetAddress
         : [];
       const fallbackPreset = presets[0];
+
+      const extractPptContext = (pptInfo: any, preferredPreset?: AddressItem) => {
+        const needFace = Number(pptInfo?.openCheckFaceFlag) === 1;
+        const activityCenter: ActivityCenterLocation | null =
+          pptInfo && (pptInfo.locationLatitude || pptInfo.locationLongitude)
+            ? {
+              lat: pptInfo.locationLatitude,
+              lon: pptInfo.locationLongitude,
+              address: pptInfo.locationText || '',
+              ifopenAddress: pptInfo.ifopenAddress,
+              locationRange: pptInfo.locationRange,
+            }
+            : null;
+        const hasValidCenter =
+          activityCenter !== null &&
+          validateLocationCoords({
+            lon: String(activityCenter.lon ?? ''),
+            lat: String(activityCenter.lat ?? ''),
+          }) === null;
+        const preferredLoc =
+          hasValidCenter && activityCenter
+            ? {
+              lon: String(activityCenter.lon),
+              lat: String(activityCenter.lat),
+              address:
+                String(activityCenter.address || '') || preferredPreset?.address || '签到位置',
+            }
+            : preferredPreset
+              ? {
+                lon: String(preferredPreset.lon),
+                lat: String(preferredPreset.lat),
+                address: String(preferredPreset.address || ''),
+              }
+              : { lon: '-1', lat: '-1', address: '' };
+        const optionalLocation =
+          Number(pptInfo?.ifopenAddress) === 1 && preferredLoc.lon !== '-1' && preferredLoc.lat !== '-1'
+            ? preferredLoc
+            : null;
+        return { needFace, activityCenter, hasValidCenter, preferredLoc, optionalLocation };
+      };
+
+      const resolveOptionalFace = async (
+        acc: RuntimeManagedAccount,
+        needFace: boolean
+      ): Promise<FaceSignContext | null> => {
+        if (!needFace) return null;
+        try {
+          return await resolveFaceImageForSign(acc.params, {
+            multiAccount: managedAccounts.length > 1,
+          });
+        } catch {
+          return null;
+        }
+      };
 
       if (req.mode === 'qr') {
         const parsed = parseChaoxingQRCode(String(req.qrText || ''));
@@ -1022,6 +1117,33 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
           };
         }
 
+        const primaryChecker = managedAccounts[0];
+        if (parsed.code && !parsed.isStaticQRCode) {
+          const expired = await checkQRCodeExpired({
+            ...primaryChecker.params,
+            activeId: parsed.aid,
+            code: parsed.code,
+          });
+          if (expired === true) {
+            return { ok: false, message: '该动态二维码已过期，请对准大屏刷新后的新二维码重试' };
+          }
+        }
+
+        let qrPptInfo: any = null;
+        try {
+          qrPptInfo = await getPPTActiveInfo({
+            ...primaryChecker.params,
+            activeId: parsed.aid,
+            sentinel: deps.protocolSentinel,
+          });
+        } catch {
+          qrPptInfo = null;
+        }
+        const qrCtx = extractPptContext(qrPptInfo, fallbackPreset);
+        const qrCourseId = String(qrPptInfo?.courseId || '0');
+        const qrClassId = String(qrPptInfo?.classId || '0');
+        const qrTitle = String(qrPptInfo?.name || `二维码补签 #${parsed.aid}`);
+
         const results: string[] = [];
         let okCount = 0;
         let skippedCount = 0;
@@ -1033,21 +1155,63 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
             continue;
           }
           try {
-            const msg = await QRCodeSign({
+            const preStatus = await preSign({
               ...acc.params,
-              name: acc.realname,
-              fid: acc.params.fid || '-1',
               activeId: parsed.aid,
-              enc: parsed.enc || parsed.code || '',
-              address: fallbackPreset?.address || '',
-              lat: fallbackPreset?.lat || '-1',
-              lon: fallbackPreset?.lon || '-1',
+              courseId: qrCourseId,
+              classId: qrClassId,
             });
-            const success = isSignSuccessResult(msg);
+            let msg: string;
+            if (preStatus === 'ALREADY_SIGNED') {
+              msg = '[预签]您已签到过了';
+            } else if (preStatus === 'EXPIRED') {
+              msg = '[预签]签到已截止';
+            } else {
+              const faceContext = await resolveOptionalFace(acc, qrCtx.needFace);
+              msg = await QRCodeSign({
+                ...acc.params,
+                name: acc.realname,
+                fid: acc.params.fid || '-1',
+                activeId: parsed.aid,
+                courseId: qrCourseId !== '0' ? qrCourseId : undefined,
+                classId: qrClassId !== '0' ? qrClassId : undefined,
+                enc: parsed.enc || parsed.code || '',
+                address: qrCtx.preferredLoc.address,
+                lat: qrCtx.preferredLoc.lat,
+                lon: qrCtx.preferredLoc.lon,
+                locationRange: qrPptInfo?.locationRange,
+                faceContext,
+              });
+            }
+            const outcome = classifySignOutcome(msg);
+            const success = outcome === 'SUCCESS' || outcome === 'ALREADY_SIGNED' || isSignSuccessResult(msg);
             if (success) {
               okCount += 1;
               deps.signedManager.markSigned(parsed.aid, { status: 'success', result: msg }, acc.accountKey);
+              if (outcome === 'SUCCESS') {
+                deps.postVerifier.scheduleVerification({
+                  activeId: parsed.aid,
+                  courseId: qrCourseId,
+                  classId: qrClassId,
+                  accountKey: acc.accountKey,
+                  cookies: acc.params,
+                  signType: '二维码签到',
+                  title: qrTitle,
+                });
+              }
             }
+            deps.onSignRecord?.({
+              activeId: parsed.aid,
+              accountKey: acc.accountKey,
+              accountLabel: accLabel,
+              courseId: qrCourseId,
+              classId: qrClassId,
+              courseName: qrTitle,
+              signType: '二维码签到',
+              signedAt: new Date().toISOString(),
+              status: success ? 'success' : 'failed',
+              resultText: msg,
+            });
             results.push(`${accLabel}: ${msg}`);
           } catch (err: any) {
             results.push(`${accLabel}: 失败(${err?.message || err})`);
@@ -1084,12 +1248,11 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
       if (req.mode === 'location') {
         const idx = Number.isInteger(req.presetIndex) ? Number(req.presetIndex) : 0;
         locationPreset = presets[idx] || fallbackPreset;
-        if (!locationPreset) {
-          return { ok: false, message: '尚未配置任何预设位置坐标，请先在设置页添加位置坐标' };
-        }
-        const coordErr = validateLocationCoords(locationPreset);
-        if (coordErr) {
-          return { ok: false, message: `所选预设位置坐标无效：${coordErr}` };
+        if (locationPreset) {
+          const coordErr = validateLocationCoords(locationPreset);
+          if (coordErr) {
+            return { ok: false, message: `所选预设位置坐标无效：${coordErr}` };
+          }
         }
       }
 
@@ -1129,6 +1292,25 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         };
       }
 
+      let pptInfo: any = null;
+      try {
+        pptInfo = await getPPTActiveInfo({
+          ...checkerAcc.params,
+          activeId: matchedActivity.activeId,
+          sentinel: deps.protocolSentinel,
+        });
+      } catch {
+        pptInfo = null;
+      }
+      const actCtx = extractPptContext(pptInfo, locationPreset || fallbackPreset);
+
+      if (req.mode === 'location' && !locationPreset && !actCtx.hasValidCenter) {
+        return {
+          ok: false,
+          message: '活动未下发中心点且尚未配置预设位置坐标，请先在设置页添加位置坐标',
+        };
+      }
+
       if (req.mode === 'gesture' || req.mode === 'password') {
         let validCode = false;
         try {
@@ -1153,6 +1335,8 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         }
       }
 
+      const signTypeLabel =
+        req.mode === 'gesture' ? '手势签到' : req.mode === 'password' ? '签到码签到' : '位置签到';
       const results: string[] = [];
       let okCount = 0;
       let skippedCount = 0;
@@ -1177,7 +1361,7 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         }
 
         try {
-          await preSign({
+          const preStatus = await preSign({
             ...acc.params,
             activeId: matchedActivity.activeId,
             courseId: matchedActivity.courseId,
@@ -1185,41 +1369,71 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
           });
 
           let msg: string;
-          if (req.mode === 'gesture') {
-            msg = await GestureSign({
-              ...acc.params,
-              name: acc.realname,
-              fid: acc.params.fid || '-1',
-              activeId: matchedActivity.activeId,
-              courseId: matchedActivity.courseId,
-              classId: matchedActivity.classId,
-              signCode: signCodeToUse,
-            });
-          } else if (req.mode === 'password') {
-            msg = await GeneralSign({
-              ...acc.params,
-              name: acc.realname,
-              fid: acc.params.fid || '-1',
-              activeId: matchedActivity.activeId,
-              courseId: matchedActivity.courseId,
-              classId: matchedActivity.classId,
-              signCode: signCodeToUse,
-            });
+          if (preStatus === 'ALREADY_SIGNED') {
+            msg = '[预签]您已签到过了';
+          } else if (preStatus === 'EXPIRED') {
+            msg = '[预签]签到已截止';
           } else {
-            msg = await LocationSign({
-              ...acc.params,
-              name: acc.realname,
-              fid: acc.params.fid || '-1',
-              activeId: matchedActivity.activeId,
-              courseId: matchedActivity.courseId,
-              classId: matchedActivity.classId,
-              lon: locationPreset!.lon,
-              lat: locationPreset!.lat,
-              address: locationPreset!.address,
-            });
+            const faceContext = await resolveOptionalFace(acc, actCtx.needFace);
+            if (req.mode === 'gesture') {
+              msg = await GestureSign({
+                ...acc.params,
+                name: acc.realname,
+                fid: acc.params.fid || '-1',
+                activeId: matchedActivity.activeId,
+                courseId: matchedActivity.courseId,
+                classId: matchedActivity.classId,
+                signCode: signCodeToUse,
+                location: actCtx.optionalLocation,
+                locationRange: pptInfo?.locationRange,
+                faceContext,
+              });
+            } else if (req.mode === 'password') {
+              msg = await GeneralSign({
+                ...acc.params,
+                name: acc.realname,
+                fid: acc.params.fid || '-1',
+                activeId: matchedActivity.activeId,
+                courseId: matchedActivity.courseId,
+                classId: matchedActivity.classId,
+                signCode: signCodeToUse,
+                location: actCtx.optionalLocation,
+                locationRange: pptInfo?.locationRange,
+                faceContext,
+              });
+            } else if (locationPreset) {
+              msg = await LocationSign({
+                ...acc.params,
+                name: acc.realname,
+                fid: acc.params.fid || '-1',
+                activeId: matchedActivity.activeId,
+                courseId: matchedActivity.courseId,
+                classId: matchedActivity.classId,
+                lon: locationPreset.lon,
+                lat: locationPreset.lat,
+                address: locationPreset.address,
+                activityCenter: actCtx.activityCenter,
+                locationRange: pptInfo?.locationRange,
+                faceContext,
+              });
+            } else {
+              msg = await LocationSign({
+                ...acc.params,
+                name: acc.realname,
+                fid: acc.params.fid || '-1',
+                activeId: matchedActivity.activeId,
+                courseId: matchedActivity.courseId,
+                classId: matchedActivity.classId,
+                presetAddress: [],
+                activityCenter: actCtx.activityCenter,
+                locationRange: pptInfo?.locationRange,
+                faceContext,
+              });
+            }
           }
 
-          const success = isSignSuccessResult(msg);
+          const outcome = classifySignOutcome(msg);
+          const success = outcome === 'SUCCESS' || outcome === 'ALREADY_SIGNED' || isSignSuccessResult(msg);
           if (success) {
             okCount += 1;
             deps.signedManager.markSigned(
@@ -1227,7 +1441,30 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
               { status: 'success', result: msg },
               acc.accountKey
             );
+            if (outcome === 'SUCCESS') {
+              deps.postVerifier.scheduleVerification({
+                activeId: matchedActivity.activeId,
+                courseId: matchedActivity.courseId,
+                classId: matchedActivity.classId,
+                accountKey: acc.accountKey,
+                cookies: acc.params,
+                signType: signTypeLabel,
+                title: matchedActivity.name || signTypeLabel,
+              });
+            }
           }
+          deps.onSignRecord?.({
+            activeId: matchedActivity.activeId,
+            accountKey: acc.accountKey,
+            accountLabel: accLabel,
+            courseId: matchedActivity.courseId,
+            classId: matchedActivity.classId,
+            courseName: matchedActivity.name || `活动 ${matchedActivity.activeId}`,
+            signType: signTypeLabel,
+            signedAt: new Date().toISOString(),
+            status: success ? 'success' : 'failed',
+            resultText: msg,
+          });
           results.push(`${accLabel}: ${msg}`);
         } catch (err: any) {
           results.push(`${accLabel}: 失败(${err?.message || err})`);
@@ -1244,6 +1481,52 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
               ? `补签：${skippedCount}/${denominator} 个账号已签跳过`
               : '补签未成功，请查看详情或打开学习通核实',
         detail: `活动：${matchedActivity.name || matchedActivity.activeId} | ${results.join('；')}`,
+      };
+    },
+
+    async loginAccount(req: AccountLoginRequest): Promise<AccountLoginResult> {
+      if (!deps.onAccountLogin) {
+        return { ok: false, message: '当前实例未绑定账号登录处理器' };
+      }
+      return deps.onAccountLogin(req);
+    },
+
+    async importIcsSchedule(req: IcsImportRequest): Promise<IcsImportResult> {
+      const cfg = deps.getPrimaryConfig();
+      const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
+      const availableCourses: Array<{ courseId: string; courseName?: string }> = [];
+      const seen = new Set<string>();
+      for (const acc of managed) {
+        for (const c of acc.courses || []) {
+          const cid = String(c.courseId || '').trim();
+          if (!cid || seen.has(cid)) continue;
+          seen.add(cid);
+          availableCourses.push({ courseId: cid, courseName: c.courseName });
+        }
+      }
+      const parsed = parseIcsSchedule(req.icsContent, {
+        termStartDate: req.termStartDate || cfg.schedule?.termStartDate,
+        availableCourses,
+      });
+      if (parsed.windows.length === 0) {
+        return {
+          ok: false,
+          message: parsed.warnings[0] || '未能从 .ics 文件解析出有效课程时间窗',
+          windows: [],
+          inferredTermStartDate: parsed.inferredTermStartDate,
+          totalEvents: parsed.totalEvents,
+          matchedCourseCount: 0,
+          warnings: parsed.warnings,
+        };
+      }
+      return {
+        ok: true,
+        message: `已从 .ics 解析出 ${parsed.windows.length} 条课表时间窗（自动匹配 ${parsed.matchedCourseCount} 条真实课程），请核对后点击「保存课表与联动」生效`,
+        windows: parsed.windows,
+        inferredTermStartDate: parsed.inferredTermStartDate,
+        totalEvents: parsed.totalEvents,
+        matchedCourseCount: parsed.matchedCourseCount,
+        warnings: parsed.warnings,
       };
     },
   };

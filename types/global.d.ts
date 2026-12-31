@@ -123,6 +123,8 @@ interface CourseType {
   courseId: string;
   classId: string;
   courseName?: string;
+  teacherName?: string;
+  ended?: boolean;
 }
 
 interface Activity {

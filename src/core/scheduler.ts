@@ -54,15 +54,30 @@ export interface CourseBackoffRecord {
   until: number;
 }
 
+export interface NextScheduledWindowInfo {
+  courseId: string;
+  courseName: string;
+  weekday: number;
+  startMinute: number;
+  endMinute: number;
+  startHHMM: string;
+  wakeHHMM: string;
+  startAtMs: number;
+  wakeAtMs: number;
+  academicWeek: number | null;
+}
+
 export interface SchedulerStatusSnapshot {
   mode: ScheduleMode;
   strictScheduleMode: boolean;
+  strictIdle: boolean;
   courseWhitelistCount: number;
   termStartDate?: string;
   currentAcademicWeek: number | null;
   now: number;
   hotCourseIds: string[];
   activeWindows: CourseTimeWindow[];
+  nextWindow: NextScheduledWindowInfo | null;
   backedOffCourses: Array<CourseBackoffRecord & { remainingMs: number }>;
   nextRunAt: number | null;
   lastDelayMs: number | null;
@@ -526,6 +541,72 @@ export class AdaptiveScheduler {
   }
 
   /**
+   * 按北京时间计算下一节即将开始的上课时间窗（兼容单双周/分段周次与提前开扫时间）
+   */
+  public computeNextWindow(now: Date = new Date()): NextScheduledWindowInfo | null {
+    const allWindows = this.getAllWindows();
+    if (allWindows.length === 0) return null;
+
+    const nowMs = now.getTime();
+    const bjOffsetMs = 8 * 60 * 60 * 1000;
+    const bjNow = new Date(nowMs + bjOffsetMs);
+    const bjYear = bjNow.getUTCFullYear();
+    const bjMonth = bjNow.getUTCMonth();
+    const bjDate = bjNow.getUTCDate();
+    const bjDayStartUtcMs = Date.UTC(bjYear, bjMonth, bjDate) - bjOffsetMs;
+    const leadMinutes = Math.max(0, Math.round(this.hotLeadMinutes));
+
+    const fmtHHMM = (min: number): string => {
+      const m = ((Math.round(min) % 1440) + 1440) % 1440;
+      const h = Math.floor(m / 60);
+      const mm = m % 60;
+      return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    };
+
+    let best: NextScheduledWindowInfo | null = null;
+    // 最多向前瞻看 60 天，足以跨过单双周、假期与分段周次
+    for (let dayOffset = 0; dayOffset < 60; dayOffset++) {
+      const dayMidnightMs = bjDayStartUtcMs + dayOffset * 24 * 60 * 60 * 1000;
+      const probeDate = new Date(dayMidnightMs + 12 * 60 * 60 * 1000); // 当日北京时间 12:00
+      const probeBj = new Date(probeDate.getTime() + bjOffsetMs);
+      const jsDay = probeBj.getUTCDay();
+      const weekday = jsDay === 0 ? 7 : jsDay;
+      const academicWeek = getBeijingAcademicWeek(probeDate, this.termStartDate);
+
+      for (const win of allWindows) {
+        if (win.weekday !== weekday) continue;
+        if (!isWeekInSpec(win.weeks, academicWeek)) continue;
+
+        const startAtMs = dayMidnightMs + win.startMinute * 60 * 1000;
+        const wakeAtMs = startAtMs - leadMinutes * 60 * 1000;
+        // 仅选取尚未开始上课（startAtMs > nowMs）的最近一节
+        if (startAtMs <= nowMs) continue;
+
+        if (!best || startAtMs < best.startAtMs) {
+          const cid = String(win.courseId || '').trim();
+          best = {
+            courseId: cid,
+            courseName:
+              win.courseName ||
+              (!cid || cid === '*' || cid.startsWith('manual_') ? '上课热窗' : `课程 ${cid}`),
+            weekday,
+            startMinute: win.startMinute,
+            endMinute: win.endMinute,
+            startHHMM: fmtHHMM(win.startMinute),
+            wakeHHMM: fmtHHMM(win.startMinute - leadMinutes),
+            startAtMs,
+            wakeAtMs,
+            academicWeek,
+          };
+        }
+      }
+      if (best) break;
+    }
+
+    return best;
+  }
+
+  /**
    * 输出供仪表盘/日志展示的实时调度状态快照
    */
   public getStatusSnapshot(now: Date = new Date()): SchedulerStatusSnapshot {
@@ -536,9 +617,13 @@ export class AdaptiveScheduler {
     const activeHotIds = Array.from(new Set(activeWindows.map((w) => String(w.courseId))));
     const keepaliveRemainingSec = this.getKeepaliveRemainingSec(nowMs);
     const isKeepaliveBoost = keepaliveRemainingSec > 0;
+    const strictIdle =
+      this.strictScheduleMode && !isKeepaliveBoost && activeHotIds.length === 0;
 
     let mode: ScheduleMode;
-    if (isKeepaliveBoost || activeHotIds.length > 0) {
+    if (strictIdle) {
+      mode = 'SLEEP';
+    } else if (isKeepaliveBoost || activeHotIds.length > 0) {
       mode = 'HOT_WINDOW';
     } else if (this.isSleepMinute(minuteOfDay)) {
       mode = 'SLEEP';
@@ -573,12 +658,14 @@ export class AdaptiveScheduler {
     return {
       mode,
       strictScheduleMode: this.strictScheduleMode,
+      strictIdle,
       courseWhitelistCount: this.courseWhitelist.length,
       ...(this.termStartDate ? { termStartDate: this.termStartDate } : {}),
       currentAcademicWeek: getBeijingAcademicWeek(now, this.termStartDate),
       now: nowMs,
       hotCourseIds: activeHotIds,
       activeWindows: effectiveActiveWindows,
+      nextWindow: this.computeNextWindow(now),
       backedOffCourses,
       nextRunAt: this.lastNextRunAt,
       lastDelayMs: this.lastDelayMs,
