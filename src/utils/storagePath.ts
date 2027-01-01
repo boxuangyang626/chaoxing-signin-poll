@@ -109,7 +109,7 @@ export interface AtomicWriteOptions {
  */
 export function atomicWriteFileSync(
   filePath: string,
-  content: string,
+  content: string | Buffer,
   modeOrOptions: number | AtomicWriteOptions = 0o600
 ): void {
   const opts: AtomicWriteOptions =
@@ -123,7 +123,11 @@ export function atomicWriteFileSync(
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    if (Buffer.isBuffer(content)) {
+      fs.writeFileSync(tmpPath, content, { mode });
+    } else {
+      fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    }
     let renamed = false;
     for (let attempt = 1; attempt <= maxRenameRetries; attempt++) {
       try {

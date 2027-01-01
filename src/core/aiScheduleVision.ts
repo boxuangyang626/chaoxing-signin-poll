@@ -1,23 +1,11 @@
 import { DashboardScheduleWindow } from '../dashboard/server';
 import { normalizeWeeksField, parseTimeStringToMinute } from '../protocol/actions/schedule';
+import { callUnifiedAi, UnifiedAiFetchImpl, UnifiedAiFetchResponse } from './aiProvider';
 
 export const DEFAULT_GEMINI_VISION_MODEL = 'gemini-2.5-flash';
 
-export interface GeminiVisionFetchResponse {
-  ok: boolean;
-  status: number;
-  text(): Promise<string>;
-}
-
-export type GeminiVisionFetchImpl = (
-  url: string,
-  init: {
-    method: string;
-    headers: Record<string, string>;
-    body: string;
-    signal?: AbortSignal;
-  }
-) => Promise<GeminiVisionFetchResponse>;
+export type GeminiVisionFetchResponse = UnifiedAiFetchResponse;
+export type GeminiVisionFetchImpl = UnifiedAiFetchImpl;
 
 export interface AvailableCourseMatchCandidate {
   courseId: string;
@@ -27,8 +15,9 @@ export interface AvailableCourseMatchCandidate {
 export interface ImageScheduleParseRequest {
   imageBase64: string;
   mimeType?: string;
-  apiKey: string;
+  apiKey?: string;
   model?: string;
+  aiConfig?: AiConfig;
   termStartDate?: string;
   availableCourses?: AvailableCourseMatchCandidate[];
   timeoutMs?: number;
@@ -254,20 +243,9 @@ function normalizeDaysArray(raw: unknown): number[] {
   return Array.from(days).sort((a, b) => a - b);
 }
 
-export async function parseScheduleFromImageWithGemini(
+export async function parseScheduleFromImageWithAi(
   req: ImageScheduleParseRequest
 ): Promise<ImageScheduleParseResult> {
-  const apiKey = String(req.apiKey || '').trim();
-  if (!apiKey) {
-    return {
-      ok: false,
-      message: '尚未配置免费 Gemini API Key，请先在「配置与诊断 -> 免费 AI 视觉识别」中填写后再试',
-      windows: [],
-      matchedCourseCount: 0,
-      warnings: [],
-    };
-  }
-
   const img = parseImageBase64Payload(req.imageBase64, req.mimeType);
   if (!img) {
     return {
@@ -279,8 +257,16 @@ export async function parseScheduleFromImageWithGemini(
     };
   }
 
-  const model = String(req.model || DEFAULT_GEMINI_VISION_MODEL).trim() || DEFAULT_GEMINI_VISION_MODEL;
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const effectiveAiConfig: AiConfig = req.aiConfig
+    ? req.aiConfig
+    : {
+      provider: 'gemini',
+      apiKey: String(req.apiKey || '').trim(),
+      geminiApiKey: String(req.apiKey || '').trim(),
+      visionModel: String(req.model || DEFAULT_GEMINI_VISION_MODEL).trim() || DEFAULT_GEMINI_VISION_MODEL,
+      geminiModel: String(req.model || DEFAULT_GEMINI_VISION_MODEL).trim() || DEFAULT_GEMINI_VISION_MODEL,
+    };
+
   const courseListHint =
     Array.isArray(req.availableCourses) && req.availableCourses.length > 0
       ? `已知学生本学期超星课程名列表（尽量优先对齐这些名称）：${req.availableCourses
@@ -304,97 +290,27 @@ export async function parseScheduleFromImageWithGemini(
     .filter(Boolean)
     .join('\n');
 
-  const payload = {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { text: prompt },
-          {
-            inline_data: {
-              mime_type: img.mimeType,
-              data: img.base64,
-            },
-          },
-        ],
-      },
-    ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: 'application/json',
-    },
-  };
+  const aiResp = await callUnifiedAi({
+    aiConfig: effectiveAiConfig,
+    userPrompt: prompt,
+    image: { mimeType: img.mimeType, base64: img.base64 },
+    temperature: 0.1,
+    expectJson: true,
+    timeoutMs: req.timeoutMs || 35000,
+    fetchImpl: req.fetchImpl,
+  });
 
-  const fetchFn: GeminiVisionFetchImpl =
-    req.fetchImpl ||
-    ((url, init) => (globalThis as any).fetch(url, init));
-
-  const controller = new AbortController();
-  const timeoutMs = Math.max(5000, Math.min(60000, req.timeoutMs || 35000));
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref();
-
-  let rawResponseText = '';
-  try {
-    const resp = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    rawResponseText = await resp.text();
-    if (!resp.ok) {
-      let errHint = `HTTP ${resp.status}`;
-      try {
-        const parsedErr = JSON.parse(rawResponseText);
-        if (parsedErr?.error?.message) {
-          errHint = `${errHint}: ${String(parsedErr.error.message).slice(0, 140)}`;
-        }
-      } catch {
-        // 忽略错误体解析失败
-      }
-      return {
-        ok: false,
-        message: `Gemini 视觉接口调用失败（${errHint}），请确认 API Key 有效且当前网络可访问 Gemini API`,
-        windows: [],
-        matchedCourseCount: 0,
-        warnings: [],
-      };
-    }
-  } catch (err: any) {
-    const isAbort = err?.name === 'AbortError';
+  if (!aiResp.ok) {
     return {
       ok: false,
-      message: isAbort
-        ? 'Gemini 视觉识别超时，请压缩图片或稍后重试'
-        : `Gemini 视觉接口网络异常：${String(err?.message || err).slice(0, 120)}`,
+      message: aiResp.errorMessage || 'AI 视觉识图失败，请检查配置与网络连接',
       windows: [],
       matchedCourseCount: 0,
       warnings: [],
     };
-  } finally {
-    clearTimeout(timer);
   }
 
-  let candidateText = rawResponseText;
-  try {
-    const outer = JSON.parse(rawResponseText);
-    const parts = outer?.candidates?.[0]?.content?.parts;
-    if (Array.isArray(parts)) {
-      const joined = parts
-        .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-        .filter(Boolean)
-        .join('\n');
-      if (joined) candidateText = joined;
-    }
-  } catch {
-    // 直接按文本解析
-  }
-
-  const extracted = extractJsonObjectFromText(candidateText);
+  const extracted = extractJsonObjectFromText(aiResp.text);
   if (!extracted || !Array.isArray(extracted.windows)) {
     return {
       ok: false,
@@ -482,6 +398,54 @@ export async function parseScheduleFromImageWithGemini(
   };
 }
 
+export async function parseScheduleFromImageWithGemini(
+  req: ImageScheduleParseRequest
+): Promise<ImageScheduleParseResult> {
+  return parseScheduleFromImageWithAi(req);
+}
+
+export async function extractSignCodeFromImageWithAi(options: {
+  imageBase64: string;
+  mimeType?: string;
+  apiKey?: string;
+  model?: string;
+  aiConfig?: AiConfig;
+  fetchImpl?: GeminiVisionFetchImpl;
+}): Promise<{ mode: 'password' | 'gesture'; code: string } | null> {
+  const img = parseImageBase64Payload(options.imageBase64, options.mimeType);
+  if (!img) return null;
+
+  const effectiveAiConfig: AiConfig = options.aiConfig
+    ? options.aiConfig
+    : {
+      provider: 'gemini',
+      apiKey: String(options.apiKey || '').trim(),
+      geminiApiKey: String(options.apiKey || '').trim(),
+      visionModel: String(options.model || DEFAULT_GEMINI_VISION_MODEL).trim() || DEFAULT_GEMINI_VISION_MODEL,
+      geminiModel: String(options.model || DEFAULT_GEMINI_VISION_MODEL).trim() || DEFAULT_GEMINI_VISION_MODEL,
+    };
+
+  const aiResp = await callUnifiedAi({
+    aiConfig: effectiveAiConfig,
+    userPrompt:
+      '从这张课堂截图中提取超星签到码（4-8位数字/字母）或九宫格手势序号（1-9不重复数字）。仅返回 JSON：{"mode":"password或gesture或none","code":"提取出的码"}',
+    image: { mimeType: img.mimeType, base64: img.base64 },
+    temperature: 0,
+    expectJson: true,
+    timeoutMs: 18000,
+    fetchImpl: options.fetchImpl,
+  });
+
+  if (!aiResp.ok) return null;
+  const parsed = extractJsonObjectFromText(aiResp.text);
+  const mode = String(parsed?.mode || '').trim().toLowerCase();
+  const code = String(parsed?.code || '').trim();
+  if ((mode === 'password' || mode === 'gesture') && code.length >= 2 && code.length <= 12) {
+    return { mode, code };
+  }
+  return null;
+}
+
 export async function extractSignCodeFromImageWithGemini(options: {
   imageBase64: string;
   mimeType?: string;
@@ -489,73 +453,5 @@ export async function extractSignCodeFromImageWithGemini(options: {
   model?: string;
   fetchImpl?: GeminiVisionFetchImpl;
 }): Promise<{ mode: 'password' | 'gesture'; code: string } | null> {
-  const apiKey = String(options.apiKey || '').trim();
-  const img = parseImageBase64Payload(options.imageBase64, options.mimeType);
-  if (!apiKey || !img) return null;
-
-  const model = String(options.model || DEFAULT_GEMINI_VISION_MODEL).trim() || DEFAULT_GEMINI_VISION_MODEL;
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const fetchFn: GeminiVisionFetchImpl =
-    options.fetchImpl || ((url, init) => (globalThis as any).fetch(url, init));
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 18000);
-  timer.unref();
-
-  try {
-    const resp = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text:
-                  '从这张课堂截图中提取超星签到码（4-8位数字/字母）或九宫格手势序号（1-9不重复数字）。仅返回 JSON：{"mode":"password或gesture或none","code":"提取出的码"}',
-              },
-              {
-                inline_data: {
-                  mime_type: img.mimeType,
-                  data: img.base64,
-                },
-              },
-            ],
-          },
-        ],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: 'application/json',
-        },
-      }),
-      signal: controller.signal,
-    });
-    if (!resp.ok) return null;
-    const raw = await resp.text();
-    let text = raw;
-    try {
-      const outer = JSON.parse(raw);
-      const joined = (outer?.candidates?.[0]?.content?.parts || [])
-        .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-        .join('\n');
-      if (joined) text = joined;
-    } catch {
-      // ignore
-    }
-    const parsed = extractJsonObjectFromText(text);
-    const mode = String(parsed?.mode || '').trim().toLowerCase();
-    const code = String(parsed?.code || '').trim();
-    if ((mode === 'password' || mode === 'gesture') && code.length >= 2 && code.length <= 12) {
-      return { mode, code };
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  return extractSignCodeFromImageWithAi(options);
 }

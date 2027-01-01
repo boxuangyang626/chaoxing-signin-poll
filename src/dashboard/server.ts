@@ -1,6 +1,14 @@
 import crypto from 'crypto';
 import http, { IncomingMessage, Server, ServerResponse } from 'http';
 import { AddressInfo, Socket } from 'net';
+import { normalizeAiProviderId } from '../core/aiProvider';
+import {
+  AssistantIntakeRequest,
+  AssistantMessageRequest,
+  AssistantReply,
+  AssistantStateResponse,
+  AssistantUndoResult,
+} from '../core/assistantGuide';
 import { CourseAttendanceSummary } from '../core/attendanceLedger';
 import { EncryptedBackupEnvelope } from '../core/backupSnapshot';
 import { AcademicDdlItem } from '../core/homeworkRadar';
@@ -154,6 +162,14 @@ export interface DashboardWebhookView {
 }
 
 export interface DashboardAiView {
+  provider?: AiProviderId;
+  baseUrl?: string;
+  chatModel?: string;
+  visionModel?: string;
+  hasApiKey?: boolean;
+  apiKeyMasked?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
   hasGeminiApiKey?: boolean;
   geminiApiKeyMasked?: string;
   geminiApiKey?: string;
@@ -386,6 +402,10 @@ export interface DashboardDataProvider {
   getCourseLedgerSummary?(): CourseAttendanceSummary[] | Promise<CourseAttendanceSummary[]>;
   exportEncryptedBackup?(req: BackupExportRequest): Promise<BackupExportResult>;
   importEncryptedBackup?(req: BackupImportRequest): Promise<BackupImportResult>;
+  getAssistantState?(): AssistantStateResponse | Promise<AssistantStateResponse>;
+  handleAssistantMessage?(req: AssistantMessageRequest): Promise<AssistantReply>;
+  handleAssistantIntake?(req: AssistantIntakeRequest): Promise<AssistantReply>;
+  undoLastAssistantAction?(undoId?: string): Promise<AssistantUndoResult>;
 }
 
 export interface LocalDashboardServerOptions {
@@ -618,6 +638,22 @@ export function validateConfigPatch(patch: Partial<DashboardEditableConfig>): st
     }
   }
 
+  if (patch.ai !== undefined) {
+    if (!patch.ai || typeof patch.ai !== 'object') {
+      errors.push('ai 配置必须是对象');
+    } else {
+      if (patch.ai.provider !== undefined && !normalizeAiProviderId(patch.ai.provider)) {
+        errors.push('ai.provider 不受支持，请从预设厂商中选择');
+      }
+      if (patch.ai.baseUrl !== undefined) {
+        const rawBase = String(patch.ai.baseUrl || '').trim();
+        if (rawBase && !/^https?:\/\/.+/i.test(rawBase)) {
+          errors.push('ai.baseUrl 必须以 http:// 或 https:// 开头');
+        }
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -660,6 +696,23 @@ function sanitizeConfigForResponse(config: DashboardEditableConfig): DashboardEd
 
   const safeAi = config.ai
     ? {
+      provider: config.ai.provider || 'zhipu',
+      baseUrl: config.ai.baseUrl || '',
+      chatModel: config.ai.chatModel || '',
+      visionModel: config.ai.visionModel || '',
+      hasApiKey: Boolean(
+        config.ai.hasApiKey ||
+        config.ai.apiKey ||
+        config.ai.apiKeyMasked ||
+        config.ai.hasGeminiApiKey ||
+        config.ai.geminiApiKey ||
+        config.ai.geminiApiKeyMasked
+      ),
+      apiKeyMasked:
+        config.ai.apiKeyMasked ||
+        (config.ai.apiKey ? maskSecret(config.ai.apiKey, 4, 4) : '') ||
+        config.ai.geminiApiKeyMasked ||
+        (config.ai.geminiApiKey ? maskSecret(config.ai.geminiApiKey, 4, 4) : ''),
       hasGeminiApiKey: Boolean(config.ai.hasGeminiApiKey || config.ai.geminiApiKey || config.ai.geminiApiKeyMasked),
       geminiApiKeyMasked:
         config.ai.geminiApiKeyMasked ||
@@ -1297,7 +1350,7 @@ export class LocalDashboardServer {
     }
     this.clearAuthFailure(clientIp);
 
-    let version = 'v7.0.0';
+    let version = 'v7.1.0';
     try {
       const ov = await this.provider.getOverview();
       if (ov && ov.version) {
@@ -1799,6 +1852,91 @@ export class LocalDashboardServer {
       return;
     }
 
+    if (pathname === '/api/assistant/state' && method === 'GET') {
+      if (!this.provider.getAssistantState) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用内置向导助手' }, nonce);
+        return;
+      }
+      const state = await this.provider.getAssistantState();
+      this.writeJson(res, 200, state, nonce);
+      return;
+    }
+
+    if (pathname === '/api/assistant/message' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+      if (!this.provider.handleAssistantMessage) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用内置向导助手对话' }, nonce);
+        return;
+      }
+      const rawAction = typeof body.action === 'string' ? body.action.trim() : '';
+      const validAction =
+        rawAction === 'enable_strict_schedule' ||
+        rawAction === 'keepalive_45' ||
+        rawAction === 'trigger_scan' ||
+        rawAction === 'run_diagnostics'
+          ? rawAction
+          : undefined;
+      const result = await this.provider.handleAssistantMessage({
+        text: typeof body.text === 'string' ? body.text : undefined,
+        ...(validAction ? { action: validAction } : {}),
+      });
+      if (result.ok && result.undo) {
+        this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/assistant/intake' && method === 'POST') {
+      const body = await readJsonBody(
+        req,
+        Math.max(this.maxBodyBytes, MAX_IMAGE_BODY_BYTES),
+        Math.max(this.bodyTimeoutMs, 25000)
+      );
+      if (!this.provider.handleAssistantIntake) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用小助手万能投递箱' }, nonce);
+        return;
+      }
+      const rawTarget = typeof body.imageTarget === 'string' ? body.imageTarget.trim() : '';
+      const imageTarget =
+        rawTarget === 'face' || rawTarget === 'photo' || rawTarget === 'schedule'
+          ? rawTarget
+          : undefined;
+      const result = await this.provider.handleAssistantIntake({
+        fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+        mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+        textContent: typeof body.textContent === 'string' ? body.textContent : undefined,
+        base64Data: typeof body.base64Data === 'string' ? body.base64Data : undefined,
+        confirm: Boolean(body.confirm),
+        ...(imageTarget ? { imageTarget } : {}),
+        passphrase: typeof body.passphrase === 'string' ? body.passphrase : undefined,
+        decodedQrText: typeof body.decodedQrText === 'string' ? body.decodedQrText : undefined,
+        addressLabel: typeof body.addressLabel === 'string' ? body.addressLabel : undefined,
+      });
+      if (result.ok && (result.undo || result.detectedKind === 'backup')) {
+        this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
+    if (pathname === '/api/assistant/undo' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs).catch(
+        () => ({} as Record<string, unknown>)
+      );
+      if (!this.provider.undoLastAssistantAction) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用小助手一键撤销' }, nonce);
+        return;
+      }
+      const undoId = typeof body.undoId === 'string' ? body.undoId.trim() : undefined;
+      const result = await this.provider.undoLastAssistantAction(undoId);
+      if (result.ok) {
+        this.publishEvent('config_updated', { updatedAt: new Date().toISOString() });
+      }
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
     if (
       pathname === '/api/overview' ||
       pathname === '/api/records' ||
@@ -1823,7 +1961,11 @@ export class LocalDashboardServer {
       pathname === '/api/academic/radar/scan' ||
       pathname === '/api/ledger/summary' ||
       pathname === '/api/backup/export' ||
-      pathname === '/api/backup/import'
+      pathname === '/api/backup/import' ||
+      pathname === '/api/assistant/state' ||
+      pathname === '/api/assistant/message' ||
+      pathname === '/api/assistant/intake' ||
+      pathname === '/api/assistant/undo'
     ) {
       this.writeJson(res, 405, { ok: false, error: 'method_not_allowed', message: '请求方法不受支持' }, nonce);
       return;

@@ -358,7 +358,7 @@ async function main() {
       assert.strictEqual(htmlRes.status, 200);
       assert.ok(htmlRes.body.includes('AI 截图识课表'));
       assert.ok(htmlRes.body.includes('btn-copy-scriptable-code'));
-      assert.ok(htmlRes.body.includes('cfg-gemini-key'));
+      assert.ok(htmlRes.body.includes('cfg-ai-key') || htmlRes.body.includes('cfg-gemini-key'));
       console.log('  [PASS] 4. HTTP 端到端接口与 PWA 入口验证通过');
     } finally {
       await server.stop();

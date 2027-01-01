@@ -184,7 +184,9 @@ async function main() {
     // =========================================================================
     // 招式 1：PWA 内联 JS 真执行 + 前后端字段/事件契约校验
     // =========================================================================
-    const html = renderDashboardHtml({ nonce: 'stage12nonce', title: '爆炸半径自检', version: 'v7.0.0' });
+    const html = renderDashboardHtml({ nonce: 'stage12nonce', title: '爆炸半径自检', version: 'v7.1.0' });
+    assert.strictEqual(/\sstyle="/i.test(html), false, 'renderDashboardHtml 严禁包含任何行内 style="..." 属性');
+    assert.strictEqual(/\sonclick=/i.test(html), false, 'renderDashboardHtml 严禁包含任何内联 onclick= 属性');
     const scriptMatch = /<script nonce="stage12nonce">([\s\S]*?)<\/script>/.exec(html);
     assert.ok(scriptMatch && scriptMatch[1], '未能从 renderDashboardHtml 提取内联脚本');
     const inlineScript = scriptMatch[1];
@@ -314,9 +316,47 @@ async function main() {
         scheduleWindows: [{ days: [1], start: '08:00', end: '09:40', courseId: '2001', courseName: '水力学', weeks: '1-16' }],
         bark: { enabled: true, serverUrl: 'https://api.day.app', deviceKeyMasked: 'ABC***XYZ' },
         mail: { enabled: false, host: '', port: 465 },
-        ai: { hasGeminiApiKey: true, geminiApiKeyMasked: 'AIza***7890', geminiModel: 'gemini-2.5-flash' },
+        ai: {
+          provider: 'zhipu',
+          baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+          chatModel: 'glm-4-flash',
+          visionModel: 'glm-4v-flash',
+          hasApiKey: true,
+          apiKeyMasked: 'Zhip***7890',
+          hasGeminiApiKey: true,
+          geminiApiKeyMasked: 'AIza***7890',
+          geminiModel: 'gemini-2.5-flash',
+        },
         homeworkRadarEnabled: true,
         imWatcherEnabled: false,
+      },
+      '/api/assistant/state': {
+        ok: true,
+        readyCount: 3,
+        totalSteps: 5,
+        pendingCount: 2,
+        alertCount: 1,
+        badgeCount: 3,
+        rateLimitedCount: 2,
+        backupExportCount: 0,
+        aiReady: true,
+        aiProviderName: '智谱清言 BigModel（免费首选）',
+        steps: [
+          { id: 'account_login', index: 1, title: '登录超星账号', done: true, summary: '已在线', actionLabel: '去登录', actionTab: 'config' },
+          { id: 'bark_notify', index: 4, title: '配置 Bark', done: false, summary: '待配置', actionLabel: '去配置', actionTab: 'config' },
+        ],
+        nextStep: { id: 'bark_notify', index: 4, title: '配置 Bark', done: false, summary: '待配置', actionLabel: '去配置', actionTab: 'config' },
+        diagnostics: [
+          {
+            id: 'diag_rate_limit',
+            level: 'warn',
+            title: '近期触发限流退避（2 次）且未开严格课表',
+            summary: '建议一键开启严格课表模式',
+            actions: [{ label: '一键开启严格课表模式', kind: 'enable_strict_schedule', variant: 'primary' }],
+          },
+        ],
+        lastUndo: null,
+        quickCapsules: [{ label: '体检当前状态', text: '帮我体检一下当前配置状态' }],
       },
       '/api/academic/radar': {
         ok: true,
@@ -402,11 +442,36 @@ async function main() {
     vm.runInNewContext(inlineScript, vmSandbox, { timeout: 2000 });
     await new Promise((r) => setTimeout(r, 30));
 
-    // 校验真渲染出了学业雷达和分课程出勤账本（若缺少 formatTime 会直接抛 ReferenceError 中断）
+    // 校验真渲染出了学业雷达、分课程出勤账本、新 AI 配置表单回填与向导助手抽屉 Chrome
     const radarDom = domById.get('academic-radar-list');
     assert.ok(radarDom && radarDom.children.length > 0, 'renderAcademicRadarAndLedger 必须无报错完成渲染');
     const ledgerDom = domById.get('course-ledger-list');
     assert.ok(ledgerDom && ledgerDom.children.length > 0, '分课程出勤账本必须无报错完成渲染');
+    assert.strictEqual(domById.get('cfg-ai-provider')?.value, 'zhipu', 'renderConfigForm 必须正确回填 ai.provider');
+    assert.strictEqual(domById.get('cfg-ai-chat-model')?.value, 'glm-4-flash', 'renderConfigForm 必须正确回填 ai.chatModel');
+    assert.strictEqual(domById.get('cfg-ai-vision-model')?.value, 'glm-4v-flash', 'renderConfigForm 必须正确回填 ai.visionModel');
+    assert.strictEqual(domById.get('assistant-fab-badge')?.textContent, '3', '向导助手角标必须正确渲染待办+告警数');
+    assert.ok(
+      html.includes('id="assistant-drawer" class="assistant-drawer"'),
+      '向导助手抽屉初始 HTML 绝不能带 open 类'
+    );
+    assert.strictEqual(
+      Boolean(domById.get('assistant-drawer')?.classList.contains('open')),
+      false,
+      '向导助手抽屉默认绝不能自动弹出'
+    );
+    // 模拟点击右下角向导助手按钮展开抽屉，验证欢迎气泡与关闭正常执行无异常
+    const fabListeners = domById.get('assistant-fab')?.listeners?.click || [];
+    assert.ok(fabListeners.length > 0, 'assistant-fab 必须绑定点击事件');
+    fabListeners.forEach((fn) => fn());
+    assert.strictEqual(
+      Boolean(domById.get('assistant-drawer')?.classList.contains('open')),
+      true,
+      '点击向导助手按钮后应展开抽屉'
+    );
+    assert.ok((domById.get('assistant-messages')?.children.length || 0) > 0, '展开抽屉后应渲染欢迎气泡');
+    assert.ok((domById.get('assistant-diag-list')?.children.length || 0) > 0, '异常自诊直修卡必须完成渲染');
+    assert.ok((domById.get('assistant-capsules')?.children.length || 0) > 0, '快捷胶囊必须完成渲染');
 
     // 1.3 校验前端 Scriptable 代码引用的 data.nextClass.* 字段与后端真实返回完全一致
     const widgetFieldMatches = Array.from(inlineScript.matchAll(/data\.nextClass\.([a-zA-Z0-9_]+)/g)).map(
@@ -457,7 +522,15 @@ async function main() {
       notifications: { bark: { enabled: true, serverUrl: 'https://api.day.app', deviceKey: 'MOCK_BARK_KEY_XYZ' } },
       schedule: { enabled: true, strictScheduleMode: true, termStartDate: '2026-03-02', windows: [] },
       multiAccount: { enabled: false, staggerMinSec: 3, staggerMaxSec: 18 },
-      ai: { geminiApiKey: 'AIzaSyPersistTestKey999999', geminiModel: 'gemini-2.5-flash' },
+      ai: {
+        provider: 'zhipu',
+        apiKey: 'ZhipuPersistTestKey999999',
+        baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        chatModel: 'glm-4-flash',
+        visionModel: 'glm-4v-flash',
+        geminiApiKey: 'AIzaSyPersistTestKey999999',
+        geminiModel: 'gemini-2.5-flash',
+      },
       homeworkRadar: { enabled: false, intervalHours: 12 },
       imWatcher: { enabled: true },
     };
@@ -471,6 +544,11 @@ async function main() {
 
     // 模拟冷重启重读
     let runtimeConfig = buildPollConfigFromUser(getStoredUser(testPhone));
+    assert.strictEqual(runtimeConfig.ai?.provider, 'zhipu');
+    assert.strictEqual(runtimeConfig.ai?.apiKey, 'ZhipuPersistTestKey999999');
+    assert.strictEqual(runtimeConfig.ai?.baseUrl, 'https://open.bigmodel.cn/api/paas/v4');
+    assert.strictEqual(runtimeConfig.ai?.chatModel, 'glm-4-flash');
+    assert.strictEqual(runtimeConfig.ai?.visionModel, 'glm-4v-flash');
     assert.strictEqual(runtimeConfig.ai?.geminiApiKey, 'AIzaSyPersistTestKey999999');
     assert.strictEqual(runtimeConfig.homeworkRadar?.enabled, false);
     assert.strictEqual(runtimeConfig.imWatcher?.enabled, true);
@@ -539,6 +617,11 @@ async function main() {
 
     // 最终冷读校验零字段丢失
     const finalStored = buildPollConfigFromUser(getStoredUser(testPhone));
+    assert.strictEqual(finalStored.ai?.provider, 'zhipu', 'ai.provider 不得在任何写盘入口丢失');
+    assert.strictEqual(finalStored.ai?.apiKey, 'ZhipuPersistTestKey999999', 'ai.apiKey 不得在任何写盘入口丢失');
+    assert.strictEqual(finalStored.ai?.baseUrl, 'https://open.bigmodel.cn/api/paas/v4', 'ai.baseUrl 不得丢失');
+    assert.strictEqual(finalStored.ai?.chatModel, 'glm-4-flash', 'ai.chatModel 不得丢失');
+    assert.strictEqual(finalStored.ai?.visionModel, 'glm-4v-flash', 'ai.visionModel 不得丢失');
     assert.strictEqual(finalStored.ai?.geminiApiKey, 'AIzaSyPersistTestKey999999', 'ai.geminiApiKey 不得在任何写盘入口丢失');
     assert.strictEqual(finalStored.homeworkRadar?.enabled, false, 'homeworkRadar 不得丢失');
     assert.strictEqual(finalStored.imWatcher?.enabled, true, 'imWatcher 不得丢失');

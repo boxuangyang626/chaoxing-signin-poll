@@ -7,10 +7,11 @@ import { parseChaoxingQRCode } from '../protocol/actions/qrcode';
 import { decodeImageToGrayAndAlpha } from '../protocol/captcha';
 import { getRepoRootDir } from '../utils/storagePath';
 import {
-  extractSignCodeFromImageWithGemini,
+  extractSignCodeFromImageWithAi,
   GeminiVisionFetchImpl,
   parseImageBase64Payload,
 } from './aiScheduleVision';
+import { resolveEffectiveAiConfig } from './aiProvider';
 
 export interface QuickIntakeRequest {
   text?: string;
@@ -223,6 +224,7 @@ export async function processQuickIntake(
   req: QuickIntakeRequest,
   deps: {
     executeManualSign: (manualReq: ManualSignRequest) => Promise<ManualSignResult>;
+    aiConfig?: AiConfig;
     geminiApiKey?: string;
     geminiModel?: string;
     fetchImpl?: GeminiVisionFetchImpl;
@@ -251,13 +253,23 @@ export async function processQuickIntake(
       }
     }
 
-    // 2. 若图中非二维码，且用户配置了免费 Gemini Key，可选走视觉识别提取签到码/手势码
-    if (!intent && deps.geminiApiKey) {
-      const aiCode = await extractSignCodeFromImageWithGemini({
+    // 2. 若图中非二维码，且用户配置了支持视觉的 AI 底座（智谱/通义千问/硅基流动/Ollama/Gemini），可选走视觉识别提取签到码/手势码
+    const effectiveAiCfg: AiConfig | undefined =
+      deps.aiConfig ||
+      (deps.geminiApiKey
+        ? {
+          provider: 'gemini',
+          apiKey: deps.geminiApiKey,
+          geminiApiKey: deps.geminiApiKey,
+          visionModel: deps.geminiModel,
+          geminiModel: deps.geminiModel,
+        }
+        : undefined);
+    if (!intent && effectiveAiCfg && resolveEffectiveAiConfig(effectiveAiCfg).readyForVision) {
+      const aiCode = await extractSignCodeFromImageWithAi({
         imageBase64: req.imageBase64,
         mimeType: imgParts.mimeType,
-        apiKey: deps.geminiApiKey,
-        model: deps.geminiModel,
+        aiConfig: effectiveAiCfg,
         fetchImpl: deps.fetchImpl,
       });
       if (aiCode) {

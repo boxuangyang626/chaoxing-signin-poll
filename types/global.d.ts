@@ -84,7 +84,21 @@ interface MultiAccountConfig {
   staggerMaxSec?: number;
 }
 
+type AiProviderId =
+  | 'zhipu'
+  | 'dashscope'
+  | 'siliconflow'
+  | 'deepseek'
+  | 'ollama'
+  | 'custom'
+  | 'gemini';
+
 interface AiConfig {
+  provider?: AiProviderId;
+  apiKey?: string;
+  baseUrl?: string;
+  chatModel?: string;
+  visionModel?: string;
   geminiApiKey?: string;
   geminiModel?: string;
 }

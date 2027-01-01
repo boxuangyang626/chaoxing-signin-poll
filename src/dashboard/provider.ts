@@ -1,10 +1,27 @@
 import fs from 'fs';
 import path from 'path';
 import {
+  AI_PROVIDER_PRESETS,
+  normalizeAiProviderId,
+  resolveEffectiveAiConfig,
+} from '../core/aiProvider';
+import {
   DEFAULT_GEMINI_VISION_MODEL,
   GeminiVisionFetchImpl,
-  parseScheduleFromImageWithGemini,
+  parseScheduleFromImageWithAi,
 } from '../core/aiScheduleVision';
+import {
+  AssistantIntakeRequest,
+  AssistantMessageRequest,
+  AssistantReply,
+  AssistantRuntimeDeps,
+  AssistantStateResponse,
+  AssistantUndoResult,
+  buildAssistantState,
+  handleAssistantIntake,
+  handleAssistantMessage,
+  restoreUndoSnapshot,
+} from '../core/assistantGuide';
 import { AttendanceLedger, CourseAttendanceSummary } from '../core/attendanceLedger';
 import {
   exportEncryptedDataDirBackup,
@@ -15,6 +32,7 @@ import {
 import { HomeworkRadar } from '../core/homeworkRadar';
 import {
   buildPersistableUserFields,
+  buildPollConfigFromUser,
   PollConfig,
   SignRecordCallbackPayload,
 } from '../core/pollRunner';
@@ -48,7 +66,7 @@ import {
   parseTimeStringToMinute,
   ScheduleStore,
 } from '../protocol/actions/schedule';
-import { getOrCreateDeviceProfile } from '../protocol/chaoxingProtocol';
+import { getOrCreateDeviceProfile, resolveAccountKey } from '../protocol/chaoxingProtocol';
 import {
   FaceSignContext,
   findLocalCustomFaceFile,
@@ -144,6 +162,7 @@ export interface RuntimeDashboardDeps {
   attendanceLedger?: AttendanceLedger;
   gistFetchImpl?: GistFetchImpl;
   onBackupRestored?: (restoredFiles: string[]) => Promise<void> | void;
+  testBarkSendImpl?: (serverUrl: string, deviceKey: string) => Promise<{ ok: boolean; message: string }>;
 }
 
 function isMaskedPlaceholder(value?: string | null): boolean {
@@ -265,6 +284,8 @@ function convertScheduleWindowsToDashboard(
 }
 
 export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): DashboardDataProvider {
+  let backupExportCount = 0;
+
   const resolvePrimaryPhone = (): string => {
     const dynamicPhone = deps.getPrimaryPhone ? deps.getPrimaryPhone() : '';
     return String(dynamicPhone || deps.primaryPhone || '').trim();
@@ -614,15 +635,28 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
           urlMasked: wh.url ? maskUrlToken(wh.url) : '',
           hasSecret: Boolean(wh.secret),
         })),
-        ai: {
-          hasGeminiApiKey: Boolean(cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY),
-          geminiApiKeyMasked: cfg.ai?.geminiApiKey
-            ? maskSecret(cfg.ai.geminiApiKey, 4, 4)
-            : process.env.GEMINI_API_KEY
-              ? `${maskSecret(process.env.GEMINI_API_KEY, 4, 4)} (env)`
-              : '',
-          geminiModel: cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL,
-        },
+        ai: (() => {
+          const eff = resolveEffectiveAiConfig(cfg.ai);
+          const apiKeyMasked = eff.apiKey
+            ? `${maskSecret(eff.apiKey, 4, 4)}${eff.apiKeySource === 'env' ? ' (env)' : ''}`
+            : '';
+          const geminiKeyRaw = cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY || '';
+          return {
+            provider: eff.provider,
+            baseUrl: eff.baseUrl,
+            chatModel: eff.chatModel,
+            visionModel: eff.visionModel,
+            hasApiKey: Boolean(eff.apiKey),
+            apiKeyMasked,
+            hasGeminiApiKey: Boolean(geminiKeyRaw),
+            geminiApiKeyMasked: cfg.ai?.geminiApiKey
+              ? maskSecret(cfg.ai.geminiApiKey, 4, 4)
+              : process.env.GEMINI_API_KEY
+                ? `${maskSecret(process.env.GEMINI_API_KEY, 4, 4)} (env)`
+                : '',
+            geminiModel: cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL,
+          };
+        })(),
         homeworkRadarEnabled: cfg.homeworkRadar?.enabled ?? true,
         imWatcherEnabled: Boolean(cfg.imWatcher?.enabled),
       };
@@ -832,19 +866,55 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
 
       if (patch.ai !== undefined) {
         const prevAi = next.ai || {};
+        const nextProvider =
+          normalizeAiProviderId(patch.ai.provider) ||
+          normalizeAiProviderId(prevAi.provider) ||
+          (patch.ai.geminiApiKey || prevAi.geminiApiKey ? 'gemini' : 'zhipu');
+        const preset = AI_PROVIDER_PRESETS[nextProvider];
         const nextAi: AiConfig = {
           ...prevAi,
+          provider: nextProvider,
+          baseUrl:
+            patch.ai.baseUrl !== undefined
+              ? String(patch.ai.baseUrl || '').trim() || preset.defaultBaseUrl
+              : prevAi.baseUrl || preset.defaultBaseUrl,
+          chatModel:
+            patch.ai.chatModel !== undefined
+              ? String(patch.ai.chatModel || '').trim() || preset.defaultChatModel
+              : prevAi.chatModel || preset.defaultChatModel,
+          visionModel:
+            patch.ai.visionModel !== undefined
+              ? String(patch.ai.visionModel || '').trim() || preset.defaultVisionModel
+              : prevAi.visionModel || preset.defaultVisionModel,
           geminiModel:
             patch.ai.geminiModel !== undefined
               ? String(patch.ai.geminiModel || '').trim() || DEFAULT_GEMINI_VISION_MODEL
               : prevAi.geminiModel || DEFAULT_GEMINI_VISION_MODEL,
         };
-        if (patch.ai.clearGeminiApiKey) {
-          delete nextAi.geminiApiKey;
-        } else if (patch.ai.geminiApiKey !== undefined) {
-          const incoming = String(patch.ai.geminiApiKey || '').trim();
-          if (incoming && !isMaskedPlaceholder(incoming)) {
-            nextAi.geminiApiKey = incoming;
+
+        if (patch.ai.clearApiKey || patch.ai.clearGeminiApiKey) {
+          delete nextAi.apiKey;
+          if (patch.ai.clearGeminiApiKey || nextProvider === 'gemini') {
+            delete nextAi.geminiApiKey;
+          }
+        } else {
+          if (patch.ai.apiKey !== undefined) {
+            const incoming = String(patch.ai.apiKey || '').trim();
+            if (incoming && !isMaskedPlaceholder(incoming)) {
+              nextAi.apiKey = incoming;
+              if (nextProvider === 'gemini') {
+                nextAi.geminiApiKey = incoming;
+              }
+            }
+          }
+          if (patch.ai.geminiApiKey !== undefined) {
+            const incomingGemini = String(patch.ai.geminiApiKey || '').trim();
+            if (incomingGemini && !isMaskedPlaceholder(incomingGemini)) {
+              nextAi.geminiApiKey = incomingGemini;
+              if (nextProvider === 'gemini' && !patch.ai.apiKey) {
+                nextAi.apiKey = incomingGemini;
+              }
+            }
           }
         }
         next.ai = nextAi;
@@ -1626,8 +1696,6 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
 
     async importImageSchedule(req: ImageScheduleImportRequest): Promise<ImageScheduleImportResult> {
       const cfg = deps.getPrimaryConfig();
-      const apiKey = String(cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
-      const model = String(cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL).trim();
       const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
       const availableCourses: Array<{ courseId: string; courseName?: string }> = [];
       const seen = new Set<string>();
@@ -1639,11 +1707,10 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
           availableCourses.push({ courseId: cid, courseName: c.courseName });
         }
       }
-      return parseScheduleFromImageWithGemini({
+      return parseScheduleFromImageWithAi({
         imageBase64: req.imageBase64,
         mimeType: req.mimeType,
-        apiKey,
-        model,
+        aiConfig: cfg.ai,
         termStartDate: req.termStartDate || cfg.schedule?.termStartDate,
         availableCourses,
         fetchImpl: deps.aiVisionFetchImpl,
@@ -1652,12 +1719,9 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
 
     async handleQuickIntake(req: QuickIntakeApiRequest): Promise<QuickIntakeApiResult> {
       const cfg = deps.getPrimaryConfig();
-      const apiKey = String(cfg.ai?.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
-      const model = String(cfg.ai?.geminiModel || DEFAULT_GEMINI_VISION_MODEL).trim();
       return processQuickIntake(req, {
         executeManualSign: (manualReq) => this.executeManualSign!(manualReq),
-        geminiApiKey: apiKey || undefined,
-        geminiModel: model,
+        aiConfig: cfg.ai,
         fetchImpl: deps.aiVisionFetchImpl,
         qrDecoderImpl: deps.qrDecoderImpl,
       });
@@ -1758,6 +1822,7 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
           passphrase: req.passphrase,
           appVersion: deps.version,
         });
+        backupExportCount += 1;
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const fileName = `chaoxing-backup-${stamp}.cxbackup.json`;
         let gistResult: BackupExportResult['gist'];
@@ -1808,5 +1873,105 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         };
       }
     },
+
+    getAssistantState(): AssistantStateResponse {
+      const assistantDeps = buildAssistantDeps(this);
+      return buildAssistantState(assistantDeps);
+    },
+
+    async handleAssistantMessage(req: AssistantMessageRequest): Promise<AssistantReply> {
+      const assistantDeps = buildAssistantDeps(this);
+      return handleAssistantMessage(req, assistantDeps);
+    },
+
+    async handleAssistantIntake(req: AssistantIntakeRequest): Promise<AssistantReply> {
+      const assistantDeps = buildAssistantDeps(this);
+      return handleAssistantIntake(req, assistantDeps);
+    },
+
+    async undoLastAssistantAction(undoId?: string): Promise<AssistantUndoResult> {
+      const assistantDeps = buildAssistantDeps(this);
+      const res = await restoreUndoSnapshot(undoId, assistantDeps.onUndoFilesRestored);
+      return {
+        ...res,
+        state: buildAssistantState(assistantDeps),
+      };
+    },
   };
+
+  function buildAssistantDeps(self: DashboardDataProvider): AssistantRuntimeDeps {
+    return {
+      version: deps.version,
+      getPrimaryConfig: () => deps.getPrimaryConfig(),
+      getAccounts: () => {
+        const ov = self.getOverview();
+        return Array.isArray((ov as DashboardOverview)?.accounts)
+          ? (ov as DashboardOverview).accounts
+          : [];
+      },
+      getPrimaryUid: () => {
+        const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
+        const primaryAcc = managed.find((a) => a.online) || managed[0];
+        if (primaryAcc) {
+          const fromCookie = resolveAccountKey(primaryAcc.params);
+          if (fromCookie) return fromCookie;
+          if (primaryAcc.params?._uid) return String(primaryAcc.params._uid);
+          if (primaryAcc.accountKey) return String(primaryAcc.accountKey);
+        }
+        const rawAccounts = deps.getAccounts();
+        const firstAcc = rawAccounts.find((a) => a.online) || rawAccounts[0];
+        return firstAcc?.accountKey ? String(firstAcc.accountKey) : '';
+      },
+      getAvailableCourses: () => {
+        const managed = deps.getManagedAccounts ? deps.getManagedAccounts() : [];
+        const out: Array<{ courseId: string; courseName?: string }> = [];
+        const seen = new Set<string>();
+        for (const acc of managed) {
+          for (const c of acc.courses || []) {
+            const cid = String(c.courseId || '').trim();
+            if (!cid || seen.has(cid)) continue;
+            seen.add(cid);
+            out.push({ courseId: cid, courseName: c.courseName });
+          }
+        }
+        return out;
+      },
+      getScheduleWindows: () => {
+        const cfg = deps.getPrimaryConfig();
+        return convertScheduleWindowsToDashboard(cfg.schedule?.windows, deps.scheduleStore.getWindows());
+      },
+      getSentinelAlerts: () => self.getSentinelAlerts() as SentinelAlertItem[],
+      getRateLimitedCount: () => {
+        const snap = deps.scheduler.getStatusSnapshot();
+        return (snap.backedOffCourses || []).reduce(
+          (sum, item) => sum + Math.max(1, Number(item.failures) || 1),
+          0
+        );
+      },
+      getBackupExportCount: () => backupExportCount,
+      isStrictIdle: () => Boolean(deps.scheduler.getStatusSnapshot().strictIdle),
+      updateConfig: (patch) => self.updateConfig(patch),
+      triggerKeepalive: (durationMin, triggerScan) => self.triggerKeepalive!(durationMin, triggerScan),
+      triggerScanNow: () => self.triggerScanNow!(),
+      runDiagnostics: () => self.runDiagnostics(),
+      executeManualSign: (manualReq) => self.executeManualSign!(manualReq),
+      importImageSchedule: (imgReq) => self.importImageSchedule!(imgReq),
+      importEncryptedBackup: (bakReq) => self.importEncryptedBackup!(bakReq),
+      onUndoFilesRestored: async (restoredFiles) => {
+        if (deps.onBackupRestored) {
+          await deps.onBackupRestored(restoredFiles);
+        } else {
+          deps.scheduleStore.reload();
+          const phone = resolvePrimaryPhone();
+          if (phone) {
+            const reloaded = buildPollConfigFromUser(getStoredUser(phone));
+            deps.onConfigUpdated(reloaded);
+          }
+        }
+      },
+      aiFetchImpl: deps.aiVisionFetchImpl,
+      qrDecoderImpl: deps.qrDecoderImpl,
+      testBarkSendImpl: deps.testBarkSendImpl,
+    };
+  }
 }

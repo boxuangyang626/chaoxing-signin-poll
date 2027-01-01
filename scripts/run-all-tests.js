@@ -18,6 +18,7 @@ const testFiles = [
   'build/test/stage10-v70-stage2.test.js',
   'build/test/stage11-v70-stage3.test.js',
   'build/test/stage12-blast-radius.test.js',
+  'build/test/stage13-assistant-guide.test.js',
 ];
 
 let passed = 0;
