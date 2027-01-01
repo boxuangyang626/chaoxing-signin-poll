@@ -4,6 +4,7 @@ import path from 'path';
 import { promisify } from 'util';
 import { maskUrlToken } from '../utils/redact';
 import { getDataDir, getRepoRootDir } from '../utils/storagePath';
+import { humanizeCommitSummaries } from './userManual';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +22,7 @@ export interface SystemUpdateStatus {
   behindCount: number;
   hasUpdate: boolean;
   commitsAheadSummary: string[];
+  friendlyUpdates: string[];
   state: SelfUpdateState;
   lastCheckedAt: string | null;
   lastStartedAt: string | null;
@@ -283,6 +285,7 @@ export class SelfUpdater {
       behindCount: this.cachedBehindCount,
       hasUpdate: this.cachedBehindCount > 0,
       commitsAheadSummary: [...this.cachedSummaries],
+      friendlyUpdates: humanizeCommitSummaries(this.cachedSummaries),
       state: this.state,
       lastCheckedAt: this.lastCheckedAt,
       lastStartedAt: this.lastStartedAt,

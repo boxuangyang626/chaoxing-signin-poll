@@ -43,6 +43,7 @@ import { AdaptiveScheduler } from '../core/scheduler';
 import { ScheduleReminderManager } from '../core/scheduleReminder';
 import { SelfUpdater, SelfUpdateTriggerResult, SystemUpdateStatus } from '../core/selfUpdater';
 import { SignedStoreManager } from '../core/stateStore';
+import { getUserManualPayload, UserManualPayload } from '../core/userManual';
 import { SignHelperServer } from '../helper/gateway';
 import { validateGestureCode } from '../helper/taskStore';
 import { NotifierHub } from '../notify/hub';
@@ -1914,6 +1915,10 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
 
     async triggerSystemSelfUpdate(): Promise<SelfUpdateTriggerResult> {
       return getSelfUpdater().triggerSelfUpdate();
+    },
+
+    getUserManual(): UserManualPayload {
+      return getUserManualPayload(deps.version);
     },
   };
 

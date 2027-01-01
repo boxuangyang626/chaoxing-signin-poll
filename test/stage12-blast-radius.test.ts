@@ -25,6 +25,7 @@ import { ScheduleReminderManager } from '../src/core/scheduleReminder';
 import { SelfUpdater } from '../src/core/selfUpdater';
 import { SignedStoreManager } from '../src/core/stateStore';
 import { AsyncTaskRunner } from '../src/core/taskRunner';
+import { getUserManualPayload, humanizeCommitSummaries } from '../src/core/userManual';
 import { createRuntimeDashboardProvider } from '../src/dashboard/provider';
 import { LocalDashboardServer } from '../src/dashboard/server';
 import { renderDashboardHtml } from '../src/dashboard/ui';
@@ -1065,6 +1066,36 @@ async function main() {
       });
       assert.strictEqual(dupTriggerRes.status, 400);
       assert.strictEqual(spawnedCalls.length, 1);
+
+      // 招式 8：小白说明书与大白话更新通告 API 鉴权、405、合法跳转目标与友好更新摘要门禁
+      const unauthManualRes = await fetch(`${base}/api/system/manual`);
+      assert.strictEqual(unauthManualRes.status, 401, '未鉴权访问 /api/system/manual 必须返回 401');
+      const badMethodManualRes = await fetch(`${base}/api/system/manual`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(badMethodManualRes.status, 405, 'POST /api/system/manual 必须返回 405');
+      const okManualRes = await fetch(`${base}/api/system/manual`, { headers: authHeaders });
+      assert.strictEqual(okManualRes.status, 200);
+      const manualJson = (await okManualRes.json()) as ReturnType<typeof getUserManualPayload>;
+      assert.strictEqual(manualJson.ok, true);
+      assert.ok(manualJson.latestRelease && manualJson.latestRelease.highlights.length >= 2, '最新更新通告必须包含大白话亮点');
+      assert.ok(manualJson.guideSections.length >= 4, '小白说明书必须包含 4 大核心板块');
+      const validManualTargets = new Set(['overview', 'quick', 'records', 'schedule', 'config', 'assistant']);
+      for (const sec of manualJson.guideSections) {
+        for (const item of sec.items) {
+          if (item.actionTarget) {
+            assert.ok(validManualTargets.has(item.actionTarget), `说明书跳转目标非法: ${item.actionTarget}`);
+          }
+        }
+      }
+      const friendlyList = humanizeCommitSummaries(['c6727cf feat(v7.1.1): draggable auto-hide assistant fab and one-click cloud self-updater']);
+      assert.ok(friendlyList.length === 1 && friendlyList[0].includes('v7.1.1'), '英文 commit 摘要必须正确转为大白话');
+      assert.ok(
+        html.includes('btn-open-manual') && html.includes('release-notice-banner') && html.includes('cx_seen_release_ver_v1'),
+        'PWA 必须包含说明书弹窗入口与升级后大白话公告横幅'
+      );
     } finally {
       await apiServer.stop();
     }

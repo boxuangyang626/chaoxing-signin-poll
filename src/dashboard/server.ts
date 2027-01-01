@@ -14,6 +14,7 @@ import { EncryptedBackupEnvelope } from '../core/backupSnapshot';
 import { AcademicDdlItem } from '../core/homeworkRadar';
 import { NextScheduledWindowInfo } from '../core/scheduler';
 import { SelfUpdateTriggerResult, SystemUpdateStatus } from '../core/selfUpdater';
+import { getUserManualPayload, UserManualPayload } from '../core/userManual';
 import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
 import { maskSecret, maskUrlToken } from '../utils/redact';
 import { buildManifestJson, buildServiceWorkerJs, getAppleTouchIconPng } from './pwaAssets';
@@ -409,6 +410,7 @@ export interface DashboardDataProvider {
   undoLastAssistantAction?(undoId?: string): Promise<AssistantUndoResult>;
   getSystemUpdateStatus?(options?: { fetchRemote?: boolean }): Promise<SystemUpdateStatus>;
   triggerSystemSelfUpdate?(): Promise<SelfUpdateTriggerResult>;
+  getUserManual?(): UserManualPayload;
 }
 
 export interface LocalDashboardServerOptions {
@@ -1940,6 +1942,14 @@ export class LocalDashboardServer {
       return;
     }
 
+    if (pathname === '/api/system/manual' && method === 'GET') {
+      const payload = this.provider.getUserManual
+        ? this.provider.getUserManual()
+        : getUserManualPayload('v7.2.0');
+      this.writeJson(res, 200, payload, nonce);
+      return;
+    }
+
     if (pathname === '/api/system/update-status' && method === 'GET') {
       if (!this.provider.getSystemUpdateStatus) {
         this.writeJson(res, 501, { ok: false, message: '当前实例未启用云端更新检查' }, nonce);
@@ -2004,6 +2014,7 @@ export class LocalDashboardServer {
       pathname === '/api/assistant/message' ||
       pathname === '/api/assistant/intake' ||
       pathname === '/api/assistant/undo' ||
+      pathname === '/api/system/manual' ||
       pathname === '/api/system/update-status' ||
       pathname === '/api/system/self-update'
     ) {

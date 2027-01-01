@@ -48,7 +48,7 @@ if (!process.env.TZ) {
   process.env.TZ = 'Asia/Shanghai';
 }
 
-const APP_VERSION = 'v7.1.0';
+const APP_VERSION = 'v7.2.0';
 const COURSE_INTERVAL_MS = (() => {
   const raw = Number(process.env.CHAOXING_COURSE_INTERVAL_MS);
   return Number.isFinite(raw) && raw >= 200 ? Math.round(raw) : 900;
