@@ -19,6 +19,7 @@ import { ProtocolDriftSentinel } from './core/protocolSentinel';
 import { AdaptiveScheduler } from './core/scheduler';
 import { ScheduleReminderManager } from './core/scheduleReminder';
 import { RelayHandlers, ScoutRelayCoordinator } from './core/scoutRelay';
+import { SelfUpdater } from './core/selfUpdater';
 import { SignedStoreManager } from './core/stateStore';
 import { AsyncTaskRunner } from './core/taskRunner';
 import { createRuntimeDashboardProvider, RuntimeAccountState } from './dashboard/provider';
@@ -1155,9 +1156,12 @@ async function hydrateAccount(rawUser: {
       );
     };
 
+    const selfUpdater = new SelfUpdater({ version: APP_VERSION });
+
     const provider = createRuntimeDashboardProvider({
       version: APP_VERSION,
       startedAt,
+      selfUpdater,
       getPrimaryPhone: () => primaryPhone,
       isRunning: () => isRunning,
       getAccounts: () => accounts.map((a) => a.runtimeState),

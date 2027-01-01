@@ -41,6 +41,7 @@ import { PostSignVerifier, PostVerifyRecord } from '../core/postVerifier';
 import { DriftAlert, ProtocolDriftSentinel } from '../core/protocolSentinel';
 import { AdaptiveScheduler } from '../core/scheduler';
 import { ScheduleReminderManager } from '../core/scheduleReminder';
+import { SelfUpdater, SelfUpdateTriggerResult, SystemUpdateStatus } from '../core/selfUpdater';
 import { SignedStoreManager } from '../core/stateStore';
 import { SignHelperServer } from '../helper/gateway';
 import { validateGestureCode } from '../helper/taskStore';
@@ -163,6 +164,7 @@ export interface RuntimeDashboardDeps {
   gistFetchImpl?: GistFetchImpl;
   onBackupRestored?: (restoredFiles: string[]) => Promise<void> | void;
   testBarkSendImpl?: (serverUrl: string, deviceKey: string) => Promise<{ ok: boolean; message: string }>;
+  selfUpdater?: SelfUpdater;
 }
 
 function isMaskedPlaceholder(value?: string | null): boolean {
@@ -285,6 +287,14 @@ function convertScheduleWindowsToDashboard(
 
 export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): DashboardDataProvider {
   let backupExportCount = 0;
+  let fallbackSelfUpdater: SelfUpdater | null = null;
+  const getSelfUpdater = (): SelfUpdater => {
+    if (deps.selfUpdater) return deps.selfUpdater;
+    if (!fallbackSelfUpdater) {
+      fallbackSelfUpdater = new SelfUpdater({ version: deps.version });
+    }
+    return fallbackSelfUpdater;
+  };
 
   const resolvePrimaryPhone = (): string => {
     const dynamicPhone = deps.getPrimaryPhone ? deps.getPrimaryPhone() : '';
@@ -1896,6 +1906,14 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         ...res,
         state: buildAssistantState(assistantDeps),
       };
+    },
+
+    async getSystemUpdateStatus(options?: { fetchRemote?: boolean }): Promise<SystemUpdateStatus> {
+      return getSelfUpdater().getStatus(options);
+    },
+
+    async triggerSystemSelfUpdate(): Promise<SelfUpdateTriggerResult> {
+      return getSelfUpdater().triggerSelfUpdate();
     },
   };
 

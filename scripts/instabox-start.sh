@@ -263,7 +263,9 @@ cmd_start() {
   echo "[OK] 服务已启动 (PID: $pid)"
   echo "[INFO] 数据目录: $CHAOXING_DATA_DIR"
   echo "[INFO] 日志文件: $LOG_FILE"
-  print_urls
+  if [[ "${INSTABOX_QUIET_URLS:-0}" != "1" ]]; then
+    print_urls
+  fi
 }
 
 cmd_fg() {
@@ -318,6 +320,33 @@ cmd_stop() {
 cmd_restart() {
   cmd_stop
   cmd_start
+}
+
+cmd_update() {
+  setup_env
+  check_node
+
+  echo "[UPDATE] $(date '+%F %T') 开始拉取最新代码（仅快进合并，绝不触碰 data/ 与账号配置）..."
+  cd "$REPO_DIR"
+  if ! git pull --ff-only origin main; then
+    echo "[ERROR] git pull --ff-only 失败（可能存在本地改动或网络异常），已安全中止，未重启服务。" >&2
+    exit 1
+  fi
+
+  echo "[UPDATE] 正在同步依赖并重新打包..."
+  if command -v pnpm >/dev/null 2>&1; then
+    pnpm install --frozen-lockfile || pnpm install
+    pnpm bundle
+  elif command -v npm >/dev/null 2>&1; then
+    npm run bundle
+  else
+    echo "[ERROR] 未找到 pnpm 或 npm，无法重新打包。" >&2
+    exit 1
+  fi
+
+  echo "[UPDATE] 打包完成，正在平滑重启服务..."
+  INSTABOX_QUIET_URLS=1 cmd_restart
+  echo "[UPDATE] $(date '+%F %T') 云端一键更新并重启完成。"
 }
 
 cmd_status() {
@@ -382,6 +411,7 @@ usage() {
   fg        前台运行（适合首次交互登录或排查）
   stop      优雅停止服务（SIGTERM）并清理 PID
   restart   重启服务
+  update    拉取最新代码、重新打包并平滑重启（不触碰 data/ 与账号配置）
   status    查看进程状态、端口、健康探活与最近日志
   logs      实时查看日志（tail -f）
   urls      重新打印 PWA 入口、快捷指令唤醒与探活链接
@@ -408,6 +438,9 @@ case "$ACTION" in
     ;;
   restart)
     cmd_restart
+    ;;
+  update)
+    cmd_update
     ;;
   status)
     cmd_status

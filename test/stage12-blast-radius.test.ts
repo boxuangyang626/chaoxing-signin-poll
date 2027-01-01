@@ -22,9 +22,11 @@ import { ProtocolDriftSentinel } from '../src/core/protocolSentinel';
 import { decodeQrFromImageBuffer } from '../src/core/quickIntake';
 import { AdaptiveScheduler } from '../src/core/scheduler';
 import { ScheduleReminderManager } from '../src/core/scheduleReminder';
+import { SelfUpdater } from '../src/core/selfUpdater';
 import { SignedStoreManager } from '../src/core/stateStore';
 import { AsyncTaskRunner } from '../src/core/taskRunner';
 import { createRuntimeDashboardProvider } from '../src/dashboard/provider';
+import { LocalDashboardServer } from '../src/dashboard/server';
 import { renderDashboardHtml } from '../src/dashboard/ui';
 import { SignHelperServer } from '../src/helper/gateway';
 import { NotifierHub } from '../src/notify/hub';
@@ -502,7 +504,18 @@ async function main() {
         `前端 EventSource 漏订阅服务端事件: ${requiredEv}`
       );
     }
-    console.log('  [PASS] 招式 1: PWA 内联 JS 真执行 + Scriptable 字段契约 + SSE 全事件覆盖通过');
+    // 1.5 校验向导助手移动端媒体查询位于基础样式之后且避开 iOS 安全区（防灵动岛遮挡与 Tab 栏压字）
+    const baseDrawerIdx = html.indexOf('.assistant-drawer { display: none;');
+    const mobileDrawerIdx = html.lastIndexOf('.assistant-drawer { left: 0;');
+    assert.ok(baseDrawerIdx > 0 && mobileDrawerIdx > baseDrawerIdx, '移动端 .assistant-drawer 覆盖规则必须位于基础样式之后');
+    assert.ok(
+      html.slice(mobileDrawerIdx, mobileDrawerIdx + 260).includes('env(safe-area-inset-top)'),
+      '移动端 .assistant-drawer 必须通过 env(safe-area-inset-top) 避开灵动岛与状态栏'
+    );
+    const baseFabIdx = html.indexOf('.assistant-fab { position: fixed;');
+    const mobileFabIdx = html.lastIndexOf('.assistant-fab { right: 14px;');
+    assert.ok(baseFabIdx > 0 && mobileFabIdx > baseFabIdx, '移动端 .assistant-fab 覆盖规则必须位于基础样式之后，避免压住底部 Tab 栏');
+    console.log('  [PASS] 招式 1: PWA 内联 JS 真执行 + Scriptable 字段契约 + SSE 全事件覆盖 + 移动端安全区门禁通过');
 
     // =========================================================================
     // 招式 2：配置全字段跨重启 + 全写盘入口守恒测试
@@ -947,7 +960,188 @@ async function main() {
     assert.strictEqual(outboundWsCount, 0, 'strictIdle 静默待机期内 WebSocket 连接尝试数必须严格为 0');
     console.log('  [PASS] 招式 6: strictIdle 跨模块（调度+轮询+学业雷达+IM）严格 0 请求红线通过');
 
-    console.log('=== Stage 12 爆炸半径 6 大真路径反查门禁全部通过 ===');
+    // =========================================================================
+    // 招式 7：可拖动自动隐藏悬浮球契约 + 云端一键更新 SelfUpdater 与 API 鉴权门禁
+    // =========================================================================
+    assert.ok(html.includes('cx_assistant_fab_pos_v1'), 'PWA 必须持久化向导助手悬浮球位置与隐藏状态');
+    assert.ok(html.includes('is-docked') && html.includes('assistant-hide-fab') && html.includes('btn-assistant-restore'), 'PWA 必须具备自动贴边隐藏与彻底隐藏/顶栏唤回机制');
+    assert.ok(html.includes('btn-check-update') && html.includes('btn-run-self-update'), 'PWA 设置页必须包含云端版本检查与一键更新重启入口');
+
+    const fakeRepoDir = path.join(tmpDir, 'fake-repo');
+    fs.mkdirSync(path.join(fakeRepoDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepoDir, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepoDir, 'scripts', 'instabox-start.sh'), '#!/usr/bin/env bash\necho ok\n', 'utf8');
+
+    const spawnedCalls: Array<{ scriptPath: string; repoDir: string; logPath: string }> = [];
+    const mockExecGit = async (args: string[]) => {
+      if (args[0] === 'rev-parse' && args[2] === 'HEAD') return { stdout: '18f2e10\n', stderr: '' };
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { stdout: 'main\n', stderr: '' };
+      if (args[0] === 'fetch') return { stdout: '', stderr: '' };
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main') return { stdout: 'abcdef9\n', stderr: '' };
+      if (args[0] === 'rev-list') return { stdout: '2\n', stderr: '' };
+      if (args[0] === 'log') return { stdout: 'abcdef9 feat: one-click self update\n1234567 fix: mobile fab\n', stderr: '' };
+      return { stdout: '', stderr: '' };
+    };
+
+    // Windows 平台必须安全拦截自动重启
+    const winUpdater = new SelfUpdater({
+      version: 'v7.1.0',
+      repoDir: fakeRepoDir,
+      dataDir: tmpDir,
+      platform: 'win32',
+      execGit: mockExecGit,
+      spawnUpdateScript: () => {
+        throw new Error('Windows 不应触发 bash 重启脚本');
+      },
+    });
+    const winStatus = await winUpdater.getStatus({ fetchRemote: true });
+    assert.strictEqual(winStatus.supported, true);
+    assert.strictEqual(winStatus.canAutoRestart, false);
+    assert.strictEqual(winStatus.behindCount, 2);
+    const winTrig = await winUpdater.triggerSelfUpdate();
+    assert.strictEqual(winTrig.ok, false);
+    assert.strictEqual(winTrig.started, false);
+
+    // Linux / InstaBox 环境支持检查、安全触发与防重复提交
+    const linuxUpdater = new SelfUpdater({
+      version: 'v7.1.0',
+      repoDir: fakeRepoDir,
+      dataDir: tmpDir,
+      platform: 'linux',
+      execGit: mockExecGit,
+      spawnUpdateScript: (scriptPath, repoDir, logPath) => {
+        spawnedCalls.push({ scriptPath, repoDir, logPath });
+      },
+    });
+    const linuxStatus = await linuxUpdater.getStatus({ fetchRemote: true });
+    assert.strictEqual(linuxStatus.canAutoRestart, true);
+    assert.strictEqual(linuxStatus.hasUpdate, true);
+    assert.strictEqual(linuxStatus.commitsAheadSummary.length, 2);
+
+    const apiServer = new LocalDashboardServer({
+      host: '127.0.0.1',
+      port: 0,
+      bootToken: 'test-update-boot-token-123456',
+      provider: {
+        ...provider,
+        getSystemUpdateStatus: (opts) => linuxUpdater.getStatus(opts),
+        triggerSystemSelfUpdate: () => linuxUpdater.triggerSelfUpdate(),
+      },
+    });
+    const startedApi = await apiServer.start();
+    try {
+      const base = `http://127.0.0.1:${startedApi.port}`;
+      // 未鉴权必须 401
+      const unauthRes = await fetch(`${base}/api/system/update-status`);
+      assert.strictEqual(unauthRes.status, 401, '未鉴权访问 /api/system/update-status 必须返回 401');
+
+      const authHeaders = { 'X-Dashboard-Token': 'test-update-boot-token-123456', 'Content-Type': 'application/json' };
+      // 缺少 confirm: true 必须 400
+      const noConfirmRes = await fetch(`${base}/api/system/self-update`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(noConfirmRes.status, 400, '缺少 confirm: true 必须拒绝执行自更新');
+      assert.strictEqual(spawnedCalls.length, 0);
+
+      // 合法鉴权 + confirm: true 触发成功
+      const okTriggerRes = await fetch(`${base}/api/system/self-update`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ confirm: true }),
+      });
+      assert.strictEqual(okTriggerRes.status, 200);
+      const okTriggerJson = (await okTriggerRes.json()) as any;
+      assert.strictEqual(okTriggerJson.ok, true);
+      assert.strictEqual(okTriggerJson.started, true);
+      assert.strictEqual(spawnedCalls.length, 1);
+
+      // 重复触发必须被状态锁安全拦截
+      const dupTriggerRes = await fetch(`${base}/api/system/self-update`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ confirm: true }),
+      });
+      assert.strictEqual(dupTriggerRes.status, 400);
+      assert.strictEqual(spawnedCalls.length, 1);
+    } finally {
+      await apiServer.stop();
+    }
+
+    // 7.2 P0 防回归：self-update.log 明文 Token 必须被强制脱敏
+    const dirtyLogDir = path.join(tmpDir, 'updater-redact-test');
+    fs.mkdirSync(dirtyLogDir, { recursive: true });
+    const leakToken = 'LEAK_SECRET_TOKEN_AABBCCDD11223344';
+    fs.writeFileSync(
+      path.join(dirtyLogDir, 'self-update.log'),
+      [
+        '[UPDATE] 打包完成，正在平滑重启服务...',
+        `   https://example.instabox.test/?token=${leakToken}`,
+        `DASHBOARD_ACCESS_TOKEN=${leakToken}`,
+      ].join('\n'),
+      'utf8'
+    );
+    const redactUpdater = new SelfUpdater({
+      version: 'v7.1.0',
+      repoDir: fakeRepoDir,
+      dataDir: dirtyLogDir,
+      platform: 'linux',
+      execGit: mockExecGit,
+      spawnUpdateScript: () => {},
+    });
+    const redactStatus = await redactUpdater.getStatus({ fetchRemote: false });
+    assert.ok(redactStatus.recentLogs.length >= 2, '应读取到更新日志');
+    assert.ok(
+      redactStatus.recentLogs.every((line) => !line.includes(leakToken)),
+      'recentLogs 绝不能包含明文 DASHBOARD_ACCESS_TOKEN 或 URL token'
+    );
+
+    // 7.3 P0 防回归：后台脚本失败退出（exit 1）必须自动解锁，允许再次重试
+    let exitCallback: ((code: number | null, signal: NodeJS.Signals | null, err?: Error) => void) | null = null;
+    const failUnlockUpdater = new SelfUpdater({
+      version: 'v7.1.0',
+      repoDir: fakeRepoDir,
+      dataDir: dirtyLogDir,
+      platform: 'linux',
+      execGit: mockExecGit,
+      spawnUpdateScript: () => ({
+        onExit: (cb) => {
+          exitCallback = cb;
+        },
+      }),
+    });
+    const firstFailTry = await failUnlockUpdater.triggerSelfUpdate();
+    assert.strictEqual(firstFailTry.ok, true);
+    assert.strictEqual(firstFailTry.status.state, 'restarting');
+    assert.ok(exitCallback, '应注册子进程退出回调');
+    (exitCallback as (code: number | null, signal: NodeJS.Signals | null) => void)(1, null);
+    const afterFailStatus = await failUnlockUpdater.getStatus({ fetchRemote: false });
+    assert.strictEqual(afterFailStatus.state, 'failed', '更新脚本 exit 1 后必须解锁为 failed');
+    const retryAfterFail = await failUnlockUpdater.triggerSelfUpdate();
+    assert.strictEqual(retryAfterFail.ok, true, '解锁后必须允许再次触发更新');
+
+    // 7.4 P0 防回归：无退出回调且超过 staleLockMs 时必须自动解锁防永久死锁
+    const timeoutUnlockUpdater = new SelfUpdater({
+      version: 'v7.1.0',
+      repoDir: fakeRepoDir,
+      dataDir: dirtyLogDir,
+      platform: 'linux',
+      staleLockMs: 20,
+      execGit: mockExecGit,
+      spawnUpdateScript: () => {},
+    });
+    const timeoutTry1 = await timeoutUnlockUpdater.triggerSelfUpdate();
+    assert.strictEqual(timeoutTry1.ok, true);
+    await new Promise((r) => setTimeout(r, 35));
+    const afterTimeoutStatus = await timeoutUnlockUpdater.getStatus({ fetchRemote: false });
+    assert.strictEqual(afterTimeoutStatus.state, 'failed', '超过 staleLockMs 后必须自动解锁为 failed');
+    const timeoutTry2 = await timeoutUnlockUpdater.triggerSelfUpdate();
+    assert.strictEqual(timeoutTry2.ok, true, '超时解锁后必须允许重新触发更新');
+
+    console.log('  [PASS] 招式 7: 可拖动自动隐藏悬浮球 + 云端一键更新 SelfUpdater 与 API 鉴权门禁通过');
+
+    console.log('=== Stage 12 爆炸半径 7 大真路径反查门禁全部通过 ===');
   } finally {
     setRequestMockHandler(null);
     if (prevDataDir === undefined) {

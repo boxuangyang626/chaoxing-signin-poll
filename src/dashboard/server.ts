@@ -13,6 +13,7 @@ import { CourseAttendanceSummary } from '../core/attendanceLedger';
 import { EncryptedBackupEnvelope } from '../core/backupSnapshot';
 import { AcademicDdlItem } from '../core/homeworkRadar';
 import { NextScheduledWindowInfo } from '../core/scheduler';
+import { SelfUpdateTriggerResult, SystemUpdateStatus } from '../core/selfUpdater';
 import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
 import { maskSecret, maskUrlToken } from '../utils/redact';
 import { buildManifestJson, buildServiceWorkerJs, getAppleTouchIconPng } from './pwaAssets';
@@ -406,6 +407,8 @@ export interface DashboardDataProvider {
   handleAssistantMessage?(req: AssistantMessageRequest): Promise<AssistantReply>;
   handleAssistantIntake?(req: AssistantIntakeRequest): Promise<AssistantReply>;
   undoLastAssistantAction?(undoId?: string): Promise<AssistantUndoResult>;
+  getSystemUpdateStatus?(options?: { fetchRemote?: boolean }): Promise<SystemUpdateStatus>;
+  triggerSystemSelfUpdate?(): Promise<SelfUpdateTriggerResult>;
 }
 
 export interface LocalDashboardServerOptions {
@@ -1937,6 +1940,41 @@ export class LocalDashboardServer {
       return;
     }
 
+    if (pathname === '/api/system/update-status' && method === 'GET') {
+      if (!this.provider.getSystemUpdateStatus) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用云端更新检查' }, nonce);
+        return;
+      }
+      const checkParam = String(urlObj.searchParams.get('check') || '').trim().toLowerCase();
+      const fetchRemote = checkParam === '1' || checkParam === 'true' || checkParam === 'yes';
+      const status = await this.provider.getSystemUpdateStatus({ fetchRemote });
+      this.writeJson(res, 200, status, nonce);
+      return;
+    }
+
+    if (pathname === '/api/system/self-update' && method === 'POST') {
+      const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs).catch(
+        () => ({} as Record<string, unknown>)
+      );
+      if (!body.confirm) {
+        this.writeJson(res, 400, { ok: false, message: '请确认后再执行一键更新并重启（confirm: true）' }, nonce);
+        return;
+      }
+      if (!this.provider.triggerSystemSelfUpdate) {
+        this.writeJson(res, 501, { ok: false, message: '当前实例未启用云端一键更新' }, nonce);
+        return;
+      }
+      const result = await this.provider.triggerSystemSelfUpdate();
+      this.publishEvent('system_update_status', {
+        state: result.status.state,
+        started: result.started,
+        message: result.message,
+        ts: Date.now(),
+      });
+      this.writeJson(res, result.ok ? 200 : 400, result, nonce);
+      return;
+    }
+
     if (
       pathname === '/api/overview' ||
       pathname === '/api/records' ||
@@ -1965,7 +2003,9 @@ export class LocalDashboardServer {
       pathname === '/api/assistant/state' ||
       pathname === '/api/assistant/message' ||
       pathname === '/api/assistant/intake' ||
-      pathname === '/api/assistant/undo'
+      pathname === '/api/assistant/undo' ||
+      pathname === '/api/system/update-status' ||
+      pathname === '/api/system/self-update'
     ) {
       this.writeJson(res, 405, { ok: false, error: 'method_not_allowed', message: '请求方法不受支持' }, nonce);
       return;
