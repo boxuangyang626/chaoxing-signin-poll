@@ -212,3 +212,9 @@ pnpm build        # 编译到 build/
 pnpm bundle       # esbuild 单文件打包到 dist/main.cjs
 pnpm test:all     # 运行全部 7 组自动化回归测试
 ```
+
+---
+
+## 友情链接
+
+- [LINUX DO - 新的理想型社区](https://linux.do/)
