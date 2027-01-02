@@ -84,7 +84,7 @@ export function resolveRuntimeWritePath(fileName: string): string {
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
-function sleepSyncMs(ms: number): void {
+export function sleepSyncMs(ms: number): void {
   if (ms <= 0) return;
   try {
     Atomics.wait(SLEEP_ARRAY, 0, 0, ms);

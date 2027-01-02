@@ -201,13 +201,36 @@ print_urls() {
   check_node
   local base_url="${PUBLIC_BASE_URL:-http://127.0.0.1:${DASHBOARD_PORT}}"
   local auth_file="$CHAOXING_DATA_DIR/dashboard-auth.json"
+  local lock_file="$CHAOXING_DATA_DIR/dashboard-auth.lock"
   local token=""
-  token="$(AUTH_FILE="$auth_file" TOKEN_FILE="$TOKEN_FILE" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
+  token="$(AUTH_FILE="$auth_file" TOKEN_FILE="$TOKEN_FILE" LOCK_FILE="$lock_file" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
     const fs = require("fs");
     const crypto = require("crypto");
     const authFile = process.env.AUTH_FILE || "";
     const tokenFile = process.env.TOKEN_FILE || "";
+    const lockFile = process.env.LOCK_FILE || "";
     const envTok = String(process.env.ENV_TOKEN || "").trim();
+    const STALE_LOCK_MS = 15000;
+    const LOCK_TIMEOUT_MS = 5000;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const sleepMs = (ms) => {
+      try { Atomics.wait(sleepBuf, 0, 0, ms); } catch { const end = Date.now() + ms; while (Date.now() < end) {} }
+    };
+    const waitForLockClear = () => {
+      if (!lockFile) return true;
+      const deadline = Date.now() + LOCK_TIMEOUT_MS;
+      for (;;) {
+        if (!fs.existsSync(lockFile)) return true;
+        try {
+          if (Date.now() - fs.statSync(lockFile).mtimeMs >= STALE_LOCK_MS) {
+            fs.unlinkSync(lockFile);
+          }
+        } catch {}
+        if (!fs.existsSync(lockFile)) return true;
+        if (Date.now() >= deadline) return false;
+        sleepMs(15);
+      }
+    };
     const sha256 = (s) => crypto.createHash("sha256").update(String(s || ""), "utf8").digest("hex");
     const safeEq = (a, b) => {
       if (!a || !b || a.length !== b.length) return false;
@@ -218,21 +241,38 @@ print_urls() {
       }
     };
     let fileTok = "";
-    try {
-      if (tokenFile && fs.existsSync(tokenFile) && fs.statSync(tokenFile).isFile()) {
-        fileTok = fs.readFileSync(tokenFile, "utf8").trim();
-      }
-    } catch {}
     let bootHash = "";
-    if (authFile && fs.existsSync(authFile)) {
+    let consistent = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!waitForLockClear()) {
+        console.error("[ERROR] 等待认证状态锁超时，请稍后重试。");
+        process.exit(1);
+      }
+      fileTok = "";
       try {
-        if (fs.statSync(authFile).isFile()) {
-          const parsed = JSON.parse(fs.readFileSync(authFile, "utf8"));
-          if (parsed && typeof parsed.bootTokenHash === "string" && parsed.bootTokenHash.length === 64) {
-            bootHash = parsed.bootTokenHash;
-          }
+        if (tokenFile && fs.existsSync(tokenFile) && fs.statSync(tokenFile).isFile()) {
+          fileTok = fs.readFileSync(tokenFile, "utf8").trim();
         }
       } catch {}
+      bootHash = "";
+      if (authFile && fs.existsSync(authFile)) {
+        try {
+          if (fs.statSync(authFile).isFile()) {
+            const parsed = JSON.parse(fs.readFileSync(authFile, "utf8"));
+            if (parsed && typeof parsed.bootTokenHash === "string" && parsed.bootTokenHash.length === 64) {
+              bootHash = parsed.bootTokenHash;
+            }
+          }
+        } catch {}
+      }
+      if (!lockFile || !fs.existsSync(lockFile)) {
+        consistent = true;
+        break;
+      }
+    }
+    if (!consistent) {
+      console.error("[ERROR] 正在发生并发令牌轮换，请稍后重新运行 urls。");
+      process.exit(1);
     }
     if (bootHash) {
       const envMatch = envTok && safeEq(sha256(envTok), bootHash);
@@ -563,6 +603,7 @@ cmd_rotate_token() {
   local revoke_all="${1:-0}"
   local auth_file="$CHAOXING_DATA_DIR/dashboard-auth.json"
   local revoked_file="$CHAOXING_DATA_DIR/dashboard-revoked-tokens.json"
+  local lock_file="$CHAOXING_DATA_DIR/dashboard-auth.lock"
   local was_running=0
   if is_running; then
     was_running=1
@@ -577,15 +618,62 @@ cmd_rotate_token() {
     fi
   fi
   local new_token=""
-  new_token="$(AUTH_FILE="$auth_file" REVOKED_FILE="$revoked_file" TOKEN_FILE="$TOKEN_FILE" REVOKE_ALL="$revoke_all" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
+  new_token="$(AUTH_FILE="$auth_file" REVOKED_FILE="$revoked_file" TOKEN_FILE="$TOKEN_FILE" LOCK_FILE="$lock_file" REVOKE_ALL="$revoke_all" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
     const fs = require("fs");
+    const path = require("path");
     const crypto = require("crypto");
     const authFile = process.env.AUTH_FILE;
     const revokedFile = process.env.REVOKED_FILE;
     const tokenFile = process.env.TOKEN_FILE;
+    const lockFile = process.env.LOCK_FILE;
     const envTok = String(process.env.ENV_TOKEN || "").trim();
     const revokeAll = process.env.REVOKE_ALL === "1" || process.env.REVOKE_ALL === "--revoke-sessions";
     const MAX_REVOKED = 200;
+    const STALE_LOCK_MS = 15000;
+    const LOCK_TIMEOUT_MS = 5000;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const sleepMs = (ms) => {
+      try { Atomics.wait(sleepBuf, 0, 0, ms); } catch { const end = Date.now() + ms; while (Date.now() < end) {} }
+    };
+    const acquireLock = () => {
+      fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+      const owner = process.pid + "-" + Date.now() + "-" + crypto.randomBytes(6).toString("hex");
+      const deadline = Date.now() + LOCK_TIMEOUT_MS;
+      for (;;) {
+        try {
+          const fd = fs.openSync(lockFile, "wx", 0o600);
+          try {
+            fs.writeFileSync(fd, JSON.stringify({ owner, pid: process.pid, createdAt: Date.now() }) + "\n", "utf8");
+          } finally {
+            fs.closeSync(fd);
+          }
+          return owner;
+        } catch (err) {
+          if (!err || err.code !== "EEXIST") {
+            throw err;
+          }
+          try {
+            if (Date.now() - fs.statSync(lockFile).mtimeMs >= STALE_LOCK_MS) {
+              fs.unlinkSync(lockFile);
+            }
+          } catch {}
+          if (Date.now() >= deadline) {
+            throw new Error("等待认证状态锁超时，请稍后重试");
+          }
+          sleepMs(15 + Math.floor(Math.random() * 15));
+        }
+      }
+    };
+    const releaseLock = (owner) => {
+      if (!owner) return;
+      try {
+        if (!fs.existsSync(lockFile)) return;
+        const parsed = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+        if (parsed && parsed.owner === owner) {
+          fs.unlinkSync(lockFile);
+        }
+      } catch {}
+    };
 
     const snapshotFile = (filePath) => {
       if (!fs.existsSync(filePath)) return { existed: false, bytes: null };
@@ -630,99 +718,120 @@ cmd_rotate_token() {
       return out.slice(-MAX_REVOKED);
     };
 
-    let authSnap;
-    let revSnap;
-    let tokSnap;
+    let lockOwner = "";
     try {
-      authSnap = snapshotFile(authFile);
-      revSnap = snapshotFile(revokedFile);
-      tokSnap = snapshotFile(tokenFile);
+      lockOwner = acquireLock();
     } catch (err) {
-      console.error("[ERROR] 轮换启动令牌前校验失败（未修改任何文件）: " + (err && err.message ? err.message : String(err)));
+      console.error("[ERROR] 获取认证状态锁失败（未修改任何文件）: " + (err && err.message ? err.message : String(err)));
       process.exit(1);
     }
 
-    let externalRevoked = [];
-    if (revSnap.existed && revSnap.bytes !== null) {
+    try {
+      let authSnap;
+      let revSnap;
+      let tokSnap;
       try {
-        const parsedRev = JSON.parse(revSnap.bytes.toString("utf8"));
-        if (parsedRev && typeof parsedRev === "object" && Array.isArray(parsedRev.revokedBootTokenHashes)) {
-          externalRevoked = parsedRev.revokedBootTokenHashes;
-        }
-      } catch {}
-    }
-
-    let state = { version: 1, bootTokenHash: "", bootTokenRotatedAt: Date.now(), sessions: [], shortcutTokens: [] };
-    if (authSnap.existed && authSnap.bytes !== null) {
-      try {
-        const parsed = JSON.parse(authSnap.bytes.toString("utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          state = parsed;
-        } else {
-          throw new Error("invalid root structure");
-        }
+        authSnap = snapshotFile(authFile);
+        revSnap = snapshotFile(revokedFile);
+        tokSnap = snapshotFile(tokenFile);
       } catch (err) {
-        const bak = authFile + ".corrupt." + Date.now() + ".bak";
-        try {
-          fs.writeFileSync(bak, authSnap.bytes, { mode: 0o600 });
-          console.error("[WARN] dashboard-auth.json 已损坏，已备份到: " + bak + " (" + (err && err.message ? err.message : String(err)) + ")");
-        } catch {}
+        console.error("[ERROR] 轮换启动令牌前校验失败（未修改任何文件）: " + (err && err.message ? err.message : String(err)));
+        process.exit(1);
       }
-    }
 
-    const tok = crypto.randomBytes(32).toString("hex");
-    state.version = 2;
-    const oldBootArr = (typeof state.bootTokenHash === "string" && /^[0-9a-f]{64}$/i.test(state.bootTokenHash))
-      ? [state.bootTokenHash]
-      : [];
-    state.revokedLegacyBootTokenHashes = mergeHashes(state.revokedLegacyBootTokenHashes, externalRevoked, oldBootArr);
-    state.bootTokenHash = crypto.createHash("sha256").update(tok, "utf8").digest("hex");
-    state.bootTokenRotatedAt = Date.now();
-    if (typeof state.legacyMigrationCompletedAt !== "number") state.legacyMigrationCompletedAt = Date.now();
-    if (!Array.isArray(state.sessions)) state.sessions = [];
-    if (!Array.isArray(state.shortcutTokens)) state.shortcutTokens = [];
-    if (revokeAll) {
-      state.sessions = [];
-      state.shortcutTokens = state.shortcutTokens.filter((t) => t && t.internalHealthProbe === true);
-    }
+      let externalRevoked = [];
+      if (revSnap.existed && revSnap.bytes !== null) {
+        try {
+          const parsedRev = JSON.parse(revSnap.bytes.toString("utf8"));
+          if (parsedRev && typeof parsedRev === "object" && !Array.isArray(parsedRev) && Array.isArray(parsedRev.revokedBootTokenHashes)) {
+            externalRevoked = parsedRev.revokedBootTokenHashes;
+          } else {
+            throw new Error("invalid revoked root structure");
+          }
+        } catch (err) {
+          const bak = revokedFile + ".corrupt." + Date.now() + ".bak";
+          try {
+            fs.writeFileSync(bak, revSnap.bytes, { mode: 0o600 });
+            console.error("[WARN] dashboard-revoked-tokens.json 已损坏，已备份到: " + bak + " (" + (err && err.message ? err.message : String(err)) + ")");
+          } catch {}
+        }
+      }
 
-    const revPayload = JSON.stringify({
-      version: 1,
-      updatedAt: Date.now(),
-      revokedBootTokenHashes: state.revokedLegacyBootTokenHashes,
-    }, null, 2) + "\n";
+      let state = { version: 1, bootTokenHash: "", bootTokenRotatedAt: Date.now(), sessions: [], shortcutTokens: [] };
+      if (authSnap.existed && authSnap.bytes !== null) {
+        try {
+          const parsed = JSON.parse(authSnap.bytes.toString("utf8"));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            state = parsed;
+          } else {
+            throw new Error("invalid root structure");
+          }
+        } catch (err) {
+          const bak = authFile + ".corrupt." + Date.now() + ".bak";
+          try {
+            fs.writeFileSync(bak, authSnap.bytes, { mode: 0o600 });
+            console.error("[WARN] dashboard-auth.json 已损坏，已备份到: " + bak + " (" + (err && err.message ? err.message : String(err)) + ")");
+          } catch {}
+        }
+      }
 
-    try {
-      writeAtomic(authFile, JSON.stringify(state, null, 2) + "\n");
-    } catch (err) {
-      rollbackFile(authFile, authSnap);
-      console.error("[ERROR] 写入 dashboard-auth.json 失败，已中止轮换并保留原状态: " + (err && err.message ? err.message : String(err)));
-      process.exit(1);
-    }
+      const tok = crypto.randomBytes(32).toString("hex");
+      state.version = 2;
+      const oldBootArr = (typeof state.bootTokenHash === "string" && /^[0-9a-f]{64}$/i.test(state.bootTokenHash))
+        ? [state.bootTokenHash]
+        : [];
+      state.revokedLegacyBootTokenHashes = mergeHashes(state.revokedLegacyBootTokenHashes, externalRevoked, oldBootArr);
+      state.bootTokenHash = crypto.createHash("sha256").update(tok, "utf8").digest("hex");
+      state.bootTokenRotatedAt = Date.now();
+      if (typeof state.legacyMigrationCompletedAt !== "number") state.legacyMigrationCompletedAt = Date.now();
+      if (!Array.isArray(state.sessions)) state.sessions = [];
+      if (!Array.isArray(state.shortcutTokens)) state.shortcutTokens = [];
+      if (revokeAll) {
+        state.sessions = [];
+        state.shortcutTokens = state.shortcutTokens.filter((t) => t && t.internalHealthProbe === true);
+      }
 
-    try {
-      writeAtomic(revokedFile, revPayload);
-    } catch (err) {
-      rollbackFile(authFile, authSnap);
-      rollbackFile(revokedFile, revSnap);
-      console.error("[ERROR] 写入 dashboard-revoked-tokens.json 失败，已完整回滚: " + (err && err.message ? err.message : String(err)));
-      process.exit(1);
-    }
+      const revPayload = JSON.stringify({
+        version: 1,
+        updatedAt: Date.now(),
+        revokedBootTokenHashes: state.revokedLegacyBootTokenHashes,
+      }, null, 2) + "\n";
 
-    try {
-      writeAtomic(tokenFile, tok + "\n");
-    } catch (err) {
-      rollbackFile(authFile, authSnap);
-      rollbackFile(revokedFile, revSnap);
-      rollbackFile(tokenFile, tokSnap);
-      console.error("[ERROR] 写入 dashboard-token.txt 失败，已完整回滚: " + (err && err.message ? err.message : String(err)));
-      process.exit(1);
-    }
+      // 统一三文件提交顺序：revoked -> auth -> token，任一步失败逆序完整回滚
+      try {
+        writeAtomic(revokedFile, revPayload);
+      } catch (err) {
+        rollbackFile(revokedFile, revSnap);
+        console.error("[ERROR] 写入 dashboard-revoked-tokens.json 失败，已中止轮换并保留原状态: " + (err && err.message ? err.message : String(err)));
+        process.exit(1);
+      }
 
-    if (envTok && envTok !== tok) {
-      console.error("[WARN] 检测到环境变量或 data/instabox.env 中设置了 DASHBOARD_ACCESS_TOKEN；如为旧令牌请删除或更新后再重启服务。");
+      try {
+        writeAtomic(authFile, JSON.stringify(state, null, 2) + "\n");
+      } catch (err) {
+        rollbackFile(authFile, authSnap);
+        rollbackFile(revokedFile, revSnap);
+        console.error("[ERROR] 写入 dashboard-auth.json 失败，已完整回滚: " + (err && err.message ? err.message : String(err)));
+        process.exit(1);
+      }
+
+      try {
+        writeAtomic(tokenFile, tok + "\n");
+      } catch (err) {
+        rollbackFile(tokenFile, tokSnap);
+        rollbackFile(authFile, authSnap);
+        rollbackFile(revokedFile, revSnap);
+        console.error("[ERROR] 写入 dashboard-token.txt 失败，已完整回滚: " + (err && err.message ? err.message : String(err)));
+        process.exit(1);
+      }
+
+      if (envTok && envTok !== tok) {
+        console.error("[WARN] 检测到环境变量或 data/instabox.env 中设置了 DASHBOARD_ACCESS_TOKEN；如为旧令牌请删除或更新后再重启服务。");
+      }
+      process.stdout.write(tok);
+    } finally {
+      releaseLock(lockOwner);
     }
-    process.stdout.write(tok);
   ')" || exit 1
   if [[ -z "$new_token" ]]; then
     echo "[ERROR] 生成新启动令牌失败。" >&2

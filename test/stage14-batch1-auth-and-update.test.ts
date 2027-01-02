@@ -1,6 +1,6 @@
 import assert from 'assert';
 import crypto from 'crypto';
-import { spawnSync } from 'child_process';
+import { ChildProcess, spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import http from 'http';
 import net from 'net';
@@ -37,6 +37,7 @@ function httpReq(
         path: `${parsed.pathname}${parsed.search}`,
         method: options.method || 'GET',
         headers: options.headers || {},
+        agent: false,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -568,50 +569,110 @@ async function main() {
       const otherSes = listBefore.sessions.find((x: any) => !x.isCurrent);
       assert.ok(otherSes);
 
-      // 制造写盘失败：把 dashboard-auth.json 替换成目录（在 Windows/Linux 上 atomicWriteFileSync rename/copyFile 必败）
+      // 3a. 制造“可读但写盘失败”（Windows 设文件只读 0o444，POSIX 设目录只读 0o555）：鉴权可读通过，写盘必须返回 500 且完整回滚、内存零漂移
+      const failRevPath = path.join(failDir, 'dashboard-revoked-tokens.json');
+      const origAuthBytes = fs.readFileSync(failAuthPath);
+      const origRevBytes = fs.existsSync(failRevPath) ? fs.readFileSync(failRevPath) : null;
+      const setWriteBlocked = (blocked: boolean) => {
+        if (process.platform === 'win32') {
+          fs.chmodSync(failAuthPath, blocked ? 0o444 : 0o666);
+        } else {
+          fs.chmodSync(failDir, blocked ? 0o555 : 0o755);
+        }
+      };
+      setWriteBlocked(true);
+      try {
+        const revSesFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
+          method: 'POST',
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: otherSes.id }),
+        });
+        assert.strictEqual(revSesFail.statusCode, 500, '撤销会话写盘失败必须返回 500，绝不假装 200');
+        assert.strictEqual(failStore.verifySession(sesB).valid, true, '撤销会话写盘失败时内存状态不得漂移（sesB 必须仍有效）');
+
+        const revScFail = await httpReq(`${failBase}/api/auth/shortcut-tokens/revoke`, {
+          method: 'POST',
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: scObj.id }),
+        });
+        assert.strictEqual(revScFail.statusCode, 500, '撤销快捷令牌写盘失败必须返回 500');
+        assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '撤销快捷令牌写盘失败时内存不得漂移');
+
+        const rotFail = await httpReq(`${failBase}/api/auth/boot-token/rotate`, {
+          method: 'POST',
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ revokeAllSessions: true }),
+        });
+        assert.strictEqual(rotFail.statusCode, 500, '轮换启动令牌写盘失败必须返回 500');
+        assert.strictEqual(failStore.verifyBootToken(failBoot), true, '轮换失败时旧启动令牌不得在内存中失效');
+        assert.strictEqual(failStore.verifySession(sesA).valid, true, '轮换失败时当前会话不得被内存清空');
+        assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '轮换失败时快捷令牌不得被内存清空');
+
+        const revAllAuthFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
+          method: 'POST',
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ all: true, keepCurrent: false }),
+        });
+        assert.strictEqual(revAllAuthFail.statusCode, 500, '全部失效（auth 文件写盘失败）必须返回 500');
+        assert.strictEqual(revAllAuthFail.headers['set-cookie'], undefined, '全部失效失败时不得下发清除 Cookie 头');
+        assert.strictEqual(failStore.verifyBootToken(failBoot), true, '全部失效失败时旧启动令牌不得失效');
+        assert.strictEqual(failStore.verifySession(sesA).valid, true, '全部失效失败时当前会话不得被内存清空');
+        assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '全部失效失败时快捷令牌不得被内存清空');
+        if (origRevBytes) {
+          assert.strictEqual(
+            fs.readFileSync(failRevPath).equals(origRevBytes),
+            true,
+            'auth 写盘失败时必须完整回滚 dashboard-revoked-tokens.json'
+          );
+        }
+      } finally {
+        setWriteBlocked(false);
+      }
+      assert.strictEqual(fs.readFileSync(failAuthPath).equals(origAuthBytes), true, '写盘失败后 dashboard-auth.json 必须原样不变');
+
+      // 3b. 磁盘状态读不出时（损坏 / 删除）：必须 fail-closed 拒绝全部鉴权与全部写入，绝不拿旧内存覆盖磁盘
+      fs.writeFileSync(failAuthPath, '{corrupted_runtime_auth_json', { mode: 0o600 });
+      assert.strictEqual(failStore.verifyBootToken(failBoot), false, '运行时 auth 文件损坏时 verifyBootToken 必须返回 false');
+      assert.strictEqual(failStore.verifySession(sesA).valid, false, '运行时 auth 文件损坏时 verifySession 必须返回 false');
+      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, false, '运行时 auth 文件损坏时 verifyShortcutToken 必须返回 false');
+      assert.strictEqual((await httpReq(`${failBase}/?token=${failBoot}`)).statusCode, 401, '运行时 auth 文件损坏时 /?token= 必须返回 401');
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}` } })).statusCode,
+        401,
+        '运行时 auth 文件损坏时会话接口必须返回 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/keepalive?token=${scObj.token}&duration=15&scan=0`)).statusCode,
+        401,
+        '运行时 auth 文件损坏时快捷令牌接口必须返回 401'
+      );
+      assert.throws(() => failStore.createSession('ShouldFail'), 'auth 文件损坏时 createSession 必须抛错拒绝写入');
+      assert.throws(() => failStore.revokeSession(otherSes.id), 'auth 文件损坏时 revokeSession 必须抛错拒绝写入');
+      assert.throws(() => failStore.rotateBootToken({ revokeAllSessions: false }), 'auth 文件损坏时 rotateBootToken 必须抛错拒绝写入');
+      assert.throws(() => failStore.createShortcutToken({ name: 'X', scopes: ['health'] }), 'auth 文件损坏时 createShortcutToken 必须抛错拒绝写入');
+      assert.throws(() => failStore.listState(), 'auth 文件损坏时 listState 必须抛错绝不返回旧内存');
+      assert.strictEqual(
+        fs.readFileSync(failAuthPath, 'utf8'),
+        '{corrupted_runtime_auth_json',
+        'auth 文件损坏拒绝写入时绝不得用旧内存覆写磁盘'
+      );
+
       fs.unlinkSync(failAuthPath);
-      fs.mkdirSync(failAuthPath);
+      assert.strictEqual(failStore.verifyBootToken(failBoot), false, '运行时 auth 文件缺失时 verifyBootToken 必须返回 false');
+      assert.strictEqual(failStore.verifySession(sesA).valid, false, '运行时 auth 文件缺失时 verifySession 必须返回 false');
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}` } })).statusCode,
+        401,
+        '运行时 auth 文件缺失时 HTTP 鉴权必须返回 401'
+      );
+      assert.throws(() => failStore.createSession('ShouldFailMissing'), 'auth 文件缺失时 createSession 必须抛错拒绝写入');
+      assert.throws(() => failStore.rotateBootToken({ revokeAllSessions: true }), 'auth 文件缺失时 rotateBootToken 必须抛错拒绝写入');
+      assert.strictEqual(fs.existsSync(failAuthPath), false, 'auth 文件缺失拒绝写入后绝不得用旧内存重建磁盘文件');
 
-      const revSesFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
-        method: 'POST',
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: otherSes.id }),
-      });
-      assert.strictEqual(revSesFail.statusCode, 500, '撤销会话写盘失败必须返回 500，绝不假装 200');
-      assert.strictEqual(failStore.verifySession(sesB).valid, true, '撤销会话写盘失败时内存状态不得漂移（sesB 必须仍有效）');
-
-      const revScFail = await httpReq(`${failBase}/api/auth/shortcut-tokens/revoke`, {
-        method: 'POST',
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: scObj.id }),
-      });
-      assert.strictEqual(revScFail.statusCode, 500, '撤销快捷令牌写盘失败必须返回 500');
-      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '撤销快捷令牌写盘失败时内存不得漂移');
-
-      const rotFail = await httpReq(`${failBase}/api/auth/boot-token/rotate`, {
-        method: 'POST',
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ revokeAllSessions: true }),
-      });
-      assert.strictEqual(rotFail.statusCode, 500, '轮换启动令牌写盘失败必须返回 500');
-      assert.strictEqual(failStore.verifyBootToken(failBoot), true, '轮换失败时旧启动令牌不得在内存中失效');
-      assert.strictEqual(failStore.verifySession(sesA).valid, true, '轮换失败时当前会话不得被内存清空');
-      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '轮换失败时快捷令牌不得被内存清空');
-
-      const revAllAuthFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
-        method: 'POST',
-        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ all: true, keepCurrent: false }),
-      });
-      assert.strictEqual(revAllAuthFail.statusCode, 500, '全部失效（auth 文件写盘失败）必须返回 500');
-      assert.strictEqual(revAllAuthFail.headers['set-cookie'], undefined, '全部失效失败时不得下发清除 Cookie 头');
-      assert.strictEqual(failStore.verifyBootToken(failBoot), true, '全部失效失败时旧启动令牌不得失效');
-      assert.strictEqual(failStore.verifySession(sesA).valid, true, '全部失效失败时当前会话不得被内存清空');
-      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '全部失效失败时快捷令牌不得被内存清空');
-
-      // 恢复 auth 文件，制造 dashboard-token.txt 写盘失败（验证回滚 auth 文件与内存零漂移）
-      fs.rmdirSync(failAuthPath);
-      failStore.rotateBootToken({ revokeAllSessions: false, newToken: failBoot });
+      // 恢复原始 auth 文件，验证所有原凭证完好无损，然后测 dashboard-token.txt 写盘失败回滚
+      fs.writeFileSync(failAuthPath, origAuthBytes, { mode: 0o600 });
+      assert.strictEqual(failStore.verifyBootToken(failBoot), true, '恢复 auth 文件后原启动令牌应立即可用');
+      assert.strictEqual(failStore.verifySession(sesA).valid, true, '恢复 auth 文件后原会话 sesA 应立即可用');
       const origAuthBeforeTokFail = fs.readFileSync(failAuthPath);
       fs.unlinkSync(failTokPath);
       fs.mkdirSync(failTokPath);
@@ -634,8 +695,8 @@ async function main() {
 
       // 恢复 token 文件以便测 #4
       fs.rmdirSync(failTokPath);
-      failStore.rotateBootToken({ revokeAllSessions: false, newToken: failBoot });
-      console.log('  [PASS] 3. 撤销/轮换/全部失效写盘失败（auth 或 token 文件）时完整回滚、内存零漂移且严格返回 500');
+      fs.writeFileSync(failTokPath, `${failBoot}\n`, { mode: 0o600 });
+      console.log('  [PASS] 3. 写盘失败完整回滚 500 + 磁盘状态不可读/缺失严格 fail-closed 拒绝鉴权和写入');
 
       // 4. “全部失效”一次完成：更换启动令牌 + 撤销全部会话 + 撤销全部用户 cxst_*（仅保留内部只读健康探活令牌）
       const revokeAllRes = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
@@ -1297,6 +1358,352 @@ async function main() {
         }
       }
     }
+
+    // 8. 不依赖 PID 文件的跨进程热重载验证：
+    //    分别用 (a) node build/main.js 与 (b) bash scripts/instabox-start.sh fg 启动真实服务进程，
+    //    运行中不重启直接执行 rotate-token --revoke-sessions：旧令牌/旧会话/旧快捷令牌立即 401、新令牌立即可用，
+    //    且重启后结果不变（旧内存绝不覆盖新磁盘状态）
+    const killProcessTree = async (child: ChildProcess | null): Promise<void> => {
+      if (!child) return;
+      if (child.exitCode === null && child.pid) {
+        const pid = child.pid;
+        if (process.platform === 'win32') {
+          spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+        } else {
+          try {
+            process.kill(-pid, 'SIGTERM');
+          } catch {
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // 忽略
+            }
+          }
+        }
+        const waitEnd = Date.now() + 4000;
+        while (child.exitCode === null && Date.now() < waitEnd) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // 忽略
+          }
+        }
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+    };
+
+    const waitForFileText = async (filePath: string, timeoutMs: number): Promise<string> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(filePath)) {
+          try {
+            const txt = fs.readFileSync(filePath, 'utf8').trim();
+            if (txt) return txt;
+          } catch {
+            // 重试
+          }
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return '';
+    };
+
+    const runNoPidLiveRotateScenario = async (mode: 'node-build' | 'instabox-fg'): Promise<void> => {
+      const caseData = path.join(tmpDir, `live-nopid-${mode}`);
+      fs.mkdirSync(path.join(caseData, 'configs'), { recursive: true });
+      const casePort = await getFreePort();
+      const caseBase = `http://127.0.0.1:${casePort}`;
+      const buildMainEntry = path.join(rootDir, 'build', 'main.js');
+      assert.strictEqual(fs.existsSync(buildMainEntry), true, `测试前置：缺少 ${buildMainEntry}`);
+      assert.strictEqual(fs.existsSync(bundlePath), true, `测试前置：缺少 ${bundlePath}`);
+
+      const spawnService = (): ChildProcess => {
+        if (mode === 'node-build') {
+          return spawn(process.execPath, [buildMainEntry], {
+            cwd: rootDir,
+            env: {
+              ...process.env,
+              CHAOXING_DATA_DIR: caseData,
+              DASHBOARD_CLOUD_MODE: '1',
+              CHAOXING_HEADLESS: '1',
+              CHAOXING_ALLOW_EMPTY_START: '1',
+              HELPER_SKIP_TUNNEL: '1',
+              DASHBOARD_HOST: '127.0.0.1',
+              DASHBOARD_PORT: String(casePort),
+              PUBLIC_BASE_URL: caseBase,
+              DASHBOARD_ACCESS_TOKEN: '',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+        }
+        const fgBin = path.join(tmpDir, `fg-bin-${mode}`);
+        fs.mkdirSync(fgBin, { recursive: true });
+        fs.writeFileSync(
+          path.join(fgBin, 'node'),
+          `#!/usr/bin/env bash\nexec "${realNode}" "$@"\n`,
+          { mode: 0o755 }
+        );
+        const fgCmd =
+          `PATH="${toPosix(fgBin)}:/usr/bin:/bin" ` +
+          `CHAOXING_DATA_DIR="${toPosix(caseData)}" ` +
+          `DASHBOARD_HOST=127.0.0.1 DASHBOARD_PORT=${casePort} ` +
+          `PUBLIC_BASE_URL="${caseBase}" CHAOXING_ALLOW_EMPTY_START=1 ` +
+          `DASHBOARD_ACCESS_TOKEN="" bash "${toPosix(scriptPath)}" fg`;
+        return spawn(bashBin, ['-c', fgCmd], {
+          cwd: rootDir,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      };
+
+      const rotBin = path.join(tmpDir, `nopid-rot-bin-${mode}`);
+      fs.mkdirSync(rotBin, { recursive: true });
+      fs.writeFileSync(
+        path.join(rotBin, 'node'),
+        `#!/usr/bin/env bash\nexec "${realNode}" "$@"\n`,
+        { mode: 0o755 }
+      );
+      const rotEnvPrefix =
+        `PATH="${toPosix(rotBin)}:/usr/bin:/bin" ` +
+        `CHAOXING_DATA_DIR="${toPosix(caseData)}" ` +
+        `DASHBOARD_HOST=127.0.0.1 DASHBOARD_PORT=${casePort} ` +
+        `PUBLIC_BASE_URL="${caseBase}" DASHBOARD_ACCESS_TOKEN=""`;
+
+      let child1: ChildProcess | null = null;
+      let child2: ChildProcess | null = null;
+      try {
+        child1 = spawnService();
+        let child1Stderr = '';
+        child1.stdout?.resume();
+        child1.stderr?.on('data', (d) => {
+          child1Stderr += d.toString('utf8');
+        });
+        child1.stderr?.resume();
+        const probeFile = path.join(caseData, 'health-probe-token.txt');
+        const probeTok = await waitForFileText(probeFile, 8000);
+        assert.ok(probeTok, `[${mode}] 启动后必须生成 health-probe-token.txt，stderr:\n${child1Stderr}`);
+        const health1 = await waitForHealth(`${caseBase}/api/health`, probeTok, 8000);
+        assert.ok(health1 && health1.statusCode === 200, `[${mode}] 首次启动 /api/health 必须返回 200，stderr:\n${child1Stderr}`);
+        assert.strictEqual(
+          fs.existsSync(path.join(caseData, 'instabox.pid')),
+          false,
+          `[${mode}] 启动场景不应产生 instabox.pid（验证不依赖 PID 文件）`
+        );
+
+        const oldBoot = fs.readFileSync(path.join(caseData, 'dashboard-token.txt'), 'utf8').trim();
+        assert.ok(oldBoot, `[${mode}] 启动后应存在初始启动令牌`);
+        const pairOld = await httpReq(`${caseBase}/?token=${oldBoot}`);
+        assert.strictEqual(pairOld.statusCode, 302, `[${mode}] 初始启动令牌应可登录配对`);
+        const oldSes = extractSessionCookie(pairOld.headers['set-cookie']);
+        assert.ok(oldSes, `[${mode}] 初始配对应下发会话 Cookie`);
+
+        const scCreate = await httpReq(`${caseBase}/api/auth/shortcut-tokens`, {
+          method: 'POST',
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${oldSes}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: `nopid-${mode}`, scopes: ['keepalive', 'health'] }),
+        });
+        assert.strictEqual(scCreate.statusCode, 200, `[${mode}] 创建快捷令牌应返回 200`);
+        const oldSc = JSON.parse(scCreate.body).token as string;
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${oldSes}` } })).statusCode,
+          200
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/keepalive?token=${oldSc}&duration=15&scan=0`)).statusCode,
+          200
+        );
+
+        // 不停止、不重启进程，直接执行 rotate-token --revoke-sessions
+        const rotRes = spawnSync(
+          bashBin,
+          ['-c', `${rotEnvPrefix} bash "${toPosix(scriptPath)}" rotate-token --revoke-sessions`],
+          { encoding: 'utf8', timeout: 15_000 }
+        );
+        assert.strictEqual(rotRes.status, 0, `[${mode}] rotate-token 必须返回 0: ${rotRes.stderr}`);
+        assert.strictEqual(child1.exitCode, null, `[${mode}] rotate-token 后原前台进程仍在运行（不重启）`);
+        const mNew = /\/\?token=([0-9a-f]{32,})/.exec(rotRes.stdout);
+        assert.ok(mNew && mNew[1], `[${mode}] rotate-token 应输出新启动令牌，实际:\n${rotRes.stdout}`);
+        const newBoot = mNew[1];
+        assert.notStrictEqual(newBoot, oldBoot);
+
+        // 不重启即刻验证：旧启动令牌、旧会话、旧快捷令牌全部立即 401，新令牌立即可用
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/?token=${oldBoot}`)).statusCode,
+          401,
+          `[${mode}] 换令牌后不重启，旧启动令牌必须立即返回 401`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${oldSes}` } })).statusCode,
+          401,
+          `[${mode}] 换令牌后不重启，旧会话必须立即返回 401`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/keepalive?token=${oldSc}&duration=15&scan=0`)).statusCode,
+          401,
+          `[${mode}] 换令牌后不重启，旧快捷令牌必须立即返回 401`
+        );
+        const pairNew = await httpReq(`${caseBase}/?token=${newBoot}`);
+        assert.strictEqual(pairNew.statusCode, 302, `[${mode}] 换令牌后不重启，新启动令牌必须立即可配对登录`);
+        const newSes = extractSessionCookie(pairNew.headers['set-cookie']);
+        assert.ok(newSes);
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${newSes}` } })).statusCode,
+          200,
+          `[${mode}] 新会话访问 /api/overview 必须返回 200`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/auth/sessions`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${newSes}` } })).statusCode,
+          200,
+          `[${mode}] 新会话访问 /api/auth/sessions 必须返回 200`
+        );
+
+        // 停止原进程，再用同一方式重新启动，验证重启后旧凭证仍 401、新凭证仍有效（无旧内存覆盖）
+        await killProcessTree(child1);
+        child1 = null;
+
+        child2 = spawnService();
+        child2.stdout?.resume();
+        child2.stderr?.resume();
+        const health2 = await waitForHealth(`${caseBase}/api/health`, probeTok, 8000);
+        assert.ok(health2 && health2.statusCode === 200, `[${mode}] 重启后 /api/health 必须返回 200`);
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/?token=${oldBoot}`)).statusCode,
+          401,
+          `[${mode}] 重启后旧启动令牌必须仍为 401`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${oldSes}` } })).statusCode,
+          401,
+          `[${mode}] 重启后旧会话必须仍为 401`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/keepalive?token=${oldSc}&duration=15&scan=0`)).statusCode,
+          401,
+          `[${mode}] 重启后旧快捷令牌必须仍为 401`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${newSes}` } })).statusCode,
+          200,
+          `[${mode}] 重启后新会话必须仍为 200`
+        );
+        assert.strictEqual(
+          (await httpReq(`${caseBase}/?token=${newBoot}`)).statusCode,
+          302,
+          `[${mode}] 重启后新启动令牌必须仍可 302 登录`
+        );
+      } finally {
+        await killProcessTree(child1);
+        await killProcessTree(child2);
+      }
+    };
+
+    await runNoPidLiveRotateScenario('node-build');
+    await runNoPidLiveRotateScenario('instabox-fg');
+    console.log('  [PASS] 8. node build/main.js 与 instabox-start.sh fg 真实进程无 PID 热重载通过（换令牌不重启即刻 401/新令牌可用，重启后不回滚）');
+
+    // 9. 并发写与三文件一致性 + lastSeenAt 不覆盖外部轮换 + 陈旧锁自愈 + 三文件半提交残留 fail-closed
+    const syncDir = path.join(tmpDir, 'sync-concurrency');
+    fs.mkdirSync(syncDir, { recursive: true });
+    const syncAuthPath = path.join(syncDir, 'dashboard-auth.json');
+    const syncTokPath = path.join(syncDir, 'dashboard-token.txt');
+    const syncRevPath = path.join(syncDir, 'dashboard-revoked-tokens.json');
+    const syncLockPath = path.join(syncDir, 'dashboard-auth.lock');
+    let syncNow = Date.now();
+    const storeA = new DashboardAuthStore({
+      filePath: syncAuthPath,
+      legacyTokenFilePath: syncTokPath,
+      persistSessions: true,
+      now: () => syncNow,
+    });
+    const bootA0 = storeA.getInitialBootTokenForMemory();
+    const sesA0 = storeA.createSession('Device-A');
+
+    // 9a. 外部 storeB 轮换并清空会话后，storeA 模拟时间推进 >60s 校验旧会话绝不能用旧内存 lastSeenAt 覆盖磁盘
+    const storeB = new DashboardAuthStore({
+      filePath: syncAuthPath,
+      legacyTokenFilePath: syncTokPath,
+      persistSessions: true,
+      now: () => syncNow,
+    });
+    const rotB = storeB.rotateBootToken({ revokeAllSessions: true });
+    syncNow += 120_000;
+    assert.strictEqual(storeA.verifySession(sesA0.sessionSecret).valid, false, '外部轮换清空会话后旧实例校验旧会话必须返回 false');
+    assert.strictEqual(storeA.verifyBootToken(bootA0), false, '外部轮换后旧实例校验旧启动令牌必须返回 false');
+    assert.strictEqual(storeA.verifyBootToken(rotB.bootToken), true, '外部轮换后旧实例校验新启动令牌必须返回 true');
+    const diskAfterA = JSON.parse(fs.readFileSync(syncAuthPath, 'utf8'));
+    assert.strictEqual(diskAfterA.bootTokenHash, sha256Hex(rotB.bootToken), '旧实例不得覆盖外部轮换后的磁盘 bootTokenHash');
+    assert.strictEqual(diskAfterA.sessions.length, 0, '旧实例不得把旧会话写回磁盘');
+
+    // 9b. 陈旧锁自愈：30 秒前的孤儿锁应自动回收，不阻塞正常鉴权与写盘
+    fs.writeFileSync(syncLockPath, JSON.stringify({ owner: 'stale-owner', pid: 999999, createdAt: Date.now() - 30_000 }), { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 30_000);
+    fs.utimesSync(syncLockPath, oldTime, oldTime);
+    const sesAfterStaleLock = storeA.createSession('After-Stale-Lock');
+    assert.strictEqual(storeA.verifySession(sesAfterStaleLock.sessionSecret).valid, true, '陈旧锁自愈后应正常创建并验证会话');
+    assert.strictEqual(fs.existsSync(syncLockPath), false, '写操作完成后不得残留 dashboard-auth.lock');
+
+    // 9c. 三文件半提交崩溃残留（dashboard-revoked-tokens.json 已包含当前 dashboard-auth.json 的 bootTokenHash）：fail-closed
+    const origSyncRevBytes = fs.readFileSync(syncRevPath);
+    const tamperedRev = JSON.parse(origSyncRevBytes.toString('utf8'));
+    tamperedRev.revokedBootTokenHashes = Array.from(new Set([...(tamperedRev.revokedBootTokenHashes || []), sha256Hex(rotB.bootToken)]));
+    fs.writeFileSync(syncRevPath, JSON.stringify(tamperedRev, null, 2) + '\n', { mode: 0o600 });
+    assert.strictEqual(storeA.verifyBootToken(rotB.bootToken), false, '三文件中间态残留（当前 bootHash 已在作废库）必须 fail-closed 拒绝鉴权');
+    assert.strictEqual(storeA.verifySession(sesAfterStaleLock.sessionSecret).valid, false, '三文件不一致时必须拒绝会话鉴权');
+    assert.throws(() => storeA.createSession('ShouldFailInconsistent'), '三文件不一致时必须拒绝写入');
+    fs.writeFileSync(syncRevPath, origSyncRevBytes, { mode: 0o600 });
+
+    // 9d. 多进程/并发写保护：并行触发 instabox-start.sh rotate-token 与多路 createSession，结束时三文件自洽且无锁残留
+    const concBin = path.join(tmpDir, 'conc-bin');
+    fs.mkdirSync(concBin, { recursive: true });
+    fs.writeFileSync(
+      path.join(concBin, 'node'),
+      `#!/usr/bin/env bash\nexec "${realNode}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    const runRotateAsync = (): Promise<number> => new Promise((resolve) => {
+      const p = spawn(
+        bashBin,
+        [
+          '-c',
+          `PATH="${toPosix(concBin)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(syncDir)}" DASHBOARD_ACCESS_TOKEN="" bash "${toPosix(scriptPath)}" rotate-token`,
+        ],
+        { stdio: 'ignore' }
+      );
+      p.on('close', (code) => resolve(code ?? 1));
+    });
+    const runCreateSessionsAsync = async (): Promise<void> => {
+      for (let i = 0; i < 4; i += 1) {
+        storeA.createSession(`Conc-${i}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const [rotCode1, rotCode2] = await Promise.all([
+      runRotateAsync(),
+      runRotateAsync(),
+      runCreateSessionsAsync(),
+    ]);
+    assert.strictEqual(rotCode1, 0, '并发 rotate-token #1 必须成功');
+    assert.strictEqual(rotCode2, 0, '并发 rotate-token #2 必须成功');
+    assert.strictEqual(fs.existsSync(syncLockPath), false, '并发写结束后绝不得残留 dashboard-auth.lock');
+    const finalAuthJson = JSON.parse(fs.readFileSync(syncAuthPath, 'utf8'));
+    const finalRevJson = JSON.parse(fs.readFileSync(syncRevPath, 'utf8'));
+    const finalTokPlain = fs.readFileSync(syncTokPath, 'utf8').trim();
+    assert.strictEqual(
+      sha256Hex(finalTokPlain),
+      finalAuthJson.bootTokenHash,
+      '并发写结束后 dashboard-token.txt 必须与 dashboard-auth.json bootTokenHash 严格一致'
+    );
+    assert.strictEqual(
+      Array.isArray(finalRevJson.revokedBootTokenHashes) && finalRevJson.revokedBootTokenHashes.includes(sha256Hex(rotB.bootToken)),
+      true,
+      '并发写结束后旧启动令牌哈希必须完整保留在 dashboard-revoked-tokens.json 中'
+    );
+    assert.strictEqual(storeA.verifyBootToken(finalTokPlain), true, '并发写结束后旧实例必须立即认可最终新令牌');
+    console.log('  [PASS] 9. 并发写锁保护 + 三文件一致性 + lastSeenAt 不覆盖 + 陈旧锁自愈 + 半提交残留 fail-closed 验证通过');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

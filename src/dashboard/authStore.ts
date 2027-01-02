@@ -5,6 +5,7 @@ import {
   atomicWriteFileSync,
   backupCorruptFileSync,
   getDataDir,
+  sleepSyncMs,
 } from '../utils/storagePath';
 
 export type ShortcutTokenScope = 'keepalive' | 'health' | 'widget' | 'quick_intake';
@@ -23,6 +24,11 @@ const MAX_STORED_SESSIONS = 100;
 const MAX_STORED_SHORTCUT_TOKENS = 50;
 const MAX_REVOKED_LEGACY_HASHES = 200;
 const REVOKED_TOKENS_FILENAME = 'dashboard-revoked-tokens.json';
+const AUTH_LOCK_FILENAME = 'dashboard-auth.lock';
+const LOCK_TIMEOUT_MS = 5_000;
+const STALE_LOCK_MS = 15_000;
+const METADATA_LOCK_TIMEOUT_MS = 200;
+const MAX_CONSISTENT_READ_RETRIES = 3;
 
 interface StoredDeviceSession {
   id: string;
@@ -219,6 +225,7 @@ export class DashboardAuthStore {
   private readonly legacyTokenFilePath?: string;
   private readonly healthProbeTokenFilePath?: string;
   private readonly revokedTokensFilePath?: string;
+  private readonly lockFilePath?: string;
   private readonly persistSessions: boolean;
   private readonly revokeSessionsOnRestart: boolean;
   private readonly sessionTtlMs: number;
@@ -230,6 +237,8 @@ export class DashboardAuthStore {
   private lastInitialShortcutToken?: string;
   private migratedLegacyToken = false;
   private ignoredRevokedEnvTokenWarning: string | null = null;
+  private lastSyncedAuthSha256 = '';
+  private lastSyncedRevokedSha256 = '';
 
   constructor(options: DashboardAuthStoreOptions = {}) {
     this.filePath = options.filePath;
@@ -238,6 +247,9 @@ export class DashboardAuthStore {
     this.revokedTokensFilePath = options.revokedTokensFilePath || (
       this.filePath ? path.join(path.dirname(this.filePath), REVOKED_TOKENS_FILENAME) : undefined
     );
+    this.lockFilePath = this.filePath
+      ? path.join(path.dirname(this.filePath), AUTH_LOCK_FILENAME)
+      : undefined;
     this.persistSessions = Boolean(options.persistSessions);
     this.revokeSessionsOnRestart = Boolean(options.revokeSessionsOnRestart);
     this.sessionTtlMs = Math.max(60_000, options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS);
@@ -247,22 +259,396 @@ export class DashboardAuthStore {
     );
     this.nowFn = options.now ?? (() => Date.now());
 
-    this.state = this.initialize(options.initialBootToken, options.envBootToken);
-    if (
-      this.persistSessions &&
-      this.revokeSessionsOnRestart &&
-      (this.state.sessions.length > 0 || this.state.shortcutTokens.some((t) => !t.internalHealthProbe && !t.revokedAt))
-    ) {
-      const next = cloneState(this.state);
-      next.sessions = [];
-      next.shortcutTokens = next.shortcutTokens.filter((t) => t.internalHealthProbe);
-      this.commitState(next);
-    }
-    this.ensureInternalHealthProbeTokenIfConfigured();
+    this.state = this.withFileLock(() => {
+      const initialized = this.initialize(options.initialBootToken, options.envBootToken);
+      this.state = initialized;
+      if (
+        this.persistSessions &&
+        this.revokeSessionsOnRestart &&
+        (this.state.sessions.length > 0 || this.state.shortcutTokens.some((t) => !t.internalHealthProbe && !t.revokedAt))
+      ) {
+        const next = cloneState(this.state);
+        next.sessions = [];
+        next.shortcutTokens = next.shortcutTokens.filter((t) => t.internalHealthProbe);
+        this.commitStateUnlocked(next);
+      }
+      this.ensureInternalHealthProbeTokenIfConfiguredUnlocked();
+      this.recordCurrentDiskFingerprints();
+      return this.state;
+    });
   }
 
   private now(): number {
     return this.nowFn();
+  }
+
+  private sha256Buffer(buf: Buffer): string {
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  }
+
+  private isLockStale(): boolean {
+    if (!this.lockFilePath) return false;
+    try {
+      const st = fs.statSync(this.lockFilePath);
+      return Date.now() - st.mtimeMs >= STALE_LOCK_MS;
+    } catch {
+      return false;
+    }
+  }
+
+  private tryRemoveStaleLock(): void {
+    if (!this.lockFilePath) return;
+    if (!this.isLockStale()) return;
+    try {
+      fs.unlinkSync(this.lockFilePath);
+    } catch {
+      // 已被其他进程抢先清理
+    }
+  }
+
+  private acquireLock(timeoutMs: number): string {
+    if (!this.lockFilePath) return '';
+    fs.mkdirSync(path.dirname(this.lockFilePath), { recursive: true });
+    const owner = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        const fd = fs.openSync(this.lockFilePath, 'wx', 0o600);
+        try {
+          fs.writeFileSync(fd, `${JSON.stringify({ owner, pid: process.pid, createdAt: Date.now() })}\n`, 'utf8');
+        } finally {
+          fs.closeSync(fd);
+        }
+        return owner;
+      } catch (err: any) {
+        if (err?.code !== 'EEXIST') {
+          throw new Error(`无法创建认证锁文件：${String(err?.message || err)}`);
+        }
+        this.tryRemoveStaleLock();
+        if (Date.now() >= deadline) {
+          throw new Error('等待认证状态锁超时，已中止操作以防止并发覆盖');
+        }
+        sleepSyncMs(15 + Math.floor(Math.random() * 15));
+      }
+    }
+  }
+
+  private releaseLock(owner: string): void {
+    if (!this.lockFilePath || !owner) return;
+    try {
+      if (!fs.existsSync(this.lockFilePath)) return;
+      const raw = fs.readFileSync(this.lockFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as { owner?: unknown };
+      if (parsed && parsed.owner === owner) {
+        fs.unlinkSync(this.lockFilePath);
+      }
+    } catch {
+      // 锁已被回收或无法读取，不误删他人锁
+    }
+  }
+
+  private withFileLock<T>(fn: () => T, timeoutMs: number = LOCK_TIMEOUT_MS): T {
+    if (!this.lockFilePath) {
+      return fn();
+    }
+    const owner = this.acquireLock(timeoutMs);
+    try {
+      return fn();
+    } finally {
+      this.releaseLock(owner);
+    }
+  }
+
+  private waitForLockClear(timeoutMs: number = LOCK_TIMEOUT_MS): boolean {
+    if (!this.lockFilePath) return true;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (!fs.existsSync(this.lockFilePath)) return true;
+      this.tryRemoveStaleLock();
+      if (!fs.existsSync(this.lockFilePath)) return true;
+      if (Date.now() >= deadline) return false;
+      sleepSyncMs(15);
+    }
+  }
+
+  private parsePersistedAuthBytes(
+    rawBytes: Buffer
+  ): { ok: true; state: PersistedAuthState } | { ok: false } {
+    const now = this.now();
+    try {
+      const parsed = JSON.parse(rawBytes.toString('utf8')) as Partial<PersistedAuthState>;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        typeof parsed.bootTokenHash !== 'string' ||
+        !/^[0-9a-f]{64}$/i.test(parsed.bootTokenHash)
+      ) {
+        return { ok: false };
+      }
+
+      const loadedSessions: StoredDeviceSession[] = this.persistSessions && Array.isArray(parsed.sessions)
+        ? parsed.sessions
+          .filter(
+            (s) =>
+              s &&
+              typeof s.id === 'string' &&
+              typeof s.secretHash === 'string' &&
+              s.secretHash.length === 64 &&
+              typeof s.expiresAt === 'number'
+          )
+          .map((s) => ({
+            id: s.id,
+            secretHash: s.secretHash,
+            deviceLabel: String(s.deviceLabel || '未知设备').slice(0, 48),
+            createdAt: Number(s.createdAt) || now,
+            lastSeenAt: Number(s.lastSeenAt) || now,
+            expiresAt: Number(s.expiresAt) || now,
+            ...(typeof s.revokedAt === 'number' ? { revokedAt: s.revokedAt } : {}),
+          }))
+        : [];
+
+      const loadedShortcuts: StoredShortcutToken[] = Array.isArray(parsed.shortcutTokens)
+        ? parsed.shortcutTokens
+          .filter(
+            (t) =>
+              t &&
+              typeof t.id === 'string' &&
+              typeof t.tokenHash === 'string' &&
+              t.tokenHash.length === 64
+          )
+          .map((t) => ({
+            id: t.id,
+            name: String(t.name || '快捷指令令牌').slice(0, 64),
+            tokenHash: t.tokenHash,
+            prefixMasked: String(t.prefixMasked || '***').slice(0, 32),
+            scopes: sanitizeScopes(t.scopes),
+            createdAt: Number(t.createdAt) || now,
+            ...(typeof t.lastUsedAt === 'number' ? { lastUsedAt: t.lastUsedAt } : {}),
+            expiresAt: typeof t.expiresAt === 'number' ? t.expiresAt : null,
+            ...(typeof t.revokedAt === 'number' ? { revokedAt: t.revokedAt } : {}),
+            ...(t.legacyMigrated ? { legacyMigrated: true } : {}),
+            ...(t.internalHealthProbe ? { internalHealthProbe: true } : {}),
+          }))
+        : [];
+
+      return {
+        ok: true,
+        state: {
+          version: parsed.version === 1 ? 1 : 2,
+          bootTokenHash: parsed.bootTokenHash.toLowerCase(),
+          bootTokenRotatedAt: Number(parsed.bootTokenRotatedAt) || now,
+          ...(typeof parsed.legacyMigrationCompletedAt === 'number'
+            ? { legacyMigrationCompletedAt: parsed.legacyMigrationCompletedAt }
+            : {}),
+          ...(Array.isArray(parsed.revokedLegacyBootTokenHashes)
+            ? { revokedLegacyBootTokenHashes: mergeUniqueHashes(parsed.revokedLegacyBootTokenHashes) }
+            : {}),
+          sessions: loadedSessions,
+          shortcutTokens: loadedShortcuts,
+        },
+      };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  private readDiskStateStrictUnlocked():
+    | { ok: true; state: PersistedAuthState; authSha256: string; revokedSha256: string }
+    | { ok: false; reason: string } {
+    if (!this.filePath) {
+      return { ok: false, reason: '未配置持久化文件路径' };
+    }
+    try {
+      if (!fs.existsSync(this.filePath)) {
+        return { ok: false, reason: '认证状态文件不存在' };
+      }
+      const authStat = fs.statSync(this.filePath);
+      if (!authStat.isFile()) {
+        return { ok: false, reason: '认证状态路径不是普通文件' };
+      }
+      const authBytes = fs.readFileSync(this.filePath);
+      const parsedAuth = this.parsePersistedAuthBytes(authBytes);
+      if (!parsedAuth.ok) {
+        return { ok: false, reason: '认证状态文件已损坏或格式无效' };
+      }
+
+      let revokedSha256 = '';
+      let externalRevokedHashes: string[] = [];
+      if (this.revokedTokensFilePath && fs.existsSync(this.revokedTokensFilePath)) {
+        const revStat = fs.statSync(this.revokedTokensFilePath);
+        if (!revStat.isFile()) {
+          return { ok: false, reason: '独立作废记录路径不是普通文件' };
+        }
+        const revBytes = fs.readFileSync(this.revokedTokensFilePath);
+        revokedSha256 = this.sha256Buffer(revBytes);
+        const parsedRev = JSON.parse(revBytes.toString('utf8')) as { revokedBootTokenHashes?: unknown };
+        if (
+          !parsedRev ||
+          typeof parsedRev !== 'object' ||
+          Array.isArray(parsedRev) ||
+          !Array.isArray(parsedRev.revokedBootTokenHashes)
+        ) {
+          return { ok: false, reason: '独立作废记录文件已损坏或格式无效' };
+        }
+        externalRevokedHashes = mergeUniqueHashes(parsedRev.revokedBootTokenHashes as string[]);
+      }
+
+      // 三文件半提交/篡改不变量：当前 bootTokenHash 绝不允许同时存在于独立作废记录中
+      if (isHashInList(parsedAuth.state.bootTokenHash, externalRevokedHashes)) {
+        return { ok: false, reason: '认证状态与独立作废记录不一致（检测到半提交中间态或篡改）' };
+      }
+
+      const mergedRevoked = mergeUniqueHashes(
+        parsedAuth.state.revokedLegacyBootTokenHashes,
+        externalRevokedHashes
+      );
+      if (mergedRevoked.length > 0) {
+        parsedAuth.state.revokedLegacyBootTokenHashes = mergedRevoked;
+      }
+
+      return {
+        ok: true,
+        state: parsedAuth.state,
+        authSha256: this.sha256Buffer(authBytes),
+        revokedSha256,
+      };
+    } catch (err: any) {
+      return { ok: false, reason: `读取认证状态失败：${String(err?.message || err)}` };
+    }
+  }
+
+  private recordCurrentDiskFingerprints(): void {
+    if (!this.filePath) return;
+    try {
+      if (fs.existsSync(this.filePath) && fs.statSync(this.filePath).isFile()) {
+        this.lastSyncedAuthSha256 = this.sha256Buffer(fs.readFileSync(this.filePath));
+      } else {
+        this.lastSyncedAuthSha256 = '';
+      }
+      if (
+        this.revokedTokensFilePath &&
+        fs.existsSync(this.revokedTokensFilePath) &&
+        fs.statSync(this.revokedTokensFilePath).isFile()
+      ) {
+        this.lastSyncedRevokedSha256 = this.sha256Buffer(fs.readFileSync(this.revokedTokensFilePath));
+      } else {
+        this.lastSyncedRevokedSha256 = '';
+      }
+    } catch {
+      this.lastSyncedAuthSha256 = '';
+      this.lastSyncedRevokedSha256 = '';
+    }
+  }
+
+  private applyReloadedState(disk: { state: PersistedAuthState; authSha256: string; revokedSha256: string }): void {
+    if (
+      disk.authSha256 === this.lastSyncedAuthSha256 &&
+      disk.revokedSha256 === this.lastSyncedRevokedSha256
+    ) {
+      return;
+    }
+    this.state = disk.state;
+    this.lastSyncedAuthSha256 = disk.authSha256;
+    this.lastSyncedRevokedSha256 = disk.revokedSha256;
+    if (
+      !this.volatileBootToken ||
+      !timingSafeHexEqual(sha256Hex(this.volatileBootToken), disk.state.bootTokenHash)
+    ) {
+      const fromFile = this.readLegacyTokenFromFile();
+      if (fromFile && timingSafeHexEqual(sha256Hex(fromFile), disk.state.bootTokenHash)) {
+        this.volatileBootToken = fromFile;
+      } else {
+        this.volatileBootToken = undefined;
+      }
+    }
+  }
+
+  private syncFromDiskForRead(): boolean {
+    if (!this.filePath) return true;
+    for (let attempt = 0; attempt < MAX_CONSISTENT_READ_RETRIES; attempt += 1) {
+      if (!this.waitForLockClear(LOCK_TIMEOUT_MS)) {
+        return false;
+      }
+      const disk = this.readDiskStateStrictUnlocked();
+      if (this.lockFilePath && fs.existsSync(this.lockFilePath)) {
+        continue;
+      }
+      if (!disk.ok) {
+        return false;
+      }
+      this.applyReloadedState(disk);
+      return true;
+    }
+    return false;
+  }
+
+  private withWriteLockAndFreshState<T>(
+    mutator: (freshState: PersistedAuthState) => {
+      nextState?: PersistedAuthState;
+      tokenFilePlain?: string;
+      nextVolatileBootToken?: string;
+      result: T;
+    }
+  ): T {
+    if (!this.filePath) {
+      const outcome = mutator(cloneState(this.state));
+      if (outcome.nextState) {
+        this.commitStateUnlocked(outcome.nextState, {
+          tokenFilePlain: outcome.tokenFilePlain,
+          nextVolatileBootToken: outcome.nextVolatileBootToken,
+        });
+      }
+      return outcome.result;
+    }
+
+    return this.withFileLock(() => {
+      const disk = this.readDiskStateStrictUnlocked();
+      if (disk.ok === false) {
+        throw new Error(`认证状态不可读或已损坏，拒绝写入：${disk.reason}`);
+      }
+      this.applyReloadedState(disk);
+      const outcome = mutator(cloneState(disk.state));
+      if (outcome.nextState) {
+        this.commitStateUnlocked(outcome.nextState, {
+          tokenFilePlain: outcome.tokenFilePlain,
+          nextVolatileBootToken: outcome.nextVolatileBootToken,
+        });
+      }
+      return outcome.result;
+    });
+  }
+
+  private tryUpdateMetadataUnderLock(mutator: (freshState: PersistedAuthState) => boolean): void {
+    if (!this.filePath) {
+      mutator(this.state);
+      return;
+    }
+    let owner = '';
+    try {
+      owner = this.acquireLock(METADATA_LOCK_TIMEOUT_MS);
+    } catch {
+      return;
+    }
+    try {
+      const disk = this.readDiskStateStrictUnlocked();
+      if (!disk.ok) return;
+      const fresh = cloneState(disk.state);
+      const changed = mutator(fresh);
+      if (!changed) {
+        this.applyReloadedState(disk);
+        return;
+      }
+      const nextRaw = Buffer.from(this.serializeState(fresh), 'utf8');
+      atomicWriteFileSync(this.filePath, nextRaw, 0o600);
+      this.state = fresh;
+      this.lastSyncedAuthSha256 = this.sha256Buffer(nextRaw);
+      this.lastSyncedRevokedSha256 = disk.revokedSha256;
+    } catch (err: any) {
+      console.warn(`[dashboard][auth] 认证活跃时间写盘失败: ${err?.message || err}`);
+    } finally {
+      this.releaseLock(owner);
+    }
   }
 
   private readLegacyTokenFromFile(): string {
@@ -353,22 +739,28 @@ export class DashboardAuthStore {
   }
 
   /**
-   * 原子提交认证状态、独立作废记录与可选的启动令牌文件：
-   * 任一步写盘失败则完整回滚前面已改/新建的文件并抛错，确保内存与磁盘零漂移。
+   * 原子提交独立作废记录、认证状态与可选的启动令牌文件（顺序：revoked -> auth -> token）：
+   * 任一步写盘失败则逆序完整回滚前面已改/新建的文件并抛错，确保内存与磁盘零漂移。
    */
-  private commitState(
+  private commitStateUnlocked(
     nextState: PersistedAuthState,
     options: { tokenFilePlain?: string; nextVolatileBootToken?: string } = {}
   ): void {
-    const writes: Array<{ filePath: string; content: string; label: string }> = [];
-    if (this.filePath) {
-      writes.push({ filePath: this.filePath, content: this.serializeState(nextState), label: '认证状态文件' });
-    }
+    const writes: Array<{ filePath: string; content: string; label: string; kind: 'revoked' | 'auth' | 'token' }> = [];
     if (this.revokedTokensFilePath) {
       writes.push({
         filePath: this.revokedTokensFilePath,
         content: this.serializeRevokedStore(nextState.revokedLegacyBootTokenHashes),
         label: '独立作废记录文件',
+        kind: 'revoked',
+      });
+    }
+    if (this.filePath) {
+      writes.push({
+        filePath: this.filePath,
+        content: this.serializeState(nextState),
+        label: '认证状态文件',
+        kind: 'auth',
       });
     }
     if (options.tokenFilePlain !== undefined && this.legacyTokenFilePath) {
@@ -376,6 +768,7 @@ export class DashboardAuthStore {
         filePath: this.legacyTokenFilePath,
         content: `${options.tokenFilePlain}\n`,
         label: '启动令牌文件',
+        kind: 'token',
       });
     }
 
@@ -417,14 +810,12 @@ export class DashboardAuthStore {
     if (options.nextVolatileBootToken !== undefined) {
       this.volatileBootToken = options.nextVolatileBootToken;
     }
-  }
-
-  private tryPersistBestEffort(targetState: PersistedAuthState): void {
-    if (!this.filePath) return;
-    try {
-      atomicWriteFileSync(this.filePath, this.serializeState(targetState), 0o600);
-    } catch (err: any) {
-      console.warn(`[dashboard][auth] 认证活跃时间写盘失败: ${err?.message || err}`);
+    for (const w of writes) {
+      if (w.kind === 'auth') {
+        this.lastSyncedAuthSha256 = this.sha256Buffer(Buffer.from(w.content, 'utf8'));
+      } else if (w.kind === 'revoked') {
+        this.lastSyncedRevokedSha256 = this.sha256Buffer(Buffer.from(w.content, 'utf8'));
+      }
     }
   }
 
@@ -543,7 +934,7 @@ export class DashboardAuthStore {
             sessions: [],
             shortcutTokens: preservedProbe,
           };
-          this.commitState(migratedState, {
+          this.commitStateUnlocked(migratedState, {
             tokenFilePlain: this.legacyTokenFilePath ? freshBoot : undefined,
             nextVolatileBootToken: freshBoot,
           });
@@ -579,7 +970,7 @@ export class DashboardAuthStore {
                 sessions: loadedSessions,
                 shortcutTokens: loadedShortcuts,
               };
-              this.commitState(nextState, {
+              this.commitStateUnlocked(nextState, {
                 tokenFilePlain: this.legacyTokenFilePath ? envBootToken : undefined,
                 nextVolatileBootToken: envBootToken,
               });
@@ -607,7 +998,7 @@ export class DashboardAuthStore {
           this.revokedTokensFilePath &&
           (!externalRevoked.existed || externalRevoked.corrupted || revokedHashes.length > externalRevoked.hashes.length)
         ) {
-          this.commitState(loadedState);
+          this.commitStateUnlocked(loadedState);
         }
         return loadedState;
       }
@@ -658,7 +1049,7 @@ export class DashboardAuthStore {
     };
 
     if (this.filePath || this.legacyTokenFilePath || this.revokedTokensFilePath) {
-      this.commitState(fresh, {
+      this.commitStateUnlocked(fresh, {
         tokenFilePlain: this.legacyTokenFilePath ? bootToken : undefined,
         nextVolatileBootToken: bootToken,
       });
@@ -668,7 +1059,7 @@ export class DashboardAuthStore {
     return fresh;
   }
 
-  private ensureInternalHealthProbeTokenIfConfigured(): void {
+  private ensureInternalHealthProbeTokenIfConfiguredUnlocked(): void {
     if (!this.healthProbeTokenFilePath) return;
     let existingPlain = '';
     try {
@@ -682,8 +1073,16 @@ export class DashboardAuthStore {
       existingPlain = '';
     }
     if (existingPlain) {
-      const check = this.verifyShortcutToken(existingPlain, 'health');
-      if (check.valid) return;
+      const candidateHash = sha256Hex(existingPlain);
+      const now = this.now();
+      const matched = this.state.shortcutTokens.find(
+        (t) =>
+          timingSafeHexEqual(candidateHash, t.tokenHash) &&
+          !t.revokedAt &&
+          (t.expiresAt === null || t.expiresAt > now) &&
+          t.scopes.includes('health')
+      );
+      if (matched) return;
     }
 
     const plainToken = `${SHORTCUT_TOKEN_PREFIX}hp_${crypto.randomBytes(24).toString('hex')}`;
@@ -700,7 +1099,7 @@ export class DashboardAuthStore {
       expiresAt: null,
       internalHealthProbe: true,
     });
-    this.commitState(next);
+    this.commitStateUnlocked(next);
     atomicWriteFileSync(this.healthProbeTokenFilePath, `${plainToken}\n`, 0o600);
   }
 
@@ -751,6 +1150,7 @@ export class DashboardAuthStore {
   public verifyBootToken(token?: string | null): boolean {
     const raw = String(token || '').trim();
     if (!raw) return false;
+    if (!this.syncFromDiskForRead()) return false;
     return timingSafeHexEqual(sha256Hex(raw), this.state.bootTokenHash);
   }
 
@@ -761,29 +1161,34 @@ export class DashboardAuthStore {
   } {
     const now = this.now();
     const nextToken = String(options.newToken || '').trim() || crypto.randomBytes(32).toString('hex');
-    const next = cloneState(this.state);
-    next.revokedLegacyBootTokenHashes = addUniqueHash(
-      next.revokedLegacyBootTokenHashes || [],
-      next.bootTokenHash
-    );
-    next.bootTokenHash = sha256Hex(nextToken);
-    next.bootTokenRotatedAt = now;
+    const nextHash = sha256Hex(nextToken);
+    return this.withWriteLockAndFreshState((next) => {
+      if (!timingSafeHexEqual(nextHash, next.bootTokenHash)) {
+        next.revokedLegacyBootTokenHashes = addUniqueHash(
+          next.revokedLegacyBootTokenHashes || [],
+          next.bootTokenHash
+        );
+      }
+      next.bootTokenHash = nextHash;
+      next.bootTokenRotatedAt = now;
 
-    let revokedSessions = 0;
-    let revokedShortcutTokens = 0;
-    if (options.revokeAllSessions) {
-      revokedSessions = next.sessions.filter((s) => !s.revokedAt).length;
-      next.sessions = [];
-      const userTokens = next.shortcutTokens.filter((t) => !t.internalHealthProbe && !t.revokedAt);
-      revokedShortcutTokens = userTokens.length;
-      next.shortcutTokens = next.shortcutTokens.filter((t) => t.internalHealthProbe);
-    }
+      let revokedSessions = 0;
+      let revokedShortcutTokens = 0;
+      if (options.revokeAllSessions) {
+        revokedSessions = next.sessions.filter((s) => !s.revokedAt).length;
+        next.sessions = [];
+        const userTokens = next.shortcutTokens.filter((t) => !t.internalHealthProbe && !t.revokedAt);
+        revokedShortcutTokens = userTokens.length;
+        next.shortcutTokens = next.shortcutTokens.filter((t) => t.internalHealthProbe);
+      }
 
-    this.commitState(next, {
-      tokenFilePlain: this.legacyTokenFilePath ? nextToken : undefined,
-      nextVolatileBootToken: nextToken,
+      return {
+        nextState: next,
+        tokenFilePlain: this.legacyTokenFilePath ? nextToken : undefined,
+        nextVolatileBootToken: nextToken,
+        result: { bootToken: nextToken, revokedSessions, revokedShortcutTokens },
+      };
     });
-    return { bootToken: nextToken, revokedSessions, revokedShortcutTokens };
   }
 
   public createSession(deviceLabel?: string): {
@@ -792,31 +1197,34 @@ export class DashboardAuthStore {
     expiresAt: number;
   } {
     const now = this.now();
-    const next = cloneState(this.state);
-    this.pruneExpiredInState(next);
     const sessionId = `ses_${crypto.randomBytes(8).toString('hex')}`;
     const sessionSecret = crypto.randomBytes(32).toString('hex');
     const expiresAt = now + this.sessionTtlMs;
     const label = String(deviceLabel || '未知设备').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 48) || '未知设备';
-
-    next.sessions.push({
-      id: sessionId,
-      secretHash: sha256Hex(sessionSecret),
-      deviceLabel: label,
-      createdAt: now,
-      lastSeenAt: now,
-      expiresAt,
+    return this.withWriteLockAndFreshState((next) => {
+      this.pruneExpiredInState(next);
+      next.sessions.push({
+        id: sessionId,
+        secretHash: sha256Hex(sessionSecret),
+        deviceLabel: label,
+        createdAt: now,
+        lastSeenAt: now,
+        expiresAt,
+      });
+      if (next.sessions.length > MAX_STORED_SESSIONS) {
+        next.sessions = next.sessions.slice(-MAX_STORED_SESSIONS);
+      }
+      return {
+        nextState: next,
+        result: { sessionId, sessionSecret, expiresAt },
+      };
     });
-    if (next.sessions.length > MAX_STORED_SESSIONS) {
-      next.sessions = next.sessions.slice(-MAX_STORED_SESSIONS);
-    }
-    this.commitState(next);
-    return { sessionId, sessionSecret, expiresAt };
   }
 
   public verifySession(sessionSecret?: string | null): { valid: boolean; sessionId?: string } {
     const raw = String(sessionSecret || '').trim();
     if (!raw) return { valid: false };
+    if (!this.syncFromDiskForRead()) return { valid: false };
     const candidateHash = sha256Hex(raw);
     const now = this.now();
     for (const s of this.state.sessions) {
@@ -824,10 +1232,15 @@ export class DashboardAuthStore {
         if (s.revokedAt || s.expiresAt <= now) {
           return { valid: false };
         }
-        // 避免高频请求频繁刷盘：距上次记录超过 60 秒才更新 lastSeenAt
+        // 避免高频请求频繁刷盘：距上次记录超过 60 秒才在锁内基于最新磁盘状态更新 lastSeenAt
         if (now - s.lastSeenAt >= 60_000) {
-          s.lastSeenAt = now;
-          this.tryPersistBestEffort(this.state);
+          const matchedId = s.id;
+          this.tryUpdateMetadataUnderLock((fresh) => {
+            const target = fresh.sessions.find((item) => item.id === matchedId && !item.revokedAt && item.expiresAt > now);
+            if (!target || now - target.lastSeenAt < 60_000) return false;
+            target.lastSeenAt = now;
+            return true;
+          });
         }
         return { valid: true, sessionId: s.id };
       }
@@ -838,12 +1251,12 @@ export class DashboardAuthStore {
   public revokeSession(sessionId: string): boolean {
     const targetId = String(sessionId || '').trim();
     if (!targetId) return false;
-    const idx = this.state.sessions.findIndex((s) => s.id === targetId && !s.revokedAt);
-    if (idx < 0) return false;
-    const next = cloneState(this.state);
-    next.sessions.splice(idx, 1);
-    this.commitState(next);
-    return true;
+    return this.withWriteLockAndFreshState((next) => {
+      const idx = next.sessions.findIndex((s) => s.id === targetId && !s.revokedAt);
+      if (idx < 0) return { result: false };
+      next.sessions.splice(idx, 1);
+      return { nextState: next, result: true };
+    });
   }
 
   public revokeAllSessions(options: { exceptSessionId?: string } = {}): number {
@@ -860,25 +1273,28 @@ export class DashboardAuthStore {
   ): { revokedSessions: number; revokedShortcutTokens: number } {
     const keepId = String(options.exceptSessionId || '').trim();
     const revokeShortcuts = options.revokeUserShortcutTokens ?? !keepId;
-    const next = cloneState(this.state);
+    return this.withWriteLockAndFreshState((next) => {
+      const beforeSessions = next.sessions.length;
+      next.sessions = keepId
+        ? next.sessions.filter((s) => !s.revokedAt && s.id === keepId)
+        : [];
+      const revokedSessions = beforeSessions - next.sessions.length;
 
-    const beforeSessions = next.sessions.length;
-    next.sessions = keepId
-      ? next.sessions.filter((s) => !s.revokedAt && s.id === keepId)
-      : [];
-    const revokedSessions = beforeSessions - next.sessions.length;
+      let revokedShortcutTokens = 0;
+      if (revokeShortcuts) {
+        const userTokens = next.shortcutTokens.filter((t) => !t.internalHealthProbe && !t.revokedAt);
+        revokedShortcutTokens = userTokens.length;
+        next.shortcutTokens = next.shortcutTokens.filter((t) => t.internalHealthProbe);
+      }
 
-    let revokedShortcutTokens = 0;
-    if (revokeShortcuts) {
-      const userTokens = next.shortcutTokens.filter((t) => !t.internalHealthProbe && !t.revokedAt);
-      revokedShortcutTokens = userTokens.length;
-      next.shortcutTokens = next.shortcutTokens.filter((t) => t.internalHealthProbe);
-    }
-
-    if (revokedSessions > 0 || revokedShortcutTokens > 0) {
-      this.commitState(next);
-    }
-    return { revokedSessions, revokedShortcutTokens };
+      if (revokedSessions > 0 || revokedShortcutTokens > 0) {
+        return {
+          nextState: next,
+          result: { revokedSessions, revokedShortcutTokens },
+        };
+      }
+      return { result: { revokedSessions, revokedShortcutTokens } };
+    });
   }
 
   public createShortcutToken(options: {
@@ -897,20 +1313,23 @@ export class DashboardAuthStore {
       options.expiresAt ?? null,
       now
     );
-    const next = cloneState(this.state);
-    next.shortcutTokens.push(record);
-    if (next.shortcutTokens.length > MAX_STORED_SHORTCUT_TOKENS) {
-      const preserved = next.shortcutTokens.filter((t) => t.internalHealthProbe);
-      const regular = next.shortcutTokens.filter((t) => !t.internalHealthProbe);
-      const keepRegular = Math.max(1, MAX_STORED_SHORTCUT_TOKENS - preserved.length);
-      next.shortcutTokens = [...preserved, ...regular.slice(-keepRegular)];
-    }
-    this.commitState(next);
-    return {
-      id: record.id,
-      token: plainToken,
-      view: this.toShortcutPublicView(record, now),
-    };
+    return this.withWriteLockAndFreshState((next) => {
+      next.shortcutTokens.push(record);
+      if (next.shortcutTokens.length > MAX_STORED_SHORTCUT_TOKENS) {
+        const preserved = next.shortcutTokens.filter((t) => t.internalHealthProbe);
+        const regular = next.shortcutTokens.filter((t) => !t.internalHealthProbe);
+        const keepRegular = Math.max(1, MAX_STORED_SHORTCUT_TOKENS - preserved.length);
+        next.shortcutTokens = [...preserved, ...regular.slice(-keepRegular)];
+      }
+      return {
+        nextState: next,
+        result: {
+          id: record.id,
+          token: plainToken,
+          view: this.toShortcutPublicView(record, now),
+        },
+      };
+    });
   }
 
   public verifyShortcutToken(
@@ -924,6 +1343,7 @@ export class DashboardAuthStore {
   } {
     const raw = String(token || '').trim();
     if (!raw) return { valid: false, matchedToken: false, reason: 'invalid' };
+    if (!this.syncFromDiskForRead()) return { valid: false, matchedToken: false, reason: 'invalid' };
     const candidateHash = sha256Hex(raw);
     const now = this.now();
 
@@ -939,8 +1359,16 @@ export class DashboardAuthStore {
         return { valid: false, matchedToken: true, tokenId: item.id, reason: 'forbidden_scope' };
       }
       if (!item.lastUsedAt || now - item.lastUsedAt >= 60_000) {
-        item.lastUsedAt = now;
-        this.tryPersistBestEffort(this.state);
+        const matchedId = item.id;
+        this.tryUpdateMetadataUnderLock((fresh) => {
+          const target = fresh.shortcutTokens.find(
+            (t) => t.id === matchedId && !t.revokedAt && (t.expiresAt === null || t.expiresAt > now)
+          );
+          if (!target) return false;
+          if (target.lastUsedAt && now - target.lastUsedAt < 60_000) return false;
+          target.lastUsedAt = now;
+          return true;
+        });
       }
       return { valid: true, matchedToken: true, tokenId: item.id };
     }
@@ -950,14 +1378,14 @@ export class DashboardAuthStore {
   public revokeShortcutToken(id: string): boolean {
     const targetId = String(id || '').trim();
     if (!targetId) return false;
-    const idx = this.state.shortcutTokens.findIndex(
-      (t) => t.id === targetId && !t.revokedAt && !t.internalHealthProbe
-    );
-    if (idx < 0) return false;
-    const next = cloneState(this.state);
-    next.shortcutTokens[idx].revokedAt = this.now();
-    this.commitState(next);
-    return true;
+    return this.withWriteLockAndFreshState((next) => {
+      const idx = next.shortcutTokens.findIndex(
+        (t) => t.id === targetId && !t.revokedAt && !t.internalHealthProbe
+      );
+      if (idx < 0) return { result: false };
+      next.shortcutTokens[idx].revokedAt = this.now();
+      return { nextState: next, result: true };
+    });
   }
 
   private toShortcutPublicView(t: StoredShortcutToken, now: number): ShortcutTokenPublicView {
@@ -975,12 +1403,13 @@ export class DashboardAuthStore {
   }
 
   public listState(currentSessionId?: string): DashboardAuthStateSnapshot {
+    if (!this.syncFromDiskForRead()) {
+      throw new Error('认证状态文件不可读或已损坏，拒绝读取');
+    }
     const now = this.now();
-    const next = cloneState(this.state);
-    const pruned = this.pruneExpiredInState(next);
-    if (pruned) {
-      this.tryPersistBestEffort(next);
-      this.state = next;
+    const hasExpired = this.state.sessions.some((s) => Boolean(s.revokedAt) || s.expiresAt <= now);
+    if (hasExpired) {
+      this.tryUpdateMetadataUnderLock((fresh) => this.pruneExpiredInState(fresh));
     }
     const sessions: DeviceSessionPublicView[] = this.state.sessions
       .filter((s) => !s.revokedAt && s.expiresAt > now)
