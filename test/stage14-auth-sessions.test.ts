@@ -231,7 +231,7 @@ async function main() {
   }
 
   // 5. 生产严格模式（传入持久化 authStore）完整验证：
-  //    - 方案 A：旧 dashboard-token.txt 自动降级为 7 天限权过渡令牌（仅 keepalive + health）
+  //    - 首次从旧 dashboard-token.txt 升级：立即作废旧启动令牌（绝不保留 7 天过渡令牌），自动签发全新启动令牌
   //    - 禁止 bootToken 通杀 /api/config /api/overview /api/backup/export /api/system/self-update /api/auth/*
   //    - 专用受限 cxst_ 令牌最小权限隔离 + 单独撤销
   //    - 磁盘 dashboard-auth.json 零明文密钥
@@ -253,6 +253,8 @@ async function main() {
     now: () => fakeNow,
   });
   assert.strictEqual(strictStore.wasLegacyTokenMigrated(), true, '应检测到并迁移旧 dashboard-token.txt');
+  const activeBootToken = strictStore.getInitialBootTokenForMemory();
+  assert.ok(activeBootToken && activeBootToken !== legacyBootToken, '升级后必须生成全新启动令牌并作废旧令牌');
 
   const strictServer = new LocalDashboardServer({
     host: '127.0.0.1',
@@ -266,13 +268,15 @@ async function main() {
   const strictBase = `http://127.0.0.1:${strictStarted.port}`;
 
   try {
-    // 5a. 旧令牌过渡期：允许 keepalive 与 health，严禁访问高危/管理接口
+    // 5a. 升级后旧令牌立即全部 401（含 /api/keepalive、/api/health、/?token= 与全部管理接口）
     const legacyKeepalive = await httpReq(`${strictBase}/api/keepalive?token=${legacyBootToken}&duration=15&scan=0`);
-    assert.strictEqual(legacyKeepalive.statusCode, 200, 'A1 过渡期内旧令牌应允许 /api/keepalive');
+    assert.strictEqual(legacyKeepalive.statusCode, 401, '升级后旧令牌在 /api/keepalive 必须立即返回 401');
     const legacyHealth = await httpReq(`${strictBase}/api/health`, {
       headers: { 'X-Dashboard-Token': legacyBootToken },
     });
-    assert.strictEqual(legacyHealth.statusCode, 200, 'A1 过渡期内旧令牌应允许 /api/health');
+    assert.strictEqual(legacyHealth.statusCode, 401, '升级后旧令牌在 /api/health 必须立即返回 401');
+    const legacyPair = await httpReq(`${strictBase}/?token=${legacyBootToken}`);
+    assert.strictEqual(legacyPair.statusCode, 401, '升级后旧启动链接必须立即返回 401');
 
     for (const deniedPath of ['/api/config', '/api/overview', '/api/backup/export', '/api/system/self-update', '/api/auth/sessions']) {
       const res = await httpReq(`${strictBase}${deniedPath}`, {
@@ -280,7 +284,7 @@ async function main() {
         headers: { 'X-Dashboard-Token': legacyBootToken, 'Content-Type': 'application/json' },
         body: deniedPath === '/api/backup/export' || deniedPath === '/api/system/self-update' ? '{}' : undefined,
       });
-      assert.strictEqual(res.statusCode, 403, `A1 迁移后的旧令牌越权访问 ${deniedPath} 必须返回 403`);
+      assert.strictEqual(res.statusCode, 401, `升级后旧令牌访问 ${deniedPath} 必须返回 401`);
     }
 
     // 5b. 旧静态 HMAC Cookie 必须直接失效 (401)
@@ -293,8 +297,8 @@ async function main() {
     });
     assert.strictEqual(oldCookieRes.statusCode, 401, '旧版全局静态 HMAC Cookie 必须立即作废');
 
-    // 5c. 正常设备配对 Cookie + 专用受限 cxst_ 令牌最小权限隔离
-    const pair1 = await httpReq(`${strictBase}/?token=${legacyBootToken}`, {
+    // 5c. 使用全新启动令牌正常设备配对 Cookie + 专用受限 cxst_ 令牌最小权限隔离
+    const pair1 = await httpReq(`${strictBase}/?token=${activeBootToken}`, {
       headers: { 'User-Agent': 'Mozilla/5.0 (iPhone) Safari/604.1' },
     });
     assert.strictEqual(pair1.statusCode, 302);
@@ -334,14 +338,15 @@ async function main() {
 
     // 5d. 磁盘 dashboard-auth.json 零明文校验
     const rawDiskAuth = fs.readFileSync(authPath, 'utf8');
-    assert.strictEqual(rawDiskAuth.includes(legacyBootToken), false, '磁盘绝不能存明文 bootToken');
+    assert.strictEqual(rawDiskAuth.includes(legacyBootToken), false, '磁盘绝不能存明文旧 bootToken');
+    assert.strictEqual(rawDiskAuth.includes(activeBootToken), false, '磁盘绝不能存明文新 bootToken');
     assert.strictEqual(rawDiskAuth.includes(ses1), false, '磁盘绝不能存明文 sessionSecret');
     assert.strictEqual(rawDiskAuth.includes(createdSc.token), false, '磁盘绝不能存明文快捷指令令牌');
 
-    // 5e. 超过 7 天后过渡令牌自动失效，而独立探活令牌依然有效
+    // 5e. 7 天后独立探活令牌依然有效，旧令牌仍 401
     fakeNow += 7 * 24 * 3600 * 1000 + 1000;
     const legacyExpired = await httpReq(`${strictBase}/api/keepalive?token=${legacyBootToken}&duration=15&scan=0`);
-    assert.strictEqual(legacyExpired.statusCode, 401, '超过 7 天过渡期后旧令牌必须在 /api/keepalive 返回 401');
+    assert.strictEqual(legacyExpired.statusCode, 401, '旧令牌必须持续保持 401');
     const probeToken = fs.readFileSync(probeTokenPath, 'utf8').trim();
     const probeOk = await httpReq(`${strictBase}/api/health`, {
       headers: { 'X-Dashboard-Token': probeToken },
@@ -356,8 +361,8 @@ async function main() {
     });
     assert.strictEqual(rotateRes.statusCode, 200);
     const rotated = JSON.parse(rotateRes.body);
-    assert.notStrictEqual(rotated.bootToken, legacyBootToken);
-    const oldBootTry = await httpReq(`${strictBase}/?token=${legacyBootToken}`);
+    assert.notStrictEqual(rotated.bootToken, activeBootToken);
+    const oldBootTry = await httpReq(`${strictBase}/?token=${activeBootToken}`);
     assert.strictEqual(oldBootTry.statusCode, 401, '更换启动令牌后旧启动链接必须返回 401');
     const newBootTry = await httpReq(`${strictBase}/?token=${rotated.bootToken}`);
     assert.strictEqual(newBootTry.statusCode, 302, '新启动令牌必须可正常换取设备会话');

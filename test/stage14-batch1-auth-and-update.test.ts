@@ -1,0 +1,1006 @@
+import assert from 'assert';
+import crypto from 'crypto';
+import { spawnSync } from 'child_process';
+import fs from 'fs';
+import http from 'http';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import { DashboardAuthStore } from '../src/dashboard/authStore';
+import {
+  DashboardDataProvider,
+  DashboardEditableConfig,
+  DashboardOverview,
+  LocalDashboardServer,
+  SESSION_COOKIE_NAME,
+} from '../src/dashboard/server';
+import { renderDashboardHtml, renderUnauthorizedHtml } from '../src/dashboard/ui';
+import { getUserManualPayload } from '../src/core/userManual';
+import { getRepoRootDir } from '../src/utils/storagePath';
+
+interface SimpleHttpResponse {
+  statusCode: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+function httpReq(
+  urlStr: string,
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {}
+): Promise<SimpleHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method || 'GET',
+        headers: options.headers || {},
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode || 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+function extractSessionCookie(setCookieHeader?: string | string[]): string {
+  const list = Array.isArray(setCookieHeader)
+    ? setCookieHeader
+    : setCookieHeader
+      ? [setCookieHeader]
+      : [];
+  for (const item of list) {
+    const m = new RegExp(`${SESSION_COOKIE_NAME}=([^;]+)`).exec(item);
+    if (m && m[1]) return decodeURIComponent(m[1]);
+  }
+  return '';
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+function createFakeProvider(): DashboardDataProvider {
+  const cfg: DashboardEditableConfig = {
+    presetAddress: [],
+    signDelaySec: 0,
+    antiFirstEnabled: false,
+    antiFirstMinSec: 0,
+    antiFirstMaxSec: 0,
+    multiAccountEnabled: false,
+    multiAccountStaggerMinSec: 0,
+    multiAccountStaggerMaxSec: 0,
+    scheduleEnabled: false,
+    scheduleWindows: [],
+  };
+  return {
+    getOverview(): DashboardOverview {
+      return {
+        version: 'v7.2.2',
+        running: true,
+        startedAt: '2027-01-02T10:00:00.000Z',
+        schedulerMode: 'NORMAL',
+        nextPollAt: Date.now() + 60_000,
+        accounts: [],
+        channels: [],
+        tunnel: { activeProvider: 'none', connected: false },
+        stats: {
+          totalAttempts: 0,
+          successCount: 0,
+          failedCount: 0,
+          attendanceRate: 0,
+          verifiedCount: 0,
+          complianceChecks: 0,
+          activeAlerts: 0,
+        },
+      };
+    },
+    getAttendanceRecords() {
+      return [];
+    },
+    getSentinelAlerts() {
+      return [];
+    },
+    getConfig() {
+      return { ...cfg };
+    },
+    async updateConfig() {
+      return { ok: true, message: 'updated' };
+    },
+    async clearSignedRecord() {
+      return { ok: true, message: 'cleared' };
+    },
+    async runDiagnostics() {
+      return { checkedAt: new Date().toISOString(), overall: 'ok', checks: [] };
+    },
+    async triggerKeepalive(durationMin: number, triggerScan: boolean) {
+      return {
+        ok: true,
+        mode: 'HOT_WINDOW',
+        keepaliveRemainingSec: durationMin * 60,
+        scanTriggered: triggerScan,
+        message: 'ok',
+      };
+    },
+  };
+}
+
+function findBashExecutable(): string | null {
+  const candidates = process.platform === 'win32'
+    ? [
+      'C:\\Program Files\\Git\\bin\\bash.exe',
+      'C:\\Program Files\\Git\\usr\\bin\\bash.exe',
+      'bash',
+    ]
+    : ['bash'];
+  for (const bin of candidates) {
+    const res = spawnSync(bin, ['--version'], { stdio: 'ignore' });
+    if (res.status === 0) return bin;
+  }
+  return null;
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function waitForHealth(url: string, token: string, timeoutMs = 6000): Promise<SimpleHttpResponse | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await httpReq(url, { headers: { 'X-Dashboard-Token': token } });
+      if (res.statusCode === 200) return res;
+    } catch {
+      // 等待服务端口就绪
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return null;
+}
+
+async function main() {
+  console.log('=== Stage14 第一批（TDD）：令牌返工、写盘原子性、全部失效、前端Bug、更新轮询与严锁中止 ===');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-s14-b1-'));
+  try {
+    // 1. 首次从旧 v7.2.0 dashboard-token.txt 迁移：
+    //    - 旧启动令牌立即作废（绝不保留 7 天过渡令牌）
+    //    - 签发新启动令牌写入 dashboard-token.txt (POSIX 0600)
+    //    - 再次重启时不得重复作废/轮换
+    const migDir = path.join(tmpDir, 'mig-legacy-txt');
+    fs.mkdirSync(migDir, { recursive: true });
+    const migAuthPath = path.join(migDir, 'dashboard-auth.json');
+    const migTokenPath = path.join(migDir, 'dashboard-token.txt');
+    const migProbePath = path.join(migDir, 'health-probe-token.txt');
+    const oldTxtToken = `old_txt_${crypto.randomBytes(24).toString('hex')}`;
+    fs.writeFileSync(migTokenPath, `${oldTxtToken}\n`, { mode: 0o600 });
+
+    const s1 = new DashboardAuthStore({
+      filePath: migAuthPath,
+      legacyTokenFilePath: migTokenPath,
+      healthProbeTokenFilePath: migProbePath,
+      persistSessions: true,
+    });
+    const newBoot1 = s1.getInitialBootTokenForMemory();
+    assert.ok(newBoot1 && newBoot1 !== oldTxtToken, '首次迁移必须生成全新启动令牌并作废旧 dashboard-token.txt');
+    assert.strictEqual(s1.verifyBootToken(oldTxtToken), false, '旧启动令牌必须立即失效');
+    assert.strictEqual(s1.verifyShortcutToken(oldTxtToken, 'keepalive').valid, false, '旧令牌绝不能降级为 7 天过渡令牌');
+    const writtenToken1 = fs.readFileSync(migTokenPath, 'utf8').trim();
+    assert.strictEqual(writtenToken1, newBoot1, '新启动令牌必须回写至 dashboard-token.txt');
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(migTokenPath).mode & 0o777;
+      assert.strictEqual(mode, 0o600, `dashboard-token.txt 权限必须为 0600，实际: ${mode.toString(8)}`);
+    }
+    const rawAuth1 = fs.readFileSync(migAuthPath, 'utf8');
+    assert.strictEqual(rawAuth1.includes(oldTxtToken), false, 'auth 文件不得存明文旧令牌');
+    assert.strictEqual(rawAuth1.includes(newBoot1), false, 'auth 文件不得存明文新令牌');
+    const probe1 = fs.readFileSync(migProbePath, 'utf8').trim();
+    assert.strictEqual(s1.verifyShortcutToken(probe1, 'health').valid, true, '内部健康探活令牌应可用');
+
+    // 第 1b 条：再次重启绝不重复轮换！
+    const s1Pair = s1.createSession('iPhone Safari');
+    const s1Sc = s1.createShortcutToken({ name: '新快捷令牌', scopes: ['keepalive'] });
+    const s2 = new DashboardAuthStore({
+      filePath: migAuthPath,
+      legacyTokenFilePath: migTokenPath,
+      healthProbeTokenFilePath: migProbePath,
+      persistSessions: true,
+    });
+    assert.strictEqual(s2.verifyBootToken(newBoot1), true, '已完成迁移后重启不得重复作废/轮换新启动令牌');
+    assert.strictEqual(s2.verifySession(s1Pair.sessionSecret).valid, true, '已完成迁移后重启应保留合法设备会话');
+    assert.strictEqual(s2.verifyShortcutToken(s1Sc.token, 'keepalive').valid, true, '已完成迁移后重启应保留新快捷令牌');
+    console.log('  [PASS] 1a-1b. 首次迁移立即作废旧令牌且只执行一次，后续重启不重复轮换');
+
+    // 1c. 从旧 version:1 dashboard-auth.json 迁移：同时撤销旧会话、过渡令牌与旧用户 cxst_*（保留内部探活）
+    const v1Dir = path.join(tmpDir, 'mig-v1-auth');
+    fs.mkdirSync(v1Dir, { recursive: true });
+    const v1AuthPath = path.join(v1Dir, 'dashboard-auth.json');
+    const v1TokenPath = path.join(v1Dir, 'dashboard-token.txt');
+    const v1ProbePath = path.join(v1Dir, 'health-probe-token.txt');
+    const oldV1Boot = `old_v1_boot_${crypto.randomBytes(16).toString('hex')}`;
+    const oldV1Session = `old_v1_ses_${crypto.randomBytes(16).toString('hex')}`;
+    const oldV1LegacySc = `old_v1_legsc_${crypto.randomBytes(16).toString('hex')}`;
+    const oldV1UserSc = `cxst_old_user_${crypto.randomBytes(16).toString('hex')}`;
+    const oldV1Probe = `cxst_hp_old_${crypto.randomBytes(16).toString('hex')}`;
+    fs.writeFileSync(v1TokenPath, `${oldV1Boot}\n`, { mode: 0o600 });
+    fs.writeFileSync(v1ProbePath, `${oldV1Probe}\n`, { mode: 0o600 });
+    fs.writeFileSync(
+      v1AuthPath,
+      JSON.stringify({
+        version: 1,
+        bootTokenHash: sha256Hex(oldV1Boot),
+        bootTokenRotatedAt: Date.now() - 10_000,
+        sessions: [
+          {
+            id: 'ses_old1',
+            secretHash: sha256Hex(oldV1Session),
+            deviceLabel: '旧手机',
+            createdAt: Date.now() - 10_000,
+            lastSeenAt: Date.now() - 1000,
+            expiresAt: Date.now() + 86400_000,
+          },
+        ],
+        shortcutTokens: [
+          {
+            id: 'stk_leg',
+            name: '旧令牌 7 天过渡',
+            tokenHash: sha256Hex(oldV1LegacySc),
+            prefixMasked: 'old***leg',
+            scopes: ['keepalive', 'health'],
+            createdAt: Date.now() - 10_000,
+            expiresAt: Date.now() + 86400_000,
+            legacyMigrated: true,
+          },
+          {
+            id: 'stk_usr',
+            name: '旧用户快捷令牌',
+            tokenHash: sha256Hex(oldV1UserSc),
+            prefixMasked: 'cxst_old***',
+            scopes: ['keepalive', 'health'],
+            createdAt: Date.now() - 10_000,
+            expiresAt: null,
+          },
+          {
+            id: 'stk_hp',
+            name: '本机健康探活',
+            tokenHash: sha256Hex(oldV1Probe),
+            prefixMasked: 'cxst_hp***',
+            scopes: ['health'],
+            createdAt: Date.now() - 10_000,
+            expiresAt: null,
+            internalHealthProbe: true,
+          },
+        ],
+      }, null, 2),
+      { mode: 0o600 }
+    );
+
+    const migratedV1 = new DashboardAuthStore({
+      filePath: v1AuthPath,
+      legacyTokenFilePath: v1TokenPath,
+      healthProbeTokenFilePath: v1ProbePath,
+      persistSessions: true,
+    });
+    assert.strictEqual(migratedV1.verifyBootToken(oldV1Boot), false, 'v1 旧启动令牌必须立即作废');
+    assert.strictEqual(migratedV1.verifySession(oldV1Session).valid, false, 'v1 旧设备会话必须同时撤销');
+    assert.strictEqual(migratedV1.verifyShortcutToken(oldV1LegacySc, 'keepalive').valid, false, 'v1 旧 7 天过渡令牌必须立即撤销');
+    assert.strictEqual(migratedV1.verifyShortcutToken(oldV1UserSc, 'keepalive').valid, false, 'v1 旧用户 cxst_* 快捷指令令牌必须同时撤销');
+    assert.strictEqual(
+      migratedV1.verifyShortcutToken(fs.readFileSync(v1ProbePath, 'utf8').trim(), 'health').valid,
+      true,
+      '迁移后内部只读健康探活令牌必须仍可用'
+    );
+    console.log('  [PASS] 1c. 旧 v1 dashboard-auth.json 升级时同时作废旧启动令牌、旧会话、过渡令牌与旧用户 cxst_*');
+
+    // 1d. 外部环境变量 / instabox.env 里仍填已作废旧令牌时，不得崩溃退出：
+    //     改为忽略旧环境令牌、输出醒目大白话告警（零明文），旧令牌仍严格 401，继续使用有效/新生成令牌启动
+    const oldEnvWarnStore = new DashboardAuthStore({
+      filePath: v1AuthPath,
+      legacyTokenFilePath: v1TokenPath,
+      healthProbeTokenFilePath: v1ProbePath,
+      envBootToken: oldV1Boot,
+      persistSessions: true,
+    });
+    const oldEnvWarn = String((oldEnvWarnStore as any).getIgnoredRevokedEnvTokenWarning?.() || '');
+    assert.ok(oldEnvWarn, '收到已作废旧环境变量令牌时必须提供告警信息且不得崩溃退出');
+    assert.strictEqual(oldEnvWarn.includes(oldV1Boot), false, '告警信息严禁包含明文旧令牌');
+    assert.ok(
+      oldEnvWarn.includes('instabox.env') &&
+      oldEnvWarn.includes('DASHBOARD_ACCESS_TOKEN') &&
+      oldEnvWarn.includes('instabox-start.sh urls') &&
+      oldEnvWarn.includes('dashboard-token.txt') &&
+      oldEnvWarn.includes('0600'),
+      `告警信息必须给出普通用户可照做的修复指引，实际: ${oldEnvWarn}`
+    );
+    assert.strictEqual(oldEnvWarnStore.verifyBootToken(oldV1Boot), false, '被忽略的旧环境变量令牌必须仍无法通过启动鉴权');
+    assert.strictEqual(oldEnvWarnStore.verifyShortcutToken(oldV1Boot, 'keepalive').valid, false, '被忽略的旧环境变量令牌必须仍无法通过快捷指令鉴权');
+    const currentV1Token = fs.readFileSync(v1TokenPath, 'utf8').trim();
+    assert.strictEqual(oldEnvWarnStore.verifyBootToken(currentV1Token), true, '忽略旧环境变量令牌后应继续保留并信任现有有效启动令牌');
+
+    // 1d-2. 首次迁移时旧脚本把旧 dashboard-token.txt 导出为 DASHBOARD_ACCESS_TOKEN：不得崩溃，应自动生成新令牌并给出告警
+    const firstMigEnvDir = path.join(tmpDir, 'mig-old-env-first');
+    fs.mkdirSync(firstMigEnvDir, { recursive: true });
+    const firstMigAuthPath = path.join(firstMigEnvDir, 'dashboard-auth.json');
+    const firstMigTokPath = path.join(firstMigEnvDir, 'dashboard-token.txt');
+    const firstMigProbePath = path.join(firstMigEnvDir, 'health-probe-token.txt');
+    const oldFirstEnvTok = `old_first_env_${crypto.randomBytes(20).toString('hex')}`;
+    fs.writeFileSync(firstMigTokPath, `${oldFirstEnvTok}\n`, { mode: 0o600 });
+    const firstMigStore = new DashboardAuthStore({
+      filePath: firstMigAuthPath,
+      legacyTokenFilePath: firstMigTokPath,
+      healthProbeTokenFilePath: firstMigProbePath,
+      envBootToken: oldFirstEnvTok,
+      persistSessions: true,
+    });
+    const firstMigWarn = String((firstMigStore as any).getIgnoredRevokedEnvTokenWarning?.() || '');
+    assert.ok(firstMigWarn, '首次迁移收到旧 env 令牌时必须记录告警并继续启动');
+    assert.strictEqual(firstMigWarn.includes(oldFirstEnvTok), false, '首次迁移告警不得包含明文旧令牌');
+    const firstMigNewTok = firstMigStore.getInitialBootTokenForMemory();
+    assert.ok(firstMigNewTok && firstMigNewTok !== oldFirstEnvTok, '首次迁移必须自动生成全新启动令牌');
+    assert.strictEqual(firstMigStore.verifyBootToken(oldFirstEnvTok), false, '旧令牌必须立即失效');
+    assert.strictEqual(fs.readFileSync(firstMigTokPath, 'utf8').trim(), firstMigNewTok, '新启动令牌必须落盘到 dashboard-token.txt');
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(firstMigTokPath).mode & 0o777;
+      assert.strictEqual(mode, 0o600, `新令牌文件权限必须为 0600，实际: ${mode.toString(8)}`);
+    }
+
+    // 1e. 新令牌文件写入失败必须明确报错（把 tokenPath 设成一个已存在的目录）
+    const failTokDir = path.join(tmpDir, 'fail-tok-write');
+    fs.mkdirSync(path.join(failTokDir, 'dashboard-token.txt'), { recursive: true });
+    let writeFailErr = '';
+    try {
+      new DashboardAuthStore({
+        filePath: path.join(failTokDir, 'dashboard-auth.json'),
+        legacyTokenFilePath: path.join(failTokDir, 'dashboard-token.txt'),
+        persistSessions: true,
+      });
+    } catch (err: any) {
+      writeFailErr = String(err?.message || err);
+    }
+    assert.ok(writeFailErr, '新令牌文件写入失败时必须明确抛错，严禁静默吞错');
+    console.log('  [PASS] 1d-1e. 旧环境变量令牌改为告警忽略（零明文、零崩溃、仍 401），新令牌写盘失败明确报错');
+
+    // 2. 修改环境变量 DASHBOARD_ACCESS_TOKEN 后，旧启动令牌立即失效、新值立即生效
+    const envDir = path.join(tmpDir, 'env-rotate');
+    fs.mkdirSync(envDir, { recursive: true });
+    const envAuthPath = path.join(envDir, 'dashboard-auth.json');
+    const envTokenPath = path.join(envDir, 'dashboard-token.txt');
+    const envTok1 = `env_token_one_${crypto.randomBytes(16).toString('hex')}`;
+    const envTok2 = `env_token_two_${crypto.randomBytes(16).toString('hex')}`;
+    const envStore1 = new DashboardAuthStore({
+      filePath: envAuthPath,
+      legacyTokenFilePath: envTokenPath,
+      envBootToken: envTok1,
+      persistSessions: true,
+    });
+    assert.strictEqual(envStore1.verifyBootToken(envTok1), true);
+
+    const envStore2 = new DashboardAuthStore({
+      filePath: envAuthPath,
+      legacyTokenFilePath: envTokenPath,
+      envBootToken: envTok2,
+      persistSessions: true,
+    });
+    assert.strictEqual(envStore2.verifyBootToken(envTok1), false, '修改 DASHBOARD_ACCESS_TOKEN 后旧启动令牌必须立即失效');
+    assert.strictEqual(envStore2.verifyBootToken(envTok2), true, '修改 DASHBOARD_ACCESS_TOKEN 后新环境变量令牌必须立即生效');
+    assert.strictEqual(fs.readFileSync(envTokenPath, 'utf8').trim(), envTok2, 'dashboard-token.txt 应同步为新环境变量令牌');
+    console.log('  [PASS] 2. 修改 DASHBOARD_ACCESS_TOKEN 后旧值立即失效、新值立即生效');
+
+    // 3. 撤销/轮换/创建令牌写盘失败时，内存状态不得漂移，HTTP 接口必须返回 500 失败（绝不 200）
+    const failDir = path.join(tmpDir, 'persist-fail');
+    fs.mkdirSync(failDir, { recursive: true });
+    const failAuthPath = path.join(failDir, 'dashboard-auth.json');
+    const failTokPath = path.join(failDir, 'dashboard-token.txt');
+    const failProbePath = path.join(failDir, 'health-probe-token.txt');
+    const failStore = new DashboardAuthStore({
+      filePath: failAuthPath,
+      legacyTokenFilePath: failTokPath,
+      healthProbeTokenFilePath: failProbePath,
+      persistSessions: true,
+    });
+    const failBoot = failStore.getInitialBootTokenForMemory();
+    const failServer = new LocalDashboardServer({
+      host: '127.0.0.1',
+      port: 0,
+      provider: createFakeProvider(),
+      cloudMode: true,
+      authStore: failStore,
+      allowLegacyBootTokenApi: false,
+    });
+    const failStarted = await failServer.start();
+    const failBase = `http://127.0.0.1:${failStarted.port}`;
+
+    try {
+      const login1 = await httpReq(`${failBase}/?token=${failBoot}`);
+      assert.strictEqual(login1.statusCode, 302);
+      const sesA = extractSessionCookie(login1.headers['set-cookie']);
+      const login2 = await httpReq(`${failBase}/?token=${failBoot}`);
+      const sesB = extractSessionCookie(login2.headers['set-cookie']);
+      const scCreated = await httpReq(`${failBase}/api/auth/shortcut-tokens`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '保持有效令牌', scopes: ['keepalive', 'health'] }),
+      });
+      assert.strictEqual(scCreated.statusCode, 200);
+      const scObj = JSON.parse(scCreated.body);
+
+      const listBefore = JSON.parse(
+        (await httpReq(`${failBase}/api/auth/sessions`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}` } })).body
+      );
+      const otherSes = listBefore.sessions.find((x: any) => !x.isCurrent);
+      assert.ok(otherSes);
+
+      // 制造写盘失败：把 dashboard-auth.json 替换成目录（在 Windows/Linux 上 atomicWriteFileSync rename/copyFile 必败）
+      fs.unlinkSync(failAuthPath);
+      fs.mkdirSync(failAuthPath);
+
+      const revSesFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: otherSes.id }),
+      });
+      assert.strictEqual(revSesFail.statusCode, 500, '撤销会话写盘失败必须返回 500，绝不假装 200');
+      assert.strictEqual(failStore.verifySession(sesB).valid, true, '撤销会话写盘失败时内存状态不得漂移（sesB 必须仍有效）');
+
+      const revScFail = await httpReq(`${failBase}/api/auth/shortcut-tokens/revoke`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: scObj.id }),
+      });
+      assert.strictEqual(revScFail.statusCode, 500, '撤销快捷令牌写盘失败必须返回 500');
+      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '撤销快捷令牌写盘失败时内存不得漂移');
+
+      const rotFail = await httpReq(`${failBase}/api/auth/boot-token/rotate`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revokeAllSessions: true }),
+      });
+      assert.strictEqual(rotFail.statusCode, 500, '轮换启动令牌写盘失败必须返回 500');
+      assert.strictEqual(failStore.verifyBootToken(failBoot), true, '轮换失败时旧启动令牌不得在内存中失效');
+      assert.strictEqual(failStore.verifySession(sesA).valid, true, '轮换失败时当前会话不得被内存清空');
+      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '轮换失败时快捷令牌不得被内存清空');
+
+      const revAllAuthFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true, keepCurrent: false }),
+      });
+      assert.strictEqual(revAllAuthFail.statusCode, 500, '全部失效（auth 文件写盘失败）必须返回 500');
+      assert.strictEqual(revAllAuthFail.headers['set-cookie'], undefined, '全部失效失败时不得下发清除 Cookie 头');
+      assert.strictEqual(failStore.verifyBootToken(failBoot), true, '全部失效失败时旧启动令牌不得失效');
+      assert.strictEqual(failStore.verifySession(sesA).valid, true, '全部失效失败时当前会话不得被内存清空');
+      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, '全部失效失败时快捷令牌不得被内存清空');
+
+      // 恢复 auth 文件，制造 dashboard-token.txt 写盘失败（验证回滚 auth 文件与内存零漂移）
+      fs.rmdirSync(failAuthPath);
+      failStore.rotateBootToken({ revokeAllSessions: false, newToken: failBoot });
+      const origAuthBeforeTokFail = fs.readFileSync(failAuthPath);
+      fs.unlinkSync(failTokPath);
+      fs.mkdirSync(failTokPath);
+
+      const revAllTokFail = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true, keepCurrent: false }),
+      });
+      assert.strictEqual(revAllTokFail.statusCode, 500, '全部失效（token 文件写盘失败）必须返回 500');
+      assert.strictEqual(revAllTokFail.headers['set-cookie'], undefined, 'token 文件写盘失败时不得下发清除 Cookie 头');
+      assert.strictEqual(
+        fs.readFileSync(failAuthPath).equals(origAuthBeforeTokFail),
+        true,
+        'token 文件写盘失败时必须完整回滚 dashboard-auth.json'
+      );
+      assert.strictEqual(failStore.verifyBootToken(failBoot), true, 'token 文件写盘失败时旧启动令牌必须仍有效');
+      assert.strictEqual(failStore.verifySession(sesA).valid, true, 'token 文件写盘失败时旧会话必须仍有效');
+      assert.strictEqual(failStore.verifyShortcutToken(scObj.token, 'keepalive').valid, true, 'token 文件写盘失败时旧快捷令牌必须仍有效');
+
+      // 恢复 token 文件以便测 #4
+      fs.rmdirSync(failTokPath);
+      failStore.rotateBootToken({ revokeAllSessions: false, newToken: failBoot });
+      console.log('  [PASS] 3. 撤销/轮换/全部失效写盘失败（auth 或 token 文件）时完整回滚、内存零漂移且严格返回 500');
+
+      // 4. “全部失效”一次完成：更换启动令牌 + 撤销全部会话 + 撤销全部用户 cxst_*（仅保留内部只读健康探活令牌）
+      const revokeAllRes = await httpReq(`${failBase}/api/auth/sessions/revoke`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true, keepCurrent: false }),
+      });
+      assert.strictEqual(revokeAllRes.statusCode, 200);
+      const revokeAllJson = JSON.parse(revokeAllRes.body);
+      assert.strictEqual(revokeAllJson.ok, true);
+      assert.ok(revokeAllJson.bootToken && revokeAllJson.bootToken !== failBoot, '全部失效必须同时更换启动令牌');
+      assert.ok(
+        typeof revokeAllJson.launchUrl === 'string' && revokeAllJson.launchUrl.includes(`?token=${revokeAllJson.bootToken}`),
+        '全部失效必须返回含新启动令牌的一次性配对链接 launchUrl'
+      );
+      assert.strictEqual(
+        (await httpReq(`${failBase}/?token=${failBoot}`)).statusCode,
+        401,
+        '全部失效后旧启动令牌 HTTP 访问必须返回 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesA}` } })).statusCode,
+        401,
+        '全部失效后旧会话 sesA HTTP 访问必须返回 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${sesB}` } })).statusCode,
+        401,
+        '全部失效后旧会话 sesB HTTP 访问必须返回 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/keepalive?token=${scObj.token}&duration=15&scan=0`)).statusCode,
+        401,
+        '全部失效后旧用户 cxst_* HTTP 访问必须返回 401'
+      );
+      const probeAfterAll = fs.readFileSync(failProbePath, 'utf8').trim();
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/health`, { headers: { 'X-Dashboard-Token': probeAfterAll } })).statusCode,
+        200,
+        '全部失效后内部只读健康探活令牌访问 /api/health 必须仍返回 200'
+      );
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/keepalive?token=${probeAfterAll}&duration=15&scan=0`)).statusCode,
+        403,
+        '内部健康探活令牌不得拥有 keepalive 越权'
+      );
+      const newLaunchParsed = new URL(revokeAllJson.launchUrl);
+      const newLoginRes = await httpReq(`${failBase}${newLaunchParsed.pathname}${newLaunchParsed.search}`);
+      assert.strictEqual(newLoginRes.statusCode, 302, '全部失效返回的新配对链接必须可正常登录换取会话');
+      const newSesCookie = extractSessionCookie(newLoginRes.headers['set-cookie']);
+      assert.ok(newSesCookie, '新配对链接必须签发新会话 Cookie');
+      assert.strictEqual(
+        (await httpReq(`${failBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${newSesCookie}` } })).statusCode,
+        200,
+        '使用新配对链接登录后访问 /api/overview 必须返回 200'
+      );
+      console.log('  [PASS] 4. 全部失效一次完成（换启动令牌+清全部会话+清用户 cxst_*），旧凭证全 401、新链接可登录');
+    } finally {
+      await failServer.stop();
+    }
+
+    // 4b. 前端 ui.ts 会话面板 Bug 修复 + 登录页/说明书大白话引导 + 更新轮询严谨契约（item 1, 4, 5）
+    const dashHtml = renderDashboardHtml({ nonce: 'b1nonce', title: '测试看板', version: 'v7.2.2' });
+    assert.strictEqual(/\bclearChildren\s*\(/.test(dashHtml), false, 'ui.ts 严禁调用未定义的 clearChildren');
+    assert.strictEqual(/\bmakeEmptyRow\s*\(/.test(dashHtml), false, 'ui.ts 严禁调用未定义的 makeEmptyRow');
+    assert.strictEqual(/\bformatDateTimeShort\s*\(/.test(dashHtml), false, 'ui.ts 严禁调用未定义的 formatDateTimeShort');
+    assert.ok(dashHtml.includes('renderAuthSessions(res.data)'), 'refreshAuthSessions 必须传递 res.data');
+    assert.ok(dashHtml.includes('btn-auth-revoke-all'), '会话卡片应提供「全部失效」操作按钮');
+    assert.ok(dashHtml.includes('id="btn-auth-confirm-go-login"'), '全部失效后必须提供用户确认已保存后再跳转登录的按钮');
+    assert.ok(dashHtml.includes('requireConfirmRedirect'), 'showAuthOneTimeSecret 应支持 requireConfirmRedirect 模式');
+    assert.strictEqual(/\sstyle="/i.test(dashHtml), false, '严禁引入行内 style 属性');
+    assert.strictEqual(/\sonclick=/i.test(dashHtml), false, '严禁引入内联 onclick 事件');
+    const revokeAllIdx = dashHtml.indexOf('$("btn-auth-revoke-all").addEventListener');
+    assert.ok(revokeAllIdx >= 0, '必须找到 btn-auth-revoke-all 事件绑定');
+    const revokeAllBlock = dashHtml.slice(revokeAllIdx, revokeAllIdx + 1800);
+    const nextBtnIdx = revokeAllBlock.indexOf('$("btn-auth-rotate-boot")');
+    const revokeAllHandler = nextBtnIdx > 0 ? revokeAllBlock.slice(0, nextBtnIdx) : revokeAllBlock;
+    assert.strictEqual(
+      revokeAllHandler.includes('handleSessionExpired('),
+      false,
+      '全部失效成功后严禁调用 handleSessionExpired 在 700ms 后自动跳走'
+    );
+    assert.ok(
+      revokeAllHandler.includes('requireConfirmRedirect: true') && revokeAllHandler.includes('showAuthOneTimeSecret('),
+      '全部失效成功后必须展示一次性新配对链接并等待用户确认保存后再跳登录页'
+    );
+    assert.ok(
+      dashHtml.includes('更新结果尚未确认') || dashHtml.includes('更新结果未确认'),
+      '更新轮询遇 401 必须明确提示登录失效且更新结果未确认，不得判定成功'
+    );
+    assert.strictEqual(
+      dashHtml.includes('云端已完成更新，正在前往重新验证令牌'),
+      false,
+      '严禁在更新轮询收到 401 时宣称云端已完成更新'
+    );
+    assert.ok(dashHtml.includes('expectedCommit'), 'pollUntilRestarted 必须校验预期 remoteCommit / 版本');
+    assert.ok(dashHtml.includes('=== "failed"'), 'pollUntilRestarted 遇到更新 failed 状态必须立刻停止轮询并提示失败原因');
+
+    const unauthHtml = renderUnauthorizedHtml({ nonce: 'b1unauth' });
+    assert.ok(
+      unauthHtml.includes('instabox-start.sh urls') && unauthHtml.includes('dashboard-token.txt'),
+      '登录页必须用大白话说明云端和本机安全取得新令牌的方法'
+    );
+    const manual = getUserManualPayload('v7.2.2');
+    const manualText = JSON.stringify(manual);
+    assert.ok(manualText.includes('instabox-start.sh urls'), '说明书必须包含安全获取新令牌的大白话说明');
+    console.log('  [PASS] 4b-5. 前端未定义函数清零、res.data 修复、大白话登录指引及更新轮询严谨契约通过');
+
+    // 6. instabox-start.sh 严格冻结锁：缺 pnpm 仅有 npm、缺 pnpm-lock.yaml、--frozen-lockfile 失败均中止，
+    //    且 instabox.env 里填旧令牌时拒绝启动，rotate-token --revoke-sessions 同步清空用户 cxst_*
+    const rootDir = getRepoRootDir();
+    const scriptPath = path.join(rootDir, 'scripts', 'instabox-start.sh');
+    const scriptText = fs.readFileSync(scriptPath, 'utf8');
+    assert.strictEqual(scriptText.includes('\r'), false, 'scripts/instabox-start.sh 必须保持纯 LF 换行');
+    const bashBin = findBashExecutable();
+    assert.ok(bashBin, '需要 bash 实测 instabox-start.sh');
+
+    const shRoot = path.join(tmpDir, 'sh-tests');
+    const fakeRepo = path.join(shRoot, 'repo');
+    const fakeScripts = path.join(fakeRepo, 'scripts');
+    const fakeData = path.join(shRoot, 'data');
+    const binNpmOnly = path.join(shRoot, 'bin-npm-only');
+    const callLog = path.join(shRoot, 'calls.log');
+    fs.mkdirSync(fakeScripts, { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, 'node_modules', 'esbuild'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, 'dist'), { recursive: true });
+    fs.mkdirSync(fakeData, { recursive: true });
+    fs.mkdirSync(binNpmOnly, { recursive: true });
+    fs.copyFileSync(scriptPath, path.join(fakeScripts, 'instabox-start.sh'));
+    fs.writeFileSync(path.join(fakeRepo, 'package.json'), '{"name":"t","version":"1.0.0"}\n');
+    fs.writeFileSync(path.join(fakeRepo, 'pnpm-lock.yaml'), 'lockfileVersion: 6.0\n');
+    fs.writeFileSync(
+      path.join(fakeScripts, 'bundle.js'),
+      `require('fs').appendFileSync(${JSON.stringify(callLog)}, 'bundle.js\\n');\n`
+    );
+
+    const toPosix = (p: string) => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+    const realNode = toPosix(process.execPath);
+    fs.writeFileSync(
+      path.join(binNpmOnly, 'git'),
+      `#!/usr/bin/env bash\necho "git $*" >> "${toPosix(callLog)}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(binNpmOnly, 'npm'),
+      `#!/usr/bin/env bash\necho "npm $*" >> "${toPosix(callLog)}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(binNpmOnly, 'node'),
+      `#!/usr/bin/env bash\nif [[ "$1" == *"dist/main.cjs" ]]; then echo "node dist/main.cjs" >> "${toPosix(callLog)}"; exit 0; fi\nexec "${realNode}" "$@"\n`,
+      { mode: 0o755 }
+    );
+
+    // 6a. 缺少 pnpm 只有 npm 且依赖变化（无印记）-> 必须非 0 中止，不写印记、不打包、不重启
+    fs.writeFileSync(callLog, '');
+    const npmOnlyRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binNpmOnly)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(fakeData)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" update`],
+      { encoding: 'utf8' }
+    );
+    const npmOnlyCalls = fs.readFileSync(callLog, 'utf8');
+    assert.notStrictEqual(npmOnlyRes.status, 0, '依赖变更且缺少 pnpm 只有 npm 时必须中止更新');
+    assert.strictEqual(npmOnlyCalls.includes('bundle.js'), false, '中止后严禁打包');
+    assert.strictEqual(npmOnlyCalls.includes('dist/main.cjs'), false, '中止后严禁重启');
+    assert.strictEqual(fs.existsSync(path.join(fakeData, '.deps-lock.sha256')), false, '中止后严禁写入锁印记');
+
+    // 6b. 缺少 pnpm-lock.yaml 且依赖需要安装 -> 必须非 0 中止，不打包、不重启
+    fs.unlinkSync(path.join(fakeRepo, 'pnpm-lock.yaml'));
+    const binWithPnpm = path.join(shRoot, 'bin-with-pnpm');
+    fs.mkdirSync(binWithPnpm, { recursive: true });
+    fs.copyFileSync(path.join(binNpmOnly, 'git'), path.join(binWithPnpm, 'git'));
+    fs.copyFileSync(path.join(binNpmOnly, 'node'), path.join(binWithPnpm, 'node'));
+    fs.writeFileSync(
+      path.join(binWithPnpm, 'pnpm'),
+      `#!/usr/bin/env bash\necho "pnpm $*" >> "${toPosix(callLog)}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(callLog, '');
+    const noLockRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(fakeData)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" update`],
+      { encoding: 'utf8' }
+    );
+    const noLockCalls = fs.readFileSync(callLog, 'utf8');
+    assert.notStrictEqual(noLockRes.status, 0, '缺少 pnpm-lock.yaml 时必须中止更新');
+    assert.strictEqual(noLockCalls.includes('bundle.js'), false, '缺锁文件中止后严禁打包');
+    assert.strictEqual(noLockCalls.includes('dist/main.cjs'), false, '缺锁文件中止后严禁重启');
+
+    // 6c. rotate-token --revoke-sessions 同时撤销用户快捷指令令牌并保留内部健康探活令牌
+    const rotAuthPath = path.join(fakeData, 'dashboard-auth.json');
+    fs.writeFileSync(
+      rotAuthPath,
+      JSON.stringify({
+        version: 2,
+        bootTokenHash: sha256Hex('old_boot'),
+        bootTokenRotatedAt: Date.now(),
+        legacyMigrationCompletedAt: Date.now(),
+        sessions: [{ id: 's1', secretHash: sha256Hex('sec1'), deviceLabel: 'iPhone', createdAt: 1, lastSeenAt: 1, expiresAt: Date.now() + 999999 }],
+        shortcutTokens: [
+          { id: 'u1', name: '用户', tokenHash: sha256Hex('cxst_user'), prefixMasked: 'cxst***', scopes: ['keepalive'], createdAt: 1, expiresAt: null },
+          { id: 'hp1', name: '探活', tokenHash: sha256Hex('cxst_hp'), prefixMasked: 'cxst_hp***', scopes: ['health'], createdAt: 1, expiresAt: null, internalHealthProbe: true },
+        ],
+      }),
+      { mode: 0o600 }
+    );
+    const rotRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(fakeData)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" rotate-token --revoke-sessions`],
+      { encoding: 'utf8' }
+    );
+    assert.strictEqual(rotRes.status, 0, `rotate-token --revoke-sessions 应成功: ${rotRes.stderr}`);
+    const afterRot = JSON.parse(fs.readFileSync(rotAuthPath, 'utf8'));
+    assert.strictEqual(afterRot.sessions.length, 0, 'sessions 必须清空');
+    assert.strictEqual(
+      afterRot.shortcutTokens.filter((t: any) => !t.internalHealthProbe).length,
+      0,
+      'rotate-token --revoke-sessions 必须同时撤销全部用户快捷指令令牌'
+    );
+    assert.strictEqual(
+      afterRot.shortcutTokens.filter((t: any) => t.internalHealthProbe).length,
+      1,
+      'rotate-token --revoke-sessions 必须保留内部只读健康探活令牌'
+    );
+
+    // 6d. cmd_rotate_token 原子性：任一步写失败完整回滚且返回非 0，不留分裂状态
+    const atomDir = path.join(shRoot, 'atomic-rotate');
+    const atomAuthPath = path.join(atomDir, 'dashboard-auth.json');
+    const atomTokPath = path.join(atomDir, 'dashboard-token.txt');
+    fs.mkdirSync(atomDir, { recursive: true });
+    const atomOrigAuth = JSON.stringify({
+      version: 2,
+      bootTokenHash: sha256Hex('atom_orig_boot'),
+      bootTokenRotatedAt: 1000,
+      legacyMigrationCompletedAt: 1000,
+      sessions: [{ id: 'keep_s1', secretHash: sha256Hex('keep_sec1'), deviceLabel: 'iPhone', createdAt: 1, lastSeenAt: 1, expiresAt: Date.now() + 999999 }],
+      shortcutTokens: [],
+    }, null, 2) + '\n';
+    fs.writeFileSync(atomAuthPath, atomOrigAuth, { mode: 0o600 });
+    fs.mkdirSync(atomTokPath);
+    const atomFailTokRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(atomDir)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" rotate-token --revoke-sessions`],
+      { encoding: 'utf8' }
+    );
+    assert.notStrictEqual(atomFailTokRes.status, 0, 'token 文件写失败时 rotate-token 必须返回非 0');
+    assert.strictEqual(
+      fs.readFileSync(atomAuthPath, 'utf8'),
+      atomOrigAuth,
+      'token 文件写失败时 dashboard-auth.json 必须完整回滚，严禁留分裂状态'
+    );
+
+    const atomDir2 = path.join(shRoot, 'atomic-rotate-2');
+    const atomAuthPath2 = path.join(atomDir2, 'dashboard-auth.json');
+    const atomTokPath2 = path.join(atomDir2, 'dashboard-token.txt');
+    fs.mkdirSync(atomDir2, { recursive: true });
+    const atomOrigTok = `atom_orig_tok_${crypto.randomBytes(16).toString('hex')}\n`;
+    fs.writeFileSync(atomTokPath2, atomOrigTok, { mode: 0o600 });
+    fs.mkdirSync(atomAuthPath2);
+    const atomFailAuthRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(atomDir2)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" rotate-token`],
+      { encoding: 'utf8' }
+    );
+    assert.notStrictEqual(atomFailAuthRes.status, 0, 'auth 文件写失败时 rotate-token 必须返回非 0');
+    assert.strictEqual(
+      fs.readFileSync(atomTokPath2, 'utf8'),
+      atomOrigTok,
+      'auth 文件写失败时 dashboard-token.txt 必须保持原样未被篡改'
+    );
+
+    // 6e. print_urls / cmd_urls 核对 bootTokenHash：绝不打印已作废的 instabox.env 旧令牌，均不匹配时非 0 退出
+    const urlsDir = path.join(shRoot, 'urls-verify');
+    fs.mkdirSync(urlsDir, { recursive: true });
+    const urlsValidTok = `valid_tok_${crypto.randomBytes(16).toString('hex')}`;
+    const urlsStaleEnvTok = `stale_env_tok_${crypto.randomBytes(16).toString('hex')}`;
+    const urlsWrongTok = `wrong_file_tok_${crypto.randomBytes(16).toString('hex')}`;
+    fs.writeFileSync(
+      path.join(urlsDir, 'dashboard-auth.json'),
+      JSON.stringify({
+        version: 2,
+        bootTokenHash: sha256Hex(urlsValidTok),
+        bootTokenRotatedAt: Date.now(),
+        legacyMigrationCompletedAt: Date.now(),
+        revokedLegacyBootTokenHashes: [sha256Hex(urlsStaleEnvTok)],
+        sessions: [],
+        shortcutTokens: [],
+      }),
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(path.join(urlsDir, 'dashboard-token.txt'), `${urlsValidTok}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(urlsDir, 'instabox.env'), `DASHBOARD_ACCESS_TOKEN=${urlsStaleEnvTok}\n`, { mode: 0o600 });
+    const urlsOkRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(urlsDir)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" urls`],
+      { encoding: 'utf8' }
+    );
+    assert.strictEqual(urlsOkRes.status, 0, `urls 应优先返回匹配哈希的令牌: ${urlsOkRes.stderr}`);
+    assert.ok(urlsOkRes.stdout.includes(`/?token=${urlsValidTok}`), 'urls 输出必须包含与 bootTokenHash 匹配的有效令牌');
+    const urlsCombined = `${urlsOkRes.stdout}\n${urlsOkRes.stderr}`;
+    assert.strictEqual(urlsCombined.includes(urlsStaleEnvTok), false, 'urls 严禁打印已作废的 instabox.env 旧令牌');
+    assert.ok(
+      urlsCombined.includes('instabox.env') && urlsCombined.includes('DASHBOARD_ACCESS_TOKEN'),
+      '检测到 env 残留旧令牌时 urls 必须给出清理提示'
+    );
+
+    fs.writeFileSync(path.join(urlsDir, 'dashboard-token.txt'), `${urlsWrongTok}\n`, { mode: 0o600 });
+    const urlsMismatchRes = spawnSync(
+      bashBin,
+      ['-c', `PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(urlsDir)}" bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" urls`],
+      { encoding: 'utf8' }
+    );
+    assert.notStrictEqual(urlsMismatchRes.status, 0, 'env 与 token 文件均不匹配 bootTokenHash 时 urls 必须非 0 退出');
+    const mismatchCombined = `${urlsMismatchRes.stdout}\n${urlsMismatchRes.stderr}`;
+    assert.strictEqual(mismatchCombined.includes(urlsWrongTok), false, 'urls 不得打印不匹配的 token 文件内容');
+    assert.strictEqual(mismatchCombined.includes(urlsStaleEnvTok), false, 'urls 不得打印已作废的 env 令牌');
+    assert.ok(mismatchCombined.includes('rotate-token'), 'urls 失败时应指引用户执行 rotate-token');
+    console.log('  [PASS] 6. 严锁中止 + rotate-token 原子回滚 + urls 哈希核对与旧 env 告警通过');
+
+    // 7. 端到端真实升级回归：用 commit 753835a 的旧 scripts/instabox-start.sh 执行 update 升级到当前代码
+    const bundlePath = path.join(rootDir, 'dist', 'main.cjs');
+    const qrAssetPath = path.join(rootDir, 'dist', 'assets', 'qr-decoder.min.js');
+    assert.ok(fs.existsSync(bundlePath), `缺少 ${bundlePath}，请先运行 pnpm bundle`);
+    const oldScriptRes = spawnSync('git', ['show', '753835a:scripts/instabox-start.sh'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+    });
+    assert.strictEqual(oldScriptRes.status, 0, `无法读取 commit 753835a 的旧脚本: ${oldScriptRes.stderr}`);
+
+    const e2ePort = await getFreePort();
+    const e2eRoot = path.join(tmpDir, 'e2e-753835a-upgrade');
+    const e2eRepo = path.join(e2eRoot, 'repo');
+    const e2eScripts = path.join(e2eRepo, 'scripts');
+    const e2eData = path.join(e2eRoot, 'data');
+    const e2eBin = path.join(e2eRoot, 'bin');
+    fs.mkdirSync(e2eScripts, { recursive: true });
+    fs.mkdirSync(path.join(e2eRepo, 'dist', 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(e2eRepo, 'node_modules', 'esbuild'), { recursive: true });
+    fs.mkdirSync(e2eData, { recursive: true });
+    fs.mkdirSync(e2eBin, { recursive: true });
+
+    const e2eScriptFile = path.join(e2eScripts, 'instabox-start.sh');
+    fs.writeFileSync(e2eScriptFile, oldScriptRes.stdout.replace(/\r\n/g, '\n'), { mode: 0o755 });
+    fs.writeFileSync(path.join(e2eRepo, 'package.json'), fs.readFileSync(path.join(rootDir, 'package.json')));
+    fs.writeFileSync(path.join(e2eRepo, 'pnpm-lock.yaml'), fs.readFileSync(path.join(rootDir, 'pnpm-lock.yaml')));
+    fs.writeFileSync(path.join(e2eScripts, 'bundle.js'), '// e2e no-op bundle (dist/main.cjs copied by fake git)\n');
+
+    const oldUpgradeTok = `legacy7538_${crypto.randomBytes(20).toString('hex')}`;
+    fs.writeFileSync(path.join(e2eData, 'dashboard-token.txt'), `${oldUpgradeTok}\n`, { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(e2eData, 'instabox.env'),
+      [
+        'DASHBOARD_HOST=127.0.0.1',
+        `DASHBOARD_PORT=${e2ePort}`,
+        `PUBLIC_BASE_URL=http://127.0.0.1:${e2ePort}`,
+        'CHAOXING_ALLOW_EMPTY_START=1',
+      ].join('\n') + '\n',
+      { mode: 0o600 }
+    );
+
+    const qrCopyLine = fs.existsSync(qrAssetPath)
+      ? `cp "${toPosix(qrAssetPath)}" "${toPosix(path.join(e2eRepo, 'dist', 'assets', 'qr-decoder.min.js'))}"\n`
+      : '';
+    fs.writeFileSync(
+      path.join(e2eBin, 'git'),
+      '#!/usr/bin/env bash\n' +
+      'if [[ "$1" == "pull" ]]; then\n' +
+      `  cp "${toPosix(scriptPath)}" "${toPosix(e2eScriptFile)}.gitnew" && mv -f "${toPosix(e2eScriptFile)}.gitnew" "${toPosix(e2eScriptFile)}"\n` +
+      `  cp "${toPosix(bundlePath)}" "${toPosix(path.join(e2eRepo, 'dist', 'main.cjs'))}.gitnew" && mv -f "${toPosix(path.join(e2eRepo, 'dist', 'main.cjs'))}.gitnew" "${toPosix(path.join(e2eRepo, 'dist', 'main.cjs'))}"\n` +
+      qrCopyLine +
+      '  exit 0\n' +
+      'fi\n' +
+      'exit 0\n',
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(path.join(e2eBin, 'pnpm'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(e2eBin, 'node'),
+      `#!/usr/bin/env bash\nexec "${realNode}" "$@"\n`,
+      { mode: 0o755 }
+    );
+
+    const e2eEnvPrefix = `PATH="${toPosix(e2eBin)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(e2eData)}"`;
+    try {
+      const updRes = spawnSync(
+        bashBin,
+        ['-c', `${e2eEnvPrefix} bash "${toPosix(e2eScriptFile)}" update`],
+        { encoding: 'utf8', timeout: 25_000 }
+      );
+      assert.strictEqual(
+        updRes.status,
+        0,
+        `commit 753835a 旧脚本执行 update 升级必须成功 (status=${updRes.status}):\nSTDOUT:\n${updRes.stdout}\nSTDERR:\n${updRes.stderr}`
+      );
+
+      const probeFile = path.join(e2eData, 'health-probe-token.txt');
+      let e2eProbeTok = '';
+      const probeWaitEnd = Date.now() + 5000;
+      while (Date.now() < probeWaitEnd) {
+        if (fs.existsSync(probeFile)) {
+          e2eProbeTok = fs.readFileSync(probeFile, 'utf8').trim();
+          if (e2eProbeTok) break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(e2eProbeTok, '升级启动后必须生成 health-probe-token.txt');
+      const healthOk = await waitForHealth(`http://127.0.0.1:${e2ePort}/api/health`, e2eProbeTok, 6000);
+      assert.ok(healthOk && healthOk.statusCode === 200, '升级后新服务必须正常启动并响应 /api/health 200');
+
+      const e2eBase = `http://127.0.0.1:${e2ePort}`;
+      assert.strictEqual(
+        (await httpReq(`${e2eBase}/?token=${oldUpgradeTok}`)).statusCode,
+        401,
+        '升级后旧令牌访问 /?token= 必须返回 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${e2eBase}/api/keepalive?token=${oldUpgradeTok}&duration=15&scan=0`)).statusCode,
+        401,
+        '升级后旧令牌访问 /api/keepalive 必须返回 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${e2eBase}/api/health`, { headers: { 'X-Dashboard-Token': oldUpgradeTok } })).statusCode,
+        401,
+        '升级后旧令牌访问 /api/health 必须返回 401'
+      );
+
+      const e2eUrlsRes = spawnSync(
+        bashBin,
+        ['-c', `${e2eEnvPrefix} bash "${toPosix(e2eScriptFile)}" urls`],
+        { encoding: 'utf8' }
+      );
+      assert.strictEqual(e2eUrlsRes.status, 0, `升级后 urls 命令应成功: ${e2eUrlsRes.stderr}`);
+      const tokMatch = /\/\?token=([0-9a-f]{32,})/.exec(e2eUrlsRes.stdout);
+      assert.ok(tokMatch && tokMatch[1], `urls 应输出有效新配对链接，实际:\n${e2eUrlsRes.stdout}`);
+      const e2eNewTok = tokMatch[1];
+      assert.notStrictEqual(e2eNewTok, oldUpgradeTok, '升级后新令牌必须与旧令牌不同');
+
+      const e2eLog = fs.existsSync(path.join(e2eData, 'instabox.log'))
+        ? fs.readFileSync(path.join(e2eData, 'instabox.log'), 'utf8')
+        : '';
+      assert.ok(
+        e2eLog.includes('DASHBOARD_ACCESS_TOKEN') && e2eLog.includes('instabox.env'),
+        `instabox.log 应记录忽略旧环境令牌的安全告警，实际:\n${e2eLog}`
+      );
+      assert.strictEqual(e2eLog.includes(oldUpgradeTok), false, 'instabox.log 严禁包含旧令牌明文');
+      assert.strictEqual(e2eLog.includes(e2eNewTok), false, 'instabox.log 严禁包含新令牌明文');
+
+      const e2eLogin = await httpReq(`${e2eBase}/?token=${e2eNewTok}`);
+      assert.strictEqual(e2eLogin.statusCode, 302, '升级后新令牌应能正常登录换取会话');
+      const e2eCookie = extractSessionCookie(e2eLogin.headers['set-cookie']);
+      assert.ok(e2eCookie, '新令牌登录应下发 cx_dash_session Cookie');
+      const e2eOverview = await httpReq(`${e2eBase}/api/overview`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${e2eCookie}` },
+      });
+      assert.strictEqual(e2eOverview.statusCode, 200, '登录后的新 Cookie 访问 /api/overview 必须返回 200');
+      console.log('  [PASS] 7. commit 753835a 旧脚本真实 update 升级端到端回归通过（零崩溃、旧 401、零明文告警、新链接可登录）');
+    } finally {
+      spawnSync(
+        bashBin,
+        ['-c', `${e2eEnvPrefix} bash "${toPosix(e2eScriptFile)}" stop`],
+        { encoding: 'utf8', timeout: 12_000 }
+      );
+      const pidFile = path.join(e2eData, 'instabox.pid');
+      if (fs.existsSync(pidFile)) {
+        const pidNum = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        if (Number.isInteger(pidNum) && pidNum > 0) {
+          try {
+            process.kill(pidNum, 'SIGKILL');
+          } catch {
+            // 已退出
+          }
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log('=== Stage14 第一批测试全部通过 ===');
+}
+
+main().catch((err) => {
+  console.error('[FAIL] Stage14 Batch 1:', err);
+  process.exit(1);
+});

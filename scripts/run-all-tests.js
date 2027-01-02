@@ -31,6 +31,7 @@ const testFiles = [
   'build/test/stage14-homework-stable-id.test.js',
   'build/test/stage14-homework-status-parse.test.js',
   'build/test/stage14-update-speed-and-401-guard.test.js',
+  'build/test/stage14-batch1-auth-and-update.test.js',
 ];
 
 let passed = 0;

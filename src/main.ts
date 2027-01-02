@@ -970,11 +970,21 @@ async function hydrateAccount(rawUser: {
     const dashHost = cloudModeAtBoot
       ? String(process.env.DASHBOARD_HOST || '').trim() || '0.0.0.0'
       : '127.0.0.1';
-    const dashAuthStore = resolveDashboardAuth(cloudModeAtBoot);
+    let dashAuthStore;
+    try {
+      dashAuthStore = resolveDashboardAuth(cloudModeAtBoot);
+    } catch (err: any) {
+      console.error(red(`[云端看板][安全启动中止] ${String(err?.message || err)}`));
+      process.exit(1);
+    }
+    const ignoredEnvTokenWarn = dashAuthStore.getIgnoredRevokedEnvTokenWarning();
+    if (ignoredEnvTokenWarn) {
+      console.warn(yellow(`[云端看板][安全告警] ${ignoredEnvTokenWarn}`));
+    }
     if (cloudModeAtBoot && dashAuthStore.wasLegacyTokenMigrated()) {
       console.log(
         yellow(
-          '[云端看板][安全升级] 已将旧 dashboard-token.txt 降级为 7 天过渡快捷指令令牌（仅允许 /api/keepalive 与 /api/health），请尽快在 PWA 设置页创建专用 cxst_ 令牌并替换快捷指令。'
+          '[云端看板][安全升级] 已完成一次性认证升级：旧启动令牌、旧会话、旧过渡令牌与旧用户快捷令牌已全部作废，新启动令牌已写入 data/dashboard-token.txt (0600)。日志不输出明文，请运行 bash scripts/instabox-start.sh urls 获取新配对链接。'
         )
       );
     }

@@ -198,8 +198,73 @@ is_running() {
 }
 
 print_urls() {
+  check_node
   local base_url="${PUBLIC_BASE_URL:-http://127.0.0.1:${DASHBOARD_PORT}}"
-  local token="${DASHBOARD_ACCESS_TOKEN}"
+  local auth_file="$CHAOXING_DATA_DIR/dashboard-auth.json"
+  local token=""
+  token="$(AUTH_FILE="$auth_file" TOKEN_FILE="$TOKEN_FILE" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
+    const fs = require("fs");
+    const crypto = require("crypto");
+    const authFile = process.env.AUTH_FILE || "";
+    const tokenFile = process.env.TOKEN_FILE || "";
+    const envTok = String(process.env.ENV_TOKEN || "").trim();
+    const sha256 = (s) => crypto.createHash("sha256").update(String(s || ""), "utf8").digest("hex");
+    const safeEq = (a, b) => {
+      if (!a || !b || a.length !== b.length) return false;
+      try {
+        return crypto.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+      } catch {
+        return false;
+      }
+    };
+    let fileTok = "";
+    try {
+      if (tokenFile && fs.existsSync(tokenFile) && fs.statSync(tokenFile).isFile()) {
+        fileTok = fs.readFileSync(tokenFile, "utf8").trim();
+      }
+    } catch {}
+    let bootHash = "";
+    if (authFile && fs.existsSync(authFile)) {
+      try {
+        if (fs.statSync(authFile).isFile()) {
+          const parsed = JSON.parse(fs.readFileSync(authFile, "utf8"));
+          if (parsed && typeof parsed.bootTokenHash === "string" && parsed.bootTokenHash.length === 64) {
+            bootHash = parsed.bootTokenHash;
+          }
+        }
+      } catch {}
+    }
+    if (bootHash) {
+      const envMatch = envTok && safeEq(sha256(envTok), bootHash);
+      const fileMatch = fileTok && safeEq(sha256(fileTok), bootHash);
+      if (envMatch) {
+        process.stdout.write(envTok);
+        process.exit(0);
+      }
+      if (fileMatch) {
+        if (envTok) {
+          console.error("[WARN] 检测到环境变量或 data/instabox.env 中的 DASHBOARD_ACCESS_TOKEN 与当前有效启动令牌哈希不匹配（可能为已作废旧令牌），已忽略该旧环境变量并改用当前有效令牌。请清理 data/instabox.env 或外部环境变量中的旧 DASHBOARD_ACCESS_TOKEN 行。");
+        }
+        process.stdout.write(fileTok);
+        process.exit(0);
+      }
+      if (envTok) {
+        console.error("[WARN] 环境变量或 data/instabox.env 中的 DASHBOARD_ACCESS_TOKEN 与当前有效启动令牌哈希不匹配，拒绝打印无效令牌；请先清理旧 DASHBOARD_ACCESS_TOKEN 行。");
+      }
+      console.error("[ERROR] 未找到与 dashboard-auth.json 当前 bootTokenHash 匹配的明文启动令牌（拒绝输出已作废或不一致令牌）。请执行：bash scripts/instabox-start.sh rotate-token");
+      process.exit(1);
+    }
+    const fallback = envTok || fileTok;
+    if (!fallback) {
+      console.error("[ERROR] 尚未找到启动令牌文件（" + tokenFile + "），请先启动一次服务：bash scripts/instabox-start.sh start");
+      process.exit(1);
+    }
+    process.stdout.write(fallback);
+  ')" || exit 1
+  if [[ -z "$token" ]]; then
+    echo "[ERROR] 尚未找到有效启动令牌，请先启动服务或执行：bash scripts/instabox-start.sh rotate-token" >&2
+    exit 1
+  fi
   local sc_file="$CHAOXING_DATA_DIR/shortcut-token-initial.txt"
   local sc_token=""
   if [[ -f "$sc_file" ]]; then
@@ -236,7 +301,8 @@ print_urls() {
 cmd_start() {
   setup_env
   check_node
-  ensure_token
+  # 仅当外部或 instabox.env 显式设置了 DASHBOARD_ACCESS_TOKEN 时透传给 Node；
+  # 不再把旧 dashboard-token.txt 导出为环境变量，交由 authStore 完成一次性迁移与 0600 落盘
 
   if is_running; then
     local pid
@@ -300,7 +366,7 @@ cmd_start() {
 cmd_fg() {
   setup_env
   check_node
-  ensure_token
+  # 仅透传显式配置的 DASHBOARD_ACCESS_TOKEN，交由 authStore 管理一次性迁移与新令牌文件
 
   if is_running; then
     local pid
@@ -340,7 +406,7 @@ cmd_stop() {
     sleep 0.15
   done
 
-  echo "[WARN] 进程 10 秒内未退出，发送 SIGKILL 强制结束 (PID: $pid)..."
+  echo "[WARN] 进程 9 秒内未退出，发送 SIGKILL 强制结束 (PID: $pid)..."
   kill -KILL "$pid" 2>/dev/null || true
   rm -f "$PID_FILE"
   echo "[OK] 服务已强制停止。"
@@ -377,20 +443,24 @@ cmd_update() {
 
   if [[ "$need_install" -eq 1 ]]; then
     echo "[UPDATE] 检测到依赖锁变更或首次安装，正在严格校验安装依赖..."
-    if command -v pnpm >/dev/null 2>&1; then
-      if ! pnpm install --frozen-lockfile; then
-        echo "[ERROR] 依赖锁校验失败（pnpm-lock.yaml 与 package.json 不一致或网络异常），已安全中止更新，未重启服务。" >&2
-        exit 1
-      fi
-      if [[ -n "$current_lock_hash" ]]; then
-        (
-          umask 077
-          printf '%s\n' "$current_lock_hash" > "$lock_stamp_file"
-        )
-      fi
-    elif ! command -v npm >/dev/null 2>&1; then
-      echo "[ERROR] 未找到 pnpm 或 npm，无法同步依赖。" >&2
+    if ! command -v pnpm >/dev/null 2>&1; then
+      echo "[ERROR] 未检测到 pnpm（拒绝使用 npm 绕过 pnpm-lock.yaml 依赖锁校验），已中止更新（未打包、未重启）。请先安装 pnpm。" >&2
       exit 1
+    fi
+    if ! pnpm install --frozen-lockfile; then
+      echo "[ERROR] 依赖锁校验失败（pnpm-lock.yaml 与 package.json 不一致或网络异常），已安全中止更新，未重启服务。" >&2
+      exit 1
+    fi
+    if [[ ! -f "$REPO_DIR/pnpm-lock.yaml" ]]; then
+      echo "[ERROR] 缺少 pnpm-lock.yaml，无法完成严格依赖锁校验，已中止更新（未打包、未重启）。" >&2
+      exit 1
+    fi
+    if [[ -n "$current_lock_hash" ]]; then
+      (
+        umask 077
+        printf '%s\n' "$current_lock_hash" > "$lock_stamp_file"
+      )
+      chmod 600 "$lock_stamp_file" 2>/dev/null || true
     fi
   else
     echo "[UPDATE] 依赖锁未变更，跳过 pnpm install（极速通道）"
@@ -415,7 +485,6 @@ cmd_update() {
 
 cmd_status() {
   setup_env
-  ensure_token
 
   echo "数据目录 : $CHAOXING_DATA_DIR"
   echo "监听地址 : ${DASHBOARD_HOST}:${DASHBOARD_PORT}"
@@ -429,13 +498,11 @@ cmd_status() {
 
     local health_url="http://127.0.0.1:${DASHBOARD_PORT}/api/health"
     local probe_file="$CHAOXING_DATA_DIR/health-probe-token.txt"
-    local probe_token="$DASHBOARD_ACCESS_TOKEN"
+    local probe_token=""
     if [[ -f "$probe_file" ]]; then
-      local saved_probe
-      saved_probe="$(tr -d '[:space:]' < "$probe_file")"
-      if [[ -n "$saved_probe" ]]; then
-        probe_token="$saved_probe"
-      fi
+      probe_token="$(tr -d '[:space:]' < "$probe_file")"
+    elif [[ -n "${DASHBOARD_ACCESS_TOKEN-}" ]]; then
+      probe_token="$DASHBOARD_ACCESS_TOKEN"
     fi
     local health_resp=""
     if command -v curl >/dev/null 2>&1; then
@@ -471,7 +538,6 @@ cmd_logs() {
 
 cmd_urls() {
   setup_env
-  ensure_token
   print_urls
 }
 
@@ -480,49 +546,119 @@ cmd_rotate_token() {
   check_node
   local revoke_all="${1:-0}"
   local auth_file="$CHAOXING_DATA_DIR/dashboard-auth.json"
-  local new_token
-  new_token="$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")"
-  (
-    umask 077
-    printf '%s\n' "$new_token" > "$TOKEN_FILE"
-  )
-  chmod 600 "$TOKEN_FILE"
-  AUTH_FILE="$auth_file" NEW_TOKEN="$new_token" REVOKE_ALL="$revoke_all" node -e '
+  local new_token=""
+  new_token="$(AUTH_FILE="$auth_file" TOKEN_FILE="$TOKEN_FILE" REVOKE_ALL="$revoke_all" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
     const fs = require("fs");
     const crypto = require("crypto");
-    const file = process.env.AUTH_FILE;
-    const tok = process.env.NEW_TOKEN;
+    const authFile = process.env.AUTH_FILE;
+    const tokenFile = process.env.TOKEN_FILE;
+    const envTok = String(process.env.ENV_TOKEN || "").trim();
     const revokeAll = process.env.REVOKE_ALL === "1" || process.env.REVOKE_ALL === "--revoke-sessions";
-    let state = { version: 1, bootTokenHash: "", bootTokenRotatedAt: Date.now(), sessions: [], shortcutTokens: [] };
-    if (fs.existsSync(file)) {
+
+    const snapshotFile = (filePath) => {
+      if (!fs.existsSync(filePath)) return { existed: false, bytes: null };
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) {
+        throw new Error(filePath + " 不是普通文件，无法原子写入");
+      }
+      return { existed: true, bytes: fs.readFileSync(filePath) };
+    };
+    const writeAtomic = (filePath, data) => {
+      const tmp = filePath + ".tmp." + process.pid + "." + crypto.randomBytes(4).toString("hex");
       try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        fs.writeFileSync(tmp, data, { mode: 0o600 });
+        try { fs.chmodSync(tmp, 0o600); } catch {}
+        fs.renameSync(tmp, filePath);
+        try { fs.chmodSync(filePath, 0o600); } catch {}
+      } catch (err) {
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+        throw err;
+      }
+    };
+    const rollbackFile = (filePath, snap) => {
+      try {
+        if (snap.existed && snap.bytes !== null) {
+          writeAtomic(filePath, snap.bytes);
+        } else if (!snap.existed && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+          fs.unlinkSync(filePath);
+        }
+      } catch {}
+    };
+
+    let authSnap;
+    let tokSnap;
+    try {
+      authSnap = snapshotFile(authFile);
+      tokSnap = snapshotFile(tokenFile);
+    } catch (err) {
+      console.error("[ERROR] 轮换启动令牌前校验失败（未修改任何文件）: " + (err && err.message ? err.message : String(err)));
+      process.exit(1);
+    }
+
+    let state = { version: 1, bootTokenHash: "", bootTokenRotatedAt: Date.now(), sessions: [], shortcutTokens: [] };
+    if (authSnap.existed && authSnap.bytes !== null) {
+      try {
+        const parsed = JSON.parse(authSnap.bytes.toString("utf8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           state = parsed;
         } else {
           throw new Error("invalid root structure");
         }
       } catch (err) {
-        const bak = file + ".corrupt." + Date.now() + ".bak";
+        const bak = authFile + ".corrupt." + Date.now() + ".bak";
         try {
-          fs.copyFileSync(file, bak);
+          fs.writeFileSync(bak, authSnap.bytes, { mode: 0o600 });
           console.error("[WARN] dashboard-auth.json 已损坏，已备份到: " + bak + " (" + (err && err.message ? err.message : String(err)) + ")");
         } catch {}
       }
     }
-    state.version = 1;
+
+    const tok = crypto.randomBytes(32).toString("hex");
+    state.version = 2;
+    if (!Array.isArray(state.revokedLegacyBootTokenHashes)) state.revokedLegacyBootTokenHashes = [];
+    if (typeof state.bootTokenHash === "string" && state.bootTokenHash.length === 64 && !state.revokedLegacyBootTokenHashes.includes(state.bootTokenHash)) {
+      state.revokedLegacyBootTokenHashes.push(state.bootTokenHash);
+      if (state.revokedLegacyBootTokenHashes.length > 50) state.revokedLegacyBootTokenHashes = state.revokedLegacyBootTokenHashes.slice(-50);
+    }
     state.bootTokenHash = crypto.createHash("sha256").update(tok, "utf8").digest("hex");
     state.bootTokenRotatedAt = Date.now();
+    if (typeof state.legacyMigrationCompletedAt !== "number") state.legacyMigrationCompletedAt = Date.now();
     if (!Array.isArray(state.sessions)) state.sessions = [];
     if (!Array.isArray(state.shortcutTokens)) state.shortcutTokens = [];
-    if (revokeAll) state.sessions = [];
-    const tmp = file + ".tmp." + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  '
+    if (revokeAll) {
+      state.sessions = [];
+      state.shortcutTokens = state.shortcutTokens.filter((t) => t && t.internalHealthProbe === true);
+    }
+
+    try {
+      writeAtomic(authFile, JSON.stringify(state, null, 2) + "\n");
+    } catch (err) {
+      rollbackFile(authFile, authSnap);
+      console.error("[ERROR] 写入 dashboard-auth.json 失败，已中止轮换并保留原状态: " + (err && err.message ? err.message : String(err)));
+      process.exit(1);
+    }
+
+    try {
+      writeAtomic(tokenFile, tok + "\n");
+    } catch (err) {
+      rollbackFile(authFile, authSnap);
+      rollbackFile(tokenFile, tokSnap);
+      console.error("[ERROR] 写入 dashboard-token.txt 失败，已完整回滚 dashboard-auth.json: " + (err && err.message ? err.message : String(err)));
+      process.exit(1);
+    }
+
+    if (envTok && envTok !== tok) {
+      console.error("[WARN] 检测到环境变量或 data/instabox.env 中设置了 DASHBOARD_ACCESS_TOKEN；如为旧令牌请删除或更新后再重启服务。");
+    }
+    process.stdout.write(tok);
+  ')" || exit 1
+  if [[ -z "$new_token" ]]; then
+    echo "[ERROR] 生成新启动令牌失败。" >&2
+    exit 1
+  fi
   echo "[OK] 已更换启动令牌并更新哈希存储。"
   if [[ "$revoke_all" == "1" || "$revoke_all" == "--revoke-sessions" ]]; then
-    echo "[OK] 已同步清空全部已登录设备会话。"
+    echo "[OK] 已同步清空全部已登录设备会话及全部用户快捷指令令牌（仅保留内部只读健康探活令牌）。"
   fi
   echo "[INFO] 若服务正在运行，请执行 bash scripts/instabox-start.sh restart 使新令牌生效。"
   echo "[INFO] 新配对入口链接（仅本次终端显示，不写入日志）:"

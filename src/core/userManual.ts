@@ -211,6 +211,10 @@ export const USER_GUIDE_SECTIONS: ManualSection[] = [
     subtitle: '常见小毛病基本 10 秒就能自己修好，不用慌。',
     items: [
       {
+        title: '问：升级后打开页面提示需要新令牌，旧令牌失效怎么办？',
+        detail: '为了堵住老版本共用钥匙的安全隐患，首次升级会自动作废旧启动令牌、旧登录状态、旧过渡令牌和旧快捷指令令牌（后续普通重启不会再反复作废）。日志不会打印明文令牌，请按下面方法安全拿到新令牌：云端在网页终端运行 bash scripts/instabox-start.sh urls，直接点第 1 条链接打开；电脑本地则打开 data/dashboard-token.txt 查看（仅自己可读）。如果在 instabox.env 或环境变量里手工写过旧 DASHBOARD_ACCESS_TOKEN，记得一起删掉或改成新值。',
+      },
+      {
         title: '问：为什么上课了它一直没动静？',
         detail: '先看 3 件事：① 总览页账号是不是「离线/过期」（去设置重登一下）；② 课表里有没有把这门课的时间配进去、开学第一周日期对不对；③ 临时调课的话，直接点「快捷签 -> 立即扫描」或「课中保活 45 分钟」。',
         actionLabel: '去快捷签点立即扫描',

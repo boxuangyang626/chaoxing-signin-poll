@@ -227,7 +227,7 @@ pnpm lint         # ESLint 检查
 pnpm typecheck    # TypeScript 类型检查
 pnpm build        # 编译到 build/
 pnpm bundle       # esbuild 单文件打包到 dist/main.cjs
-pnpm test:all     # 运行全部 25 组自动化回归测试
+pnpm test:all     # 运行全部 26 组自动化回归测试
 ```
 
 ---

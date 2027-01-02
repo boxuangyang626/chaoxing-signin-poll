@@ -1552,7 +1552,22 @@ export class LocalDashboardServer {
       if (this.authStore.verifyBootToken(tokenParam)) {
         this.clearAuthFailure(clientIp);
         const deviceLabel = parseDeviceLabel(String(req.headers['user-agent'] || ''));
-        const created = this.authStore.createSession(deviceLabel);
+        let created: { sessionId: string; sessionSecret: string; expiresAt: number };
+        try {
+          created = this.authStore.createSession(deviceLabel);
+        } catch {
+          this.writeHtml(
+            res,
+            500,
+            renderUnauthorizedHtml({
+              nonce,
+              reason: '登录会话写入磁盘失败，请检查数据目录权限或磁盘空间后重试。',
+              tab: safeTab || undefined,
+            }),
+            nonce
+          );
+          return;
+        }
         const redirectTarget = safeTab ? `/?tab=${encodeURIComponent(safeTab)}` : '/';
         res.writeHead(302, {
           ...buildSecurityHeaders(nonce),
@@ -1639,19 +1654,62 @@ export class LocalDashboardServer {
         const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
         if (body.all === true) {
           const keepCurrent = body.keepCurrent !== false;
-          const revoked = this.authStore.revokeAllSessions(
-            keepCurrent && auth.sessionId ? { exceptSessionId: auth.sessionId } : {}
-          );
-          const extraHeaders: Record<string, string> = {};
           if (!keepCurrent) {
-            extraHeaders['Set-Cookie'] = this.buildClearSessionCookieHeader(req);
+            let rotated: { bootToken: string; revokedSessions: number; revokedShortcutTokens: number };
+            try {
+              rotated = this.authStore.rotateBootToken({ revokeAllSessions: true });
+            } catch {
+              this.writeJson(
+                res,
+                500,
+                { ok: false, error: 'persist_failed', message: '安全凭证写盘失败，全部失效操作未生效，旧令牌与会话均保持不变' },
+                nonce
+              );
+              return;
+            }
+            this.bootToken = rotated.bootToken;
+            this.writeJson(
+              res,
+              200,
+              {
+                ok: true,
+                bootToken: rotated.bootToken,
+                launchUrl: this.getLaunchUrl(),
+                revokedCount: rotated.revokedSessions,
+                revokedSessions: rotated.revokedSessions,
+                revokedShortcutTokens: rotated.revokedShortcutTokens,
+                message: `已更换启动令牌并撤销 ${rotated.revokedSessions} 台设备会话、${rotated.revokedShortcutTokens} 个用户快捷令牌`,
+              },
+              nonce,
+              { 'Set-Cookie': this.buildClearSessionCookieHeader(req) }
+            );
+            return;
+          }
+          let result: { revokedSessions: number; revokedShortcutTokens: number };
+          try {
+            result = this.authStore.revokeAllCredentials({
+              ...(auth.sessionId ? { exceptSessionId: auth.sessionId } : {}),
+              revokeUserShortcutTokens: false,
+            });
+          } catch {
+            this.writeJson(
+              res,
+              500,
+              { ok: false, error: 'persist_failed', message: '安全凭证写盘失败，撤销未生效，请检查目录权限或磁盘空间' },
+              nonce
+            );
+            return;
           }
           this.writeJson(
             res,
             200,
-            { ok: true, revokedCount: revoked, message: `已撤销 ${revoked} 台设备会话` },
-            nonce,
-            extraHeaders
+            {
+              ok: true,
+              revokedCount: result.revokedSessions,
+              revokedShortcutTokens: result.revokedShortcutTokens,
+              message: `已踢出 ${result.revokedSessions} 台其他设备会话`,
+            },
+            nonce
           );
           return;
         }
@@ -1660,7 +1718,18 @@ export class LocalDashboardServer {
           this.writeJson(res, 400, { ok: false, message: '缺少必填参数 sessionId 或 all: true' }, nonce);
           return;
         }
-        const ok = this.authStore.revokeSession(sessionId);
+        let ok = false;
+        try {
+          ok = this.authStore.revokeSession(sessionId);
+        } catch {
+          this.writeJson(
+            res,
+            500,
+            { ok: false, error: 'persist_failed', message: '安全凭证写盘失败，撤销未生效，请检查目录权限或磁盘空间' },
+            nonce
+          );
+          return;
+        }
         const isCurrent = Boolean(auth.sessionId && sessionId === auth.sessionId);
         this.writeJson(
           res,
@@ -1677,7 +1746,18 @@ export class LocalDashboardServer {
           () => ({} as Record<string, unknown>)
         );
         const revokeAllSessions = body.revokeAllSessions === true;
-        const rotated = this.authStore.rotateBootToken({ revokeAllSessions });
+        let rotated: { bootToken: string; revokedSessions: number; revokedShortcutTokens: number };
+        try {
+          rotated = this.authStore.rotateBootToken({ revokeAllSessions });
+        } catch {
+          this.writeJson(
+            res,
+            500,
+            { ok: false, error: 'persist_failed', message: '启动令牌写盘失败，轮换未生效，旧令牌与会话均保持不变' },
+            nonce
+          );
+          return;
+        }
         this.bootToken = rotated.bootToken;
         const extraHeaders: Record<string, string> = revokeAllSessions
           ? { 'Set-Cookie': this.buildClearSessionCookieHeader(req) }
@@ -1690,8 +1770,9 @@ export class LocalDashboardServer {
             bootToken: rotated.bootToken,
             launchUrl: this.getLaunchUrl(),
             revokedSessions: rotated.revokedSessions,
+            revokedShortcutTokens: rotated.revokedShortcutTokens,
             message: revokeAllSessions
-              ? `已更换启动令牌并撤销 ${rotated.revokedSessions} 台设备会话，请用新链接重新配对`
+              ? `已更换启动令牌并撤销 ${rotated.revokedSessions} 台设备会话、${rotated.revokedShortcutTokens} 个用户快捷令牌`
               : '已更换启动令牌，旧配对链接已立即失效',
           },
           nonce,
@@ -1732,7 +1813,18 @@ export class LocalDashboardServer {
           Number.isFinite(rawDays) && rawDays > 0
             ? Date.now() + Math.min(365, Math.round(rawDays)) * 24 * 60 * 60 * 1000
             : null;
-        const created = this.authStore.createShortcutToken({ name, scopes, expiresAt });
+        let created: ReturnType<DashboardAuthStore['createShortcutToken']>;
+        try {
+          created = this.authStore.createShortcutToken({ name, scopes, expiresAt });
+        } catch {
+          this.writeJson(
+            res,
+            500,
+            { ok: false, error: 'persist_failed', message: '快捷指令令牌写盘失败，创建未生效，请检查目录权限或磁盘空间' },
+            nonce
+          );
+          return;
+        }
         this.writeJson(
           res,
           200,
@@ -1755,7 +1847,18 @@ export class LocalDashboardServer {
           this.writeJson(res, 400, { ok: false, message: '缺少必填参数 id' }, nonce);
           return;
         }
-        const ok = this.authStore.revokeShortcutToken(id);
+        let ok = false;
+        try {
+          ok = this.authStore.revokeShortcutToken(id);
+        } catch {
+          this.writeJson(
+            res,
+            500,
+            { ok: false, error: 'persist_failed', message: '快捷指令令牌写盘失败，撤销未生效，请检查目录权限或磁盘空间' },
+            nonce
+          );
+          return;
+        }
         this.writeJson(
           res,
           ok ? 200 : 404,
@@ -1767,7 +1870,17 @@ export class LocalDashboardServer {
 
       if (pathname === '/api/auth/logout' && method === 'POST') {
         if (auth.sessionId && auth.sessionId !== 'legacy-session') {
-          this.authStore.revokeSession(auth.sessionId);
+          try {
+            this.authStore.revokeSession(auth.sessionId);
+          } catch {
+            this.writeJson(
+              res,
+              500,
+              { ok: false, error: 'persist_failed', message: '退出登录写盘失败，当前会话仍有效，请检查目录权限或磁盘空间' },
+              nonce
+            );
+            return;
+          }
         }
         this.writeJson(
           res,
