@@ -249,7 +249,7 @@ export class SelfUpdater {
 
       if (options.fetchRemote) {
         try {
-          await this.execGit(['fetch', 'origin', 'main', '--quiet'], this.repoDir);
+          await this.execGit(['fetch', '--no-tags', 'origin', 'main', '--quiet'], this.repoDir);
           const remoteRev = await this.execGit(['rev-parse', '--short', 'origin/main'], this.repoDir);
           const countRes = await this.execGit(['rev-list', '--count', 'HEAD..origin/main'], this.repoDir);
           const logRes = await this.execGit(['log', '--oneline', 'HEAD..origin/main', '-n', '5'], this.repoDir);
@@ -322,7 +322,7 @@ export class SelfUpdater {
     this.state = 'restarting';
     this.lastStartedMs = Date.now();
     this.lastStartedAt = new Date(this.lastStartedMs).toISOString();
-    this.lastMessage = '已启动后台更新（git pull --ff-only -> bundle -> 平滑重启），预计 15~30 秒自动恢复';
+    this.lastMessage = '已启动后台更新（极速拉取 -> 主内核打包 -> 平滑重启），预计 5~15 秒自动恢复';
 
     try {
       const handle = this.spawnUpdateScript(this.getScriptPath(), this.repoDir, this.getLogPath());
@@ -359,7 +359,7 @@ export class SelfUpdater {
     return {
       ok: true,
       started: true,
-      message: '已触发云端一键更新，服务将在 15~30 秒内自动重启并刷新页面',
+      message: '已触发云端一键更新，服务将在 5~15 秒内自动重启并刷新页面',
       status,
     };
   }

@@ -24,7 +24,7 @@ import {
 import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
 import { maskSecret, maskUrlToken } from '../utils/redact';
 import { buildManifestJson, buildServiceWorkerJs, getAppleTouchIconPng } from './pwaAssets';
-import { renderDashboardHtml, renderUnauthorizedHtml } from './ui';
+import { renderDashboardHtml, renderRateLimitedHtml, renderUnauthorizedHtml } from './ui';
 
 export type SchedulerMode = 'HOT_WINDOW' | 'NORMAL' | 'SLEEP';
 export type HealthLevel = 'ok' | 'warn' | 'error' | 'unknown';
@@ -459,12 +459,14 @@ export function sanitizeDashboardTab(raw?: string | null): string | null {
 const AUTH_FAIL_WINDOW_MS = 60 * 1000;
 const AUTH_FAIL_MAX_ATTEMPTS = 15;
 const AUTH_FAIL_BAN_MS = 5 * 60 * 1000;
+const AUTH_FAIL_COALESCE_MS = 2000;
 const AUTH_FAIL_MAX_ENTRIES = 2000;
 
 interface AuthFailBucket {
   timestamps: number[];
   bannedUntil: number;
   lastSeen: number;
+  lastCoalescedMap?: Map<string, number>;
 }
 
 const HELPER_DELEGATED_PATHS = new Set([
@@ -1094,7 +1096,45 @@ export class LocalDashboardServer {
     return false;
   }
 
-  private recordAuthFailure(ip: string, now = Date.now()): boolean {
+  private getIpBanRemainingSec(ip: string, now = Date.now()): number {
+    if (!this.cloudMode) return 0;
+    const bucket = this.authFailMap.get(ip);
+    if (!bucket || bucket.bannedUntil <= now) return 0;
+    return Math.max(1, Math.ceil((bucket.bannedUntil - now) / 1000));
+  }
+
+  private writeRateLimitedResponse(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+    nonce: string,
+    clientIp: string,
+    now = Date.now()
+  ): void {
+    const retryAfterSec = this.getIpBanRemainingSec(clientIp, now) || Math.ceil(AUTH_FAIL_BAN_MS / 1000);
+    const waitMin = Math.max(1, Math.ceil(retryAfterSec / 60));
+    const message = `鉴权失败次数过多，请 ${waitMin} 分钟后再试`;
+    const extraHeaders = { 'Retry-After': String(retryAfterSec) };
+    if (pathname === '/' && (req.method || 'GET').toUpperCase() === 'GET') {
+      this.writeHtml(
+        res,
+        429,
+        renderRateLimitedHtml({ nonce, retryAfterSec, message }),
+        nonce,
+        extraHeaders
+      );
+      return;
+    }
+    this.writeJson(
+      res,
+      429,
+      { ok: false, error: 'too_many_requests', retryAfterSec, message },
+      nonce,
+      extraHeaders
+    );
+  }
+
+  private recordAuthFailure(ip: string, now = Date.now(), coalesceKey?: string): boolean {
     if (!this.cloudMode) return false;
     let bucket = this.authFailMap.get(ip);
     if (!bucket) {
@@ -1103,6 +1143,27 @@ export class LocalDashboardServer {
       }
       bucket = { timestamps: [], bannedUntil: 0, lastSeen: now };
       this.authFailMap.set(ip, bucket);
+    }
+    if (coalesceKey) {
+      if (!bucket.lastCoalescedMap) {
+        bucket.lastCoalescedMap = new Map();
+      }
+      const lastTs = bucket.lastCoalescedMap.get(coalesceKey) || 0;
+      if (now - lastTs < AUTH_FAIL_COALESCE_MS) {
+        bucket.lastSeen = now;
+        return bucket.bannedUntil > now;
+      }
+      if (bucket.lastCoalescedMap.size >= 32) {
+        for (const [k, ts] of bucket.lastCoalescedMap.entries()) {
+          if (now - ts >= AUTH_FAIL_COALESCE_MS) {
+            bucket.lastCoalescedMap.delete(k);
+          }
+        }
+        if (bucket.lastCoalescedMap.size >= 32) {
+          bucket.lastCoalescedMap.clear();
+        }
+      }
+      bucket.lastCoalescedMap.set(coalesceKey, now);
     }
     bucket.timestamps = bucket.timestamps.filter((t) => now - t < AUTH_FAIL_WINDOW_MS);
     bucket.timestamps.push(now);
@@ -1407,12 +1468,7 @@ export class LocalDashboardServer {
 
       const clientIp = this.resolveClientIp(req);
       if (this.isIpAuthBanned(clientIp)) {
-        this.writeJson(
-          res,
-          429,
-          { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
-          nonce
-        );
+        this.writeRateLimitedResponse(req, res, pathname, nonce, clientIp);
         return;
       }
 
@@ -1424,23 +1480,39 @@ export class LocalDashboardServer {
       if (pathname.startsWith('/api/')) {
         const auth = this.authenticateRequest(req, pathname, urlObj);
         if (!auth.ok) {
+          const explicitToken = this.extractExplicitToken(req, urlObj);
+          const cookies = parseCookies(req.headers.cookie);
+          const cookieVal = cookies[SESSION_COOKIE_NAME];
+          const isStaleCookieOnly = Boolean(!explicitToken && cookieVal);
+          const extraHeaders: Record<string, string> = {};
+          let coalesceKey: string | undefined;
+          if (isStaleCookieOnly) {
+            const fp = crypto.createHash('sha256').update(cookieVal, 'utf8').digest('hex').slice(0, 16);
+            coalesceKey = `cookie:${fp}`;
+            extraHeaders['Set-Cookie'] = this.buildClearSessionCookieHeader(req);
+          } else if (!explicitToken) {
+            coalesceKey = 'nocookie';
+          }
           if (auth.statusCode === 401) {
-            const bannedNow = this.recordAuthFailure(clientIp);
+            const bannedNow = this.recordAuthFailure(clientIp, Date.now(), coalesceKey);
             if (bannedNow) {
-              this.writeJson(
-                res,
-                429,
-                { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
-                nonce
-              );
+              this.writeRateLimitedResponse(req, res, pathname, nonce, clientIp);
               return;
             }
           }
           this.writeJson(
             res,
             auth.statusCode || 401,
-            { ok: false, error: auth.errorCode || 'unauthorized', message: auth.message || '未通过看板鉴权' },
-            nonce
+            {
+              ok: false,
+              error: auth.errorCode || 'unauthorized',
+              ...(isStaleCookieOnly ? { code: 'session_expired' } : {}),
+              message: isStaleCookieOnly
+                ? '登录会话已失效，请重新验证访问令牌'
+                : (auth.message || '未通过看板鉴权'),
+            },
+            nonce,
+            extraHeaders
           );
           return;
         }
@@ -1492,12 +1564,7 @@ export class LocalDashboardServer {
       }
       const bannedNow = this.recordAuthFailure(clientIp);
       if (bannedNow) {
-        this.writeJson(
-          res,
-          429,
-          { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
-          nonce
-        );
+        this.writeRateLimitedResponse(req, res, '/', nonce, clientIp);
         return;
       }
       this.writeHtml(

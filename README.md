@@ -2,7 +2,7 @@
   <img src="./assets/logo.svg" width="96" height="96" alt="chaoxing-signin-poll logo" />
 </p>
 
-<h1 align="center">超星学习通智能签到助手 v7.2.1</h1>
+<h1 align="center">超星学习通智能签到助手 v7.2.2</h1>
 
 <p align="center">
   <img alt="NodeJS" src="https://img.shields.io/badge/node.js-%3E%3D20-6DA55F?style=for-the-badge&logo=node.js&logoColor=white" />
@@ -63,7 +63,7 @@
 - **四大核心页面**：总览、快捷签、记录、设置与课表（含设备会话管理、更新检查与重启卡片）。
 - **内置向导助手与万能投递箱**：右下角可拖动自动贴边隐藏悬浮球，支持直接投递 `.ics` 课表、课表截图、Bark 链接、教室坐标、人脸底照/拍照底图、二维码截图和加密备份文件，先预览后确认保存并支持一键撤销；可选接入国内免代理 AI（如智谱清言免费额度），零 Key 也能正常使用。
 - **小白手把手说明书 + 大白话更新通告**：顶栏与设置页内置「说明」入口，覆盖 5 分钟上手、6 种签到用法与排障急救；更新后自动弹出大白话更新说明。
-- **手机端一键更新与严格依赖锁**：支持在手机设置页检查更新与一键拉取重启；`scripts/instabox-start.sh update` 强制执行 `pnpm install --frozen-lockfile`，依赖锁不一致直接中止告警，杜绝静默漂移。
+- **手机端极速一键更新与严格依赖锁（v7.2.2 提速）**：支持在手机设置页检查更新与一键拉取重启；`scripts/instabox-start.sh update` 在依赖锁未变更时自动跳过重复安装，直接并行极速打包主内核（`--main-only`）并端口探活秒启，依赖文件变更时仍强制执行 `pnpm install --frozen-lockfile`，锁不一致直接中止告警；同时对失效旧会话实施 401 熔断清理与并发折叠防 429 自锁，`GET /` 限流时展示友好倒计时提示页。
 
 ### 6. 毫秒级通知、加密搬家与阶段 0 安全加固
 - **真实送达回执与失败持久化补发队列**：严格校验推送服务商受理状态（Bark `code === 200`、SMTP `250 OK`、Webhook `2xx`）；未真正送达推送服务商前**绝不写入冷却时间**，自动持久化到独立重试队列（`schedule-notify-queue.json` / `homework-radar-notify-queue.json`）按退避重试补发。
@@ -227,7 +227,7 @@ pnpm lint         # ESLint 检查
 pnpm typecheck    # TypeScript 类型检查
 pnpm build        # 编译到 build/
 pnpm bundle       # esbuild 单文件打包到 dist/main.cjs
-pnpm test:all     # 运行全部 24 组自动化回归测试
+pnpm test:all     # 运行全部 25 组自动化回归测试
 ```
 
 ---

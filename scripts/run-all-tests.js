@@ -30,6 +30,7 @@ const testFiles = [
   'build/test/stage14-homework-timezone.test.js',
   'build/test/stage14-homework-stable-id.test.js',
   'build/test/stage14-homework-status-parse.test.js',
+  'build/test/stage14-update-speed-and-401-guard.test.js',
 ];
 
 let passed = 0;

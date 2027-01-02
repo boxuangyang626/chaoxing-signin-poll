@@ -17,24 +17,28 @@ const entries = [
 
 async function run() {
   const start = Date.now();
+  const mainOnly = process.argv.includes('--main-only');
+  const targetEntries = mainOnly ? entries.slice(0, 1) : entries;
   fs.mkdirSync(distDir, { recursive: true });
 
-  for (const entry of entries) {
-    await esbuild.build({
-      entryPoints: [entry.in],
-      outfile: entry.out,
-      bundle: true,
-      platform: 'node',
-      target: 'node20',
-      format: 'cjs',
-      external: ['onnxruntime-node'],
-      minifyWhitespace: true,
-      minifySyntax: true,
-      minifyIdentifiers: false,
-      keepNames: true,
-      logLevel: 'warning',
-    });
-  }
+  await Promise.all(
+    targetEntries.map((entry) =>
+      esbuild.build({
+        entryPoints: [entry.in],
+        outfile: entry.out,
+        bundle: true,
+        platform: 'node',
+        target: 'node20',
+        format: 'cjs',
+        external: ['onnxruntime-node'],
+        minifyWhitespace: true,
+        minifySyntax: true,
+        minifyIdentifiers: false,
+        keepNames: true,
+        logLevel: 'warning',
+      })
+    )
+  );
 
   if (!fs.existsSync(srcAsset)) {
     throw new Error(`缺少二维码离线解码资源文件: ${srcAsset}`);
@@ -43,8 +47,8 @@ async function run() {
   fs.copyFileSync(srcAsset, distAsset);
 
   const elapsedMs = Date.now() - start;
-  console.log(`[bundle] 单文件打包完成（耗时 ${elapsedMs}ms）：`);
-  for (const entry of entries) {
+  console.log(`[bundle] ${mainOnly ? '主内核极速' : '单文件'}打包完成（耗时 ${elapsedMs}ms）：`);
+  for (const entry of targetEntries) {
     const stat = fs.statSync(entry.out);
     const kb = (stat.size / 1024).toFixed(1);
     console.log(`  - ${path.relative(rootDir, entry.out)} (${kb} KB / ${stat.size} B)`);

@@ -258,10 +258,26 @@ cmd_start() {
     printf '%s\n' "$!" > "$PID_FILE"
   )
 
-  sleep 2
+  local ready_i=0
+  local port_ready=0
+  for ((ready_i = 0; ready_i < 25; ready_i++)); do
+    if ! is_running; then
+      echo "[ERROR] 服务启动后异常退出，最近日志如下：" >&2
+      rm -f "$PID_FILE"
+      if [[ -f "$LOG_FILE" ]]; then
+        tail -n 30 "$LOG_FILE" >&2 || true
+      fi
+      exit 1
+    fi
+    if PORT="$DASHBOARD_PORT" node -e 'const n=require("net");const p=Number(process.env.PORT)||5058;const s=n.connect({host:"127.0.0.1",port:p});let done=false;const fin=c=>{if(done)return;done=true;s.destroy();process.exit(c);};s.setTimeout(200,()=>fin(1));s.on("connect",()=>fin(0));s.on("error",()=>fin(1));' >/dev/null 2>&1; then
+      port_ready=1
+      break
+    fi
+    sleep 0.15
+  done
 
   if ! is_running; then
-    echo "[ERROR] 服务启动后在 2 秒内异常退出，最近日志如下：" >&2
+    echo "[ERROR] 服务启动后异常退出，最近日志如下：" >&2
     rm -f "$PID_FILE"
     if [[ -f "$LOG_FILE" ]]; then
       tail -n 30 "$LOG_FILE" >&2 || true
@@ -271,7 +287,11 @@ cmd_start() {
 
   local pid
   pid="$(get_pid)"
-  echo "[OK] 服务已启动 (PID: $pid)"
+  if [[ "$port_ready" -eq 1 ]]; then
+    echo "[OK] 服务已启动并就绪 (PID: $pid)"
+  else
+    echo "[OK] 服务已启动 (PID: $pid)"
+  fi
   echo "[INFO] 数据目录: $CHAOXING_DATA_DIR"
   echo "[INFO] 日志文件: $LOG_FILE"
   echo "[INFO] 安全保护：明文令牌不写入启动日志；如需查看入口与快捷指令链接，请手动运行: bash scripts/instabox-start.sh urls"
@@ -311,13 +331,13 @@ cmd_stop() {
   kill -TERM "$pid" 2>/dev/null || true
 
   local i
-  for ((i = 0; i < 20; i++)); do
+  for ((i = 0; i < 60; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
       rm -f "$PID_FILE"
       echo "[OK] 服务已停止。"
       return 0
     fi
-    sleep 0.5
+    sleep 0.15
   done
 
   echo "[WARN] 进程 10 秒内未退出，发送 SIGKILL 强制结束 (PID: $pid)..."
@@ -337,17 +357,49 @@ cmd_update() {
 
   echo "[UPDATE] $(date '+%F %T') 开始拉取最新代码（仅快进合并，绝不触碰 data/ 与账号配置）..."
   cd "$REPO_DIR"
-  if ! git pull --ff-only origin main; then
+  if ! git pull --ff-only --no-tags origin main; then
     echo "[ERROR] git pull --ff-only 失败（可能存在本地改动或网络异常），已安全中止，未重启服务。" >&2
     exit 1
   fi
 
-  echo "[UPDATE] 正在同步依赖并重新打包..."
-  if command -v pnpm >/dev/null 2>&1; then
-    if ! pnpm install --frozen-lockfile; then
-      echo "[ERROR] 依赖锁校验失败（pnpm-lock.yaml 与 package.json 不一致或网络异常），已安全中止更新，未重启服务。" >&2
+  local lock_stamp_file="$CHAOXING_DATA_DIR/.deps-lock.sha256"
+  local current_lock_hash=""
+  current_lock_hash="$(node -e 'const fs=require("fs"),c=require("crypto");try{const h=c.createHash("sha256");h.update(fs.readFileSync("package.json"));h.update("\n--\n");h.update(fs.readFileSync("pnpm-lock.yaml"));process.stdout.write(h.digest("hex"));}catch{process.exit(1);}' 2>/dev/null || true)"
+  local saved_lock_hash=""
+  if [[ -f "$lock_stamp_file" ]]; then
+    saved_lock_hash="$(tr -d '[:space:]' < "$lock_stamp_file" 2>/dev/null || true)"
+  fi
+
+  local need_install=0
+  if [[ ! -d "$REPO_DIR/node_modules" ]] || [[ ! -d "$REPO_DIR/node_modules/esbuild" ]] || [[ -z "$current_lock_hash" ]] || [[ "$saved_lock_hash" != "$current_lock_hash" ]]; then
+    need_install=1
+  fi
+
+  if [[ "$need_install" -eq 1 ]]; then
+    echo "[UPDATE] 检测到依赖锁变更或首次安装，正在严格校验安装依赖..."
+    if command -v pnpm >/dev/null 2>&1; then
+      if ! pnpm install --frozen-lockfile; then
+        echo "[ERROR] 依赖锁校验失败（pnpm-lock.yaml 与 package.json 不一致或网络异常），已安全中止更新，未重启服务。" >&2
+        exit 1
+      fi
+      if [[ -n "$current_lock_hash" ]]; then
+        (
+          umask 077
+          printf '%s\n' "$current_lock_hash" > "$lock_stamp_file"
+        )
+      fi
+    elif ! command -v npm >/dev/null 2>&1; then
+      echo "[ERROR] 未找到 pnpm 或 npm，无法同步依赖。" >&2
       exit 1
     fi
+  else
+    echo "[UPDATE] 依赖锁未变更，跳过 pnpm install（极速通道）"
+  fi
+
+  echo "[UPDATE] 正在极速打包主内核..."
+  if [[ -f "$REPO_DIR/scripts/bundle.js" && -d "$REPO_DIR/node_modules/esbuild" ]]; then
+    node "$REPO_DIR/scripts/bundle.js" --main-only
+  elif command -v pnpm >/dev/null 2>&1; then
     pnpm bundle
   elif command -v npm >/dev/null 2>&1; then
     npm run bundle
