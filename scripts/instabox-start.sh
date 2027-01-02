@@ -393,11 +393,13 @@ cmd_stop() {
 
   local pid
   pid="$(get_pid)"
+  local max_wait_ticks="${INSTABOX_STOP_MAX_WAIT_TICKS:-60}"
+  local kill_wait_ticks="${INSTABOX_KILL_WAIT_TICKS:-20}"
   echo "[INFO] 正在优雅停止服务 (PID: $pid)..."
   kill -TERM "$pid" 2>/dev/null || true
 
   local i
-  for ((i = 0; i < 60; i++)); do
+  for ((i = 0; i < max_wait_ticks; i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then
       rm -f "$PID_FILE"
       echo "[OK] 服务已停止。"
@@ -406,10 +408,24 @@ cmd_stop() {
     sleep 0.15
   done
 
-  echo "[WARN] 进程 9 秒内未退出，发送 SIGKILL 强制结束 (PID: $pid)..."
+  echo "[WARN] 进程未在优雅等待期内退出，发送 SIGKILL 强制结束 (PID: $pid)..."
   kill -KILL "$pid" 2>/dev/null || true
+  for ((i = 0; i < kill_wait_ticks; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$PID_FILE"
+      echo "[OK] 服务已强制停止。"
+      return 0
+    fi
+    sleep 0.15
+  done
+
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "[ERROR] 无法停止服务进程 (PID: $pid)，已中止操作（保留 PID 文件）。" >&2
+    return 1
+  fi
   rm -f "$PID_FILE"
   echo "[OK] 服务已强制停止。"
+  return 0
 }
 
 cmd_restart() {
@@ -546,14 +562,30 @@ cmd_rotate_token() {
   check_node
   local revoke_all="${1:-0}"
   local auth_file="$CHAOXING_DATA_DIR/dashboard-auth.json"
+  local revoked_file="$CHAOXING_DATA_DIR/dashboard-revoked-tokens.json"
+  local was_running=0
+  if is_running; then
+    was_running=1
+    echo "[INFO] 检测到服务正在运行，先停止服务并确认已完全退出后再轮换令牌..."
+    if ! cmd_stop; then
+      echo "[ERROR] 无法停止正在运行的服务，已中止令牌轮换（未修改任何令牌或认证文件）。" >&2
+      exit 1
+    fi
+    if is_running; then
+      echo "[ERROR] 服务进程仍未退出，已中止令牌轮换（未修改任何令牌或认证文件）。" >&2
+      exit 1
+    fi
+  fi
   local new_token=""
-  new_token="$(AUTH_FILE="$auth_file" TOKEN_FILE="$TOKEN_FILE" REVOKE_ALL="$revoke_all" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
+  new_token="$(AUTH_FILE="$auth_file" REVOKED_FILE="$revoked_file" TOKEN_FILE="$TOKEN_FILE" REVOKE_ALL="$revoke_all" ENV_TOKEN="${DASHBOARD_ACCESS_TOKEN-}" node -e '
     const fs = require("fs");
     const crypto = require("crypto");
     const authFile = process.env.AUTH_FILE;
+    const revokedFile = process.env.REVOKED_FILE;
     const tokenFile = process.env.TOKEN_FILE;
     const envTok = String(process.env.ENV_TOKEN || "").trim();
     const revokeAll = process.env.REVOKE_ALL === "1" || process.env.REVOKE_ALL === "--revoke-sessions";
+    const MAX_REVOKED = 200;
 
     const snapshotFile = (filePath) => {
       if (!fs.existsSync(filePath)) return { existed: false, bytes: null };
@@ -584,15 +616,40 @@ cmd_rotate_token() {
         }
       } catch {}
     };
+    const mergeHashes = (...lists) => {
+      const out = [];
+      for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const h of list) {
+          if (typeof h === "string" && /^[0-9a-f]{64}$/i.test(h)) {
+            const norm = h.toLowerCase();
+            if (!out.includes(norm)) out.push(norm);
+          }
+        }
+      }
+      return out.slice(-MAX_REVOKED);
+    };
 
     let authSnap;
+    let revSnap;
     let tokSnap;
     try {
       authSnap = snapshotFile(authFile);
+      revSnap = snapshotFile(revokedFile);
       tokSnap = snapshotFile(tokenFile);
     } catch (err) {
       console.error("[ERROR] 轮换启动令牌前校验失败（未修改任何文件）: " + (err && err.message ? err.message : String(err)));
       process.exit(1);
+    }
+
+    let externalRevoked = [];
+    if (revSnap.existed && revSnap.bytes !== null) {
+      try {
+        const parsedRev = JSON.parse(revSnap.bytes.toString("utf8"));
+        if (parsedRev && typeof parsedRev === "object" && Array.isArray(parsedRev.revokedBootTokenHashes)) {
+          externalRevoked = parsedRev.revokedBootTokenHashes;
+        }
+      } catch {}
     }
 
     let state = { version: 1, bootTokenHash: "", bootTokenRotatedAt: Date.now(), sessions: [], shortcutTokens: [] };
@@ -615,11 +672,10 @@ cmd_rotate_token() {
 
     const tok = crypto.randomBytes(32).toString("hex");
     state.version = 2;
-    if (!Array.isArray(state.revokedLegacyBootTokenHashes)) state.revokedLegacyBootTokenHashes = [];
-    if (typeof state.bootTokenHash === "string" && state.bootTokenHash.length === 64 && !state.revokedLegacyBootTokenHashes.includes(state.bootTokenHash)) {
-      state.revokedLegacyBootTokenHashes.push(state.bootTokenHash);
-      if (state.revokedLegacyBootTokenHashes.length > 50) state.revokedLegacyBootTokenHashes = state.revokedLegacyBootTokenHashes.slice(-50);
-    }
+    const oldBootArr = (typeof state.bootTokenHash === "string" && /^[0-9a-f]{64}$/i.test(state.bootTokenHash))
+      ? [state.bootTokenHash]
+      : [];
+    state.revokedLegacyBootTokenHashes = mergeHashes(state.revokedLegacyBootTokenHashes, externalRevoked, oldBootArr);
     state.bootTokenHash = crypto.createHash("sha256").update(tok, "utf8").digest("hex");
     state.bootTokenRotatedAt = Date.now();
     if (typeof state.legacyMigrationCompletedAt !== "number") state.legacyMigrationCompletedAt = Date.now();
@@ -630,6 +686,12 @@ cmd_rotate_token() {
       state.shortcutTokens = state.shortcutTokens.filter((t) => t && t.internalHealthProbe === true);
     }
 
+    const revPayload = JSON.stringify({
+      version: 1,
+      updatedAt: Date.now(),
+      revokedBootTokenHashes: state.revokedLegacyBootTokenHashes,
+    }, null, 2) + "\n";
+
     try {
       writeAtomic(authFile, JSON.stringify(state, null, 2) + "\n");
     } catch (err) {
@@ -639,11 +701,21 @@ cmd_rotate_token() {
     }
 
     try {
+      writeAtomic(revokedFile, revPayload);
+    } catch (err) {
+      rollbackFile(authFile, authSnap);
+      rollbackFile(revokedFile, revSnap);
+      console.error("[ERROR] 写入 dashboard-revoked-tokens.json 失败，已完整回滚: " + (err && err.message ? err.message : String(err)));
+      process.exit(1);
+    }
+
+    try {
       writeAtomic(tokenFile, tok + "\n");
     } catch (err) {
       rollbackFile(authFile, authSnap);
+      rollbackFile(revokedFile, revSnap);
       rollbackFile(tokenFile, tokSnap);
-      console.error("[ERROR] 写入 dashboard-token.txt 失败，已完整回滚 dashboard-auth.json: " + (err && err.message ? err.message : String(err)));
+      console.error("[ERROR] 写入 dashboard-token.txt 失败，已完整回滚: " + (err && err.message ? err.message : String(err)));
       process.exit(1);
     }
 
@@ -656,11 +728,16 @@ cmd_rotate_token() {
     echo "[ERROR] 生成新启动令牌失败。" >&2
     exit 1
   fi
-  echo "[OK] 已更换启动令牌并更新哈希存储。"
+  echo "[OK] 已更换启动令牌并更新哈希存储与独立作废记录。"
   if [[ "$revoke_all" == "1" || "$revoke_all" == "--revoke-sessions" ]]; then
     echo "[OK] 已同步清空全部已登录设备会话及全部用户快捷指令令牌（仅保留内部只读健康探活令牌）。"
   fi
-  echo "[INFO] 若服务正在运行，请执行 bash scripts/instabox-start.sh restart 使新令牌生效。"
+  if [[ "$was_running" -eq 1 ]]; then
+    echo "[INFO] 正在使用新令牌重新启动服务..."
+    cmd_start
+  else
+    echo "[INFO] 服务当前未运行；启动时将直接加载新令牌：bash scripts/instabox-start.sh start"
+  fi
   echo "[INFO] 新配对入口链接（仅本次终端显示，不写入日志）:"
   echo "       ${PUBLIC_BASE_URL:-http://127.0.0.1:${DASHBOARD_PORT}}/?token=${new_token}"
 }

@@ -381,6 +381,123 @@ async function main() {
     assert.ok(writeFailErr, '新令牌文件写入失败时必须明确抛错，严禁静默吞错');
     console.log('  [PASS] 1d-1e. 旧环境变量令牌改为告警忽略（零明文、零崩溃、仍 401），新令牌写盘失败明确报错');
 
+    // 1f. 独立持久化作废记录：认证文件 dashboard-auth.json 损坏或删除时，绝不得重新接受已作废环境令牌；
+    //     作废记录缺失/损坏导致无法确认时，一律忽略环境令牌并自动生成新令牌
+    const revPersistDir = path.join(tmpDir, 'revoked-persist');
+    fs.mkdirSync(revPersistDir, { recursive: true });
+    const revAuthPath = path.join(revPersistDir, 'dashboard-auth.json');
+    const revTokPath = path.join(revPersistDir, 'dashboard-token.txt');
+    const revProbePath = path.join(revPersistDir, 'health-probe-token.txt');
+    const revStorePath = path.join(revPersistDir, 'dashboard-revoked-tokens.json');
+    const revOldTok = `rev_old_tok_${crypto.randomBytes(16).toString('hex')}`;
+    const revNewTokInit = `rev_init_tok_${crypto.randomBytes(16).toString('hex')}`;
+    fs.writeFileSync(revTokPath, `${revOldTok}\n`, { mode: 0o600 });
+    const revInitStore = new DashboardAuthStore({
+      filePath: revAuthPath,
+      legacyTokenFilePath: revTokPath,
+      healthProbeTokenFilePath: revProbePath,
+      envBootToken: revNewTokInit,
+      persistSessions: true,
+    });
+    assert.strictEqual(revInitStore.verifyBootToken(revOldTok), false);
+    assert.strictEqual(revInitStore.verifyBootToken(revNewTokInit), true);
+    assert.strictEqual(fs.existsSync(revStorePath), true, '作废记录必须独立持久化至 dashboard-revoked-tokens.json');
+    const revStoreRaw = fs.readFileSync(revStorePath, 'utf8');
+    assert.strictEqual(revStoreRaw.includes(revOldTok), false, '独立作废记录文件不得存明文令牌');
+    assert.strictEqual(revStoreRaw.includes(sha256Hex(revOldTok)), true, '独立作废记录文件必须包含已作废旧令牌哈希');
+
+    // 1f-1(a) 损坏 dashboard-auth.json（独立作废记录仍在）：带已作废 envBootToken 重启绝不接受旧令牌
+    fs.writeFileSync(revAuthPath, '{corrupt json!!!', { mode: 0o600 });
+    const corruptWithRevStore = new DashboardAuthStore({
+      filePath: revAuthPath,
+      legacyTokenFilePath: revTokPath,
+      healthProbeTokenFilePath: revProbePath,
+      envBootToken: revOldTok,
+      persistSessions: true,
+    });
+    const corruptWarnA = String(corruptWithRevStore.getIgnoredRevokedEnvTokenWarning() || '');
+    assert.ok(corruptWarnA, 'auth 文件损坏且传入已作废 env 令牌时必须记录告警');
+    assert.strictEqual(corruptWarnA.includes(revOldTok), false, '告警严禁包含明文令牌');
+    assert.strictEqual(corruptWithRevStore.verifyBootToken(revOldTok), false, 'auth 文件损坏后绝不得重新接受已作废 env 令牌');
+    assert.notStrictEqual(corruptWithRevStore.getInitialBootTokenForMemory(), revOldTok, '必须自动生成全新启动令牌');
+
+    // 1f-1(b) 损坏 dashboard-auth.json 且删除独立作废记录（无法确认状态）：带任意 envBootToken 必须忽略并生成新令牌
+    const unverifiedEnvA = `unverified_env_a_${crypto.randomBytes(16).toString('hex')}`;
+    fs.writeFileSync(revAuthPath, 'not-valid-json', { mode: 0o600 });
+    if (fs.existsSync(revStorePath)) fs.unlinkSync(revStorePath);
+    const corruptNoRevStore = new DashboardAuthStore({
+      filePath: revAuthPath,
+      legacyTokenFilePath: revTokPath,
+      healthProbeTokenFilePath: revProbePath,
+      envBootToken: unverifiedEnvA,
+      persistSessions: true,
+    });
+    const corruptWarnB = String(corruptNoRevStore.getIgnoredRevokedEnvTokenWarning() || '');
+    assert.ok(corruptWarnB, 'auth 文件损坏且无法确认作废记录时必须忽略 env 令牌并告警');
+    assert.strictEqual(corruptWarnB.includes(unverifiedEnvA), false, '告警严禁包含明文 env 令牌');
+    assert.strictEqual(corruptNoRevStore.verifyBootToken(unverifiedEnvA), false, 'auth 文件损坏无法确认时绝不得接受 env 令牌');
+    assert.ok(corruptNoRevStore.getInitialBootTokenForMemory() && corruptNoRevStore.getInitialBootTokenForMemory() !== unverifiedEnvA);
+
+    // 1f-2(a) 删除 dashboard-auth.json 与 dashboard-token.txt（仅留独立作废记录）：带已作废 envBootToken 重启仍必须拒绝
+    const delDir = path.join(tmpDir, 'revoked-delete');
+    fs.mkdirSync(delDir, { recursive: true });
+    const delAuthPath = path.join(delDir, 'dashboard-auth.json');
+    const delTokPath = path.join(delDir, 'dashboard-token.txt');
+    const delProbePath = path.join(delDir, 'health-probe-token.txt');
+    const delRevPath = path.join(delDir, 'dashboard-revoked-tokens.json');
+    const delOldTok = `del_old_tok_${crypto.randomBytes(16).toString('hex')}`;
+    fs.writeFileSync(delTokPath, `${delOldTok}\n`, { mode: 0o600 });
+    new DashboardAuthStore({
+      filePath: delAuthPath,
+      legacyTokenFilePath: delTokPath,
+      healthProbeTokenFilePath: delProbePath,
+      persistSessions: true,
+    });
+    assert.strictEqual(fs.existsSync(delRevPath), true, '迁移后必须生成独立作废记录文件');
+    fs.unlinkSync(delAuthPath);
+    fs.unlinkSync(delTokPath);
+    const afterDelAuthOnly = new DashboardAuthStore({
+      filePath: delAuthPath,
+      legacyTokenFilePath: delTokPath,
+      healthProbeTokenFilePath: delProbePath,
+      envBootToken: delOldTok,
+      persistSessions: true,
+    });
+    assert.ok(afterDelAuthOnly.getIgnoredRevokedEnvTokenWarning(), '删除 auth 文件后遇到已作废 env 令牌必须告警并忽略');
+    assert.strictEqual(afterDelAuthOnly.verifyBootToken(delOldTok), false, '删除 auth 文件后绝不得重新接受已作废 env 令牌');
+    assert.notStrictEqual(afterDelAuthOnly.getInitialBootTokenForMemory(), delOldTok, '删除 auth 文件后必须生成全新启动令牌');
+
+    // 1f-2(b) 删除 dashboard-auth.json 且独立作废记录损坏（无法确认）：带任意 envBootToken 必须忽略并生成新令牌
+    const unverifiedEnvB = `unverified_env_b_${crypto.randomBytes(16).toString('hex')}`;
+    fs.unlinkSync(delAuthPath);
+    fs.writeFileSync(delRevPath, '{broken_revoked', { mode: 0o600 });
+    const afterDelAndBrokenRev = new DashboardAuthStore({
+      filePath: delAuthPath,
+      legacyTokenFilePath: delTokPath,
+      healthProbeTokenFilePath: delProbePath,
+      envBootToken: unverifiedEnvB,
+      persistSessions: true,
+    });
+    assert.ok(afterDelAndBrokenRev.getIgnoredRevokedEnvTokenWarning(), '作废记录损坏无法确认时必须忽略 env 令牌并告警');
+    assert.strictEqual(afterDelAndBrokenRev.verifyBootToken(unverifiedEnvB), false, '作废记录损坏无法确认时绝不得接受 env 令牌');
+
+    // 1f-2(c) 删除 dashboard-auth.json 与 dashboard-revoked-tokens.json（仅留 health-probe-token.txt 历史痕迹，无法确认）：
+    //         带任意 envBootToken 必须忽略并生成新令牌
+    const unverifiedEnvC = `unverified_env_c_${crypto.randomBytes(16).toString('hex')}`;
+    fs.unlinkSync(delAuthPath);
+    if (fs.existsSync(delTokPath)) fs.unlinkSync(delTokPath);
+    if (fs.existsSync(delRevPath)) fs.unlinkSync(delRevPath);
+    const afterDelAuthAndRev = new DashboardAuthStore({
+      filePath: delAuthPath,
+      legacyTokenFilePath: delTokPath,
+      healthProbeTokenFilePath: delProbePath,
+      envBootToken: unverifiedEnvC,
+      persistSessions: true,
+    });
+    assert.ok(afterDelAuthAndRev.getIgnoredRevokedEnvTokenWarning(), '存在历史运行痕迹但 auth/作废文件缺失时无法确认，必须忽略 env 令牌并告警');
+    assert.strictEqual(afterDelAuthAndRev.verifyBootToken(unverifiedEnvC), false, '无法确认时绝不得接受 env 令牌');
+    console.log('  [PASS] 1f. 独立作废记录持久化：auth 文件损坏或删除（含作废记录损坏/缺失）均绝不接受已作废/未确认 env 令牌');
+
     // 2. 修改环境变量 DASHBOARD_ACCESS_TOKEN 后，旧启动令牌立即失效、新值立即生效
     const envDir = path.join(tmpDir, 'env-rotate');
     fs.mkdirSync(envDir, { recursive: true });
@@ -836,12 +953,199 @@ async function main() {
     assert.strictEqual(mismatchCombined.includes(urlsWrongTok), false, 'urls 不得打印不匹配的 token 文件内容');
     assert.strictEqual(mismatchCombined.includes(urlsStaleEnvTok), false, 'urls 不得打印已作废的 env 令牌');
     assert.ok(mismatchCombined.includes('rotate-token'), 'urls 失败时应指引用户执行 rotate-token');
-    console.log('  [PASS] 6. 严锁中止 + rotate-token 原子回滚 + urls 哈希核对与旧 env 告警通过');
 
-    // 7. 端到端真实升级回归：用 commit 753835a 的旧 scripts/instabox-start.sh 执行 update 升级到当前代码
+    // 6f-1. rotate-token 停不掉运行中进程时必须中止，不得修改任何令牌或认证文件
+    const stuckDir = path.join(shRoot, 'rotate-stuck-stop');
+    fs.mkdirSync(stuckDir, { recursive: true });
+    const stuckAuthPath = path.join(stuckDir, 'dashboard-auth.json');
+    const stuckTokPath = path.join(stuckDir, 'dashboard-token.txt');
+    const stuckPidPath = path.join(stuckDir, 'instabox.pid');
+    const stuckOrigAuth = JSON.stringify({
+      version: 2,
+      bootTokenHash: sha256Hex('stuck_orig_boot'),
+      bootTokenRotatedAt: 1000,
+      legacyMigrationCompletedAt: 1000,
+      sessions: [{ id: 'stuck_s1', secretHash: sha256Hex('stuck_sec1'), deviceLabel: 'iPhone', createdAt: 1, lastSeenAt: 1, expiresAt: Date.now() + 999999 }],
+      shortcutTokens: [],
+    }, null, 2) + '\n';
+    const stuckOrigTok = 'stuck_orig_boot\n';
+    fs.writeFileSync(stuckAuthPath, stuckOrigAuth, { mode: 0o600 });
+    fs.writeFileSync(stuckTokPath, stuckOrigTok, { mode: 0o600 });
+    fs.writeFileSync(stuckPidPath, '99999\n', { mode: 0o600 });
+    const stuckRes = spawnSync(
+      bashBin,
+      [
+        '-c',
+        'kill() { if [[ "$1" == "-0" ]]; then return 0; fi; return 1; }; export -f kill; ' +
+        `INSTABOX_STOP_MAX_WAIT_TICKS=2 INSTABOX_KILL_WAIT_TICKS=2 PATH="${toPosix(binWithPnpm)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(stuckDir)}" ` +
+        `bash "${toPosix(path.join(fakeScripts, 'instabox-start.sh'))}" rotate-token --revoke-sessions`,
+      ],
+      { encoding: 'utf8', timeout: 15_000 }
+    );
+    assert.notStrictEqual(stuckRes.status, 0, '服务无法停止时 rotate-token 必须非 0 中止');
+    assert.strictEqual(fs.readFileSync(stuckAuthPath, 'utf8'), stuckOrigAuth, '服务停不掉中止后 dashboard-auth.json 必须原样未改');
+    assert.strictEqual(fs.readFileSync(stuckTokPath, 'utf8'), stuckOrigTok, '服务停不掉中止后 dashboard-token.txt 必须原样未改');
+    assert.strictEqual(fs.existsSync(stuckPidPath), true, '服务停不掉时不得删除 instabox.pid 假装已停止');
+
+    // 7 准备：若 dist/main.cjs 缺失则由测试自行触发打包，同时校验 scripts/run-all-tests.js 会自动打包
     const bundlePath = path.join(rootDir, 'dist', 'main.cjs');
     const qrAssetPath = path.join(rootDir, 'dist', 'assets', 'qr-decoder.min.js');
-    assert.ok(fs.existsSync(bundlePath), `缺少 ${bundlePath}，请先运行 pnpm bundle`);
+    if (!fs.existsSync(bundlePath)) {
+      const autoBundleRes = spawnSync(
+        process.execPath,
+        [path.join(rootDir, 'scripts', 'bundle.js'), '--main-only'],
+        { cwd: rootDir, encoding: 'utf8' }
+      );
+      assert.strictEqual(autoBundleRes.status, 0, `测试自备打包失败: ${autoBundleRes.stderr}`);
+    }
+    assert.ok(fs.existsSync(bundlePath), `缺少 ${bundlePath}`);
+    const runAllScriptSrc = fs.readFileSync(path.join(rootDir, 'scripts', 'run-all-tests.js'), 'utf8');
+    assert.ok(
+      runAllScriptSrc.includes('scripts/bundle.js') || runAllScriptSrc.includes('\'bundle.js\''),
+      'scripts/run-all-tests.js (test:all) 必须在跑测试前自动执行打包'
+    );
+
+    // 6f-2. 服务真实运行时执行 rotate-token --revoke-sessions：先停旧进程再换令牌再拉起新进程，
+    //       旧进程不得覆盖新状态，重启后旧令牌/旧会话/旧快捷令牌均 401，新令牌可用
+    const liveRotPort = await getFreePort();
+    const liveRotRoot = path.join(tmpDir, 'live-rotate-running');
+    const liveRotRepo = path.join(liveRotRoot, 'repo');
+    const liveRotScripts = path.join(liveRotRepo, 'scripts');
+    const liveRotData = path.join(liveRotRoot, 'data');
+    const liveRotBin = path.join(liveRotRoot, 'bin');
+    fs.mkdirSync(liveRotScripts, { recursive: true });
+    fs.mkdirSync(path.join(liveRotRepo, 'dist', 'assets'), { recursive: true });
+    fs.mkdirSync(liveRotData, { recursive: true });
+    fs.mkdirSync(liveRotBin, { recursive: true });
+    const liveRotScriptFile = path.join(liveRotScripts, 'instabox-start.sh');
+    fs.copyFileSync(scriptPath, liveRotScriptFile);
+    fs.copyFileSync(bundlePath, path.join(liveRotRepo, 'dist', 'main.cjs'));
+    if (fs.existsSync(qrAssetPath)) {
+      fs.copyFileSync(qrAssetPath, path.join(liveRotRepo, 'dist', 'assets', 'qr-decoder.min.js'));
+    }
+    fs.writeFileSync(
+      path.join(liveRotBin, 'node'),
+      `#!/usr/bin/env bash\nexec "${realNode}" "$@"\n`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(liveRotData, 'instabox.env'),
+      [
+        'DASHBOARD_HOST=127.0.0.1',
+        `DASHBOARD_PORT=${liveRotPort}`,
+        `PUBLIC_BASE_URL=http://127.0.0.1:${liveRotPort}`,
+        'CHAOXING_ALLOW_EMPTY_START=1',
+      ].join('\n') + '\n',
+      { mode: 0o600 }
+    );
+    const liveRotEnvPrefix = `PATH="${toPosix(liveRotBin)}:/usr/bin:/bin" CHAOXING_DATA_DIR="${toPosix(liveRotData)}"`;
+    const liveRotBase = `http://127.0.0.1:${liveRotPort}`;
+    try {
+      const startRes = spawnSync(
+        bashBin,
+        ['-c', `${liveRotEnvPrefix} bash "${toPosix(liveRotScriptFile)}" start`],
+        { encoding: 'utf8', timeout: 20_000 }
+      );
+      assert.strictEqual(startRes.status, 0, `启动运行中测试服务失败: ${startRes.stdout}\n${startRes.stderr}`);
+      const oldPid = fs.readFileSync(path.join(liveRotData, 'instabox.pid'), 'utf8').trim();
+      assert.ok(/^\d+$/.test(oldPid), `应写入有效 PID，实际: ${oldPid}`);
+
+      const liveProbeFile = path.join(liveRotData, 'health-probe-token.txt');
+      let liveProbeTok = '';
+      const probeDeadline = Date.now() + 5000;
+      while (Date.now() < probeDeadline) {
+        if (fs.existsSync(liveProbeFile)) {
+          liveProbeTok = fs.readFileSync(liveProbeFile, 'utf8').trim();
+          if (liveProbeTok) break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(liveProbeTok, '运行中服务应生成 health-probe-token.txt');
+      assert.ok(await waitForHealth(`${liveRotBase}/api/health`, liveProbeTok, 6000), '运行中服务应通过健康探活');
+
+      const oldBootTok = fs.readFileSync(path.join(liveRotData, 'dashboard-token.txt'), 'utf8').trim();
+      const oldLoginRes = await httpReq(`${liveRotBase}/?token=${oldBootTok}`);
+      assert.strictEqual(oldLoginRes.statusCode, 302);
+      const oldSesCookie = extractSessionCookie(oldLoginRes.headers['set-cookie']);
+      assert.ok(oldSesCookie);
+      const oldScRes = await httpReq(`${liveRotBase}/api/auth/shortcut-tokens`, {
+        method: 'POST',
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${oldSesCookie}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '轮换前快捷令牌', scopes: ['keepalive'] }),
+      });
+      assert.strictEqual(oldScRes.statusCode, 200);
+      const oldScTok = JSON.parse(oldScRes.body).token;
+
+      // 在服务运行中执行 rotate-token --revoke-sessions：必须先停旧进程、换令牌、再重启新进程
+      const liveRotRes = spawnSync(
+        bashBin,
+        ['-c', `${liveRotEnvPrefix} bash "${toPosix(liveRotScriptFile)}" rotate-token --revoke-sessions`],
+        { encoding: 'utf8', timeout: 25_000 }
+      );
+      assert.strictEqual(
+        liveRotRes.status,
+        0,
+        `运行中执行 rotate-token --revoke-sessions 必须成功:\nSTDOUT:\n${liveRotRes.stdout}\nSTDERR:\n${liveRotRes.stderr}`
+      );
+      const rotTokMatch = /\/\?token=([0-9a-f]{32,})/.exec(liveRotRes.stdout);
+      assert.ok(rotTokMatch && rotTokMatch[1], `rotate-token 应输出新配对链接:\n${liveRotRes.stdout}`);
+      const newBootTok = rotTokMatch[1];
+      assert.notStrictEqual(newBootTok, oldBootTok, '轮换后新令牌必须与旧令牌不同');
+
+      const newPid = fs.readFileSync(path.join(liveRotData, 'instabox.pid'), 'utf8').trim();
+      assert.ok(/^\d+$/.test(newPid) && newPid !== oldPid, `rotate-token 必须重启出新进程 (old=${oldPid}, new=${newPid})`);
+
+      // 等 300ms 确认旧进程不会覆盖新状态
+      await new Promise((r) => setTimeout(r, 300));
+      const persistedAfterLiveRot = JSON.parse(fs.readFileSync(path.join(liveRotData, 'dashboard-auth.json'), 'utf8'));
+      assert.strictEqual(
+        persistedAfterLiveRot.bootTokenHash,
+        sha256Hex(newBootTok),
+        '运行中的旧进程不得覆盖新轮换的 dashboard-auth.json 状态'
+      );
+      const liveProbeAfter = fs.readFileSync(liveProbeFile, 'utf8').trim();
+      assert.ok(await waitForHealth(`${liveRotBase}/api/health`, liveProbeAfter, 6000), '轮换重启后新服务必须正常就绪');
+
+      assert.strictEqual((await httpReq(`${liveRotBase}/?token=${oldBootTok}`)).statusCode, 401, '重启后旧启动令牌必须 401');
+      assert.strictEqual(
+        (await httpReq(`${liveRotBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${oldSesCookie}` } })).statusCode,
+        401,
+        '重启后旧设备会话必须 401'
+      );
+      assert.strictEqual(
+        (await httpReq(`${liveRotBase}/api/keepalive?token=${oldScTok}&duration=15&scan=0`)).statusCode,
+        401,
+        '重启后旧用户快捷令牌必须 401'
+      );
+      const newLoginRes = await httpReq(`${liveRotBase}/?token=${newBootTok}`);
+      assert.strictEqual(newLoginRes.statusCode, 302, '重启后新启动令牌必须可正常登录');
+      const newSesCookie = extractSessionCookie(newLoginRes.headers['set-cookie']);
+      assert.strictEqual(
+        (await httpReq(`${liveRotBase}/api/overview`, { headers: { Cookie: `${SESSION_COOKIE_NAME}=${newSesCookie}` } })).statusCode,
+        200,
+        '重启后使用新令牌登录的会话访问 /api/overview 必须返回 200'
+      );
+    } finally {
+      spawnSync(
+        bashBin,
+        ['-c', `${liveRotEnvPrefix} bash "${toPosix(liveRotScriptFile)}" stop`],
+        { encoding: 'utf8', timeout: 12_000 }
+      );
+      const livePidFile = path.join(liveRotData, 'instabox.pid');
+      if (fs.existsSync(livePidFile)) {
+        const p = Number(fs.readFileSync(livePidFile, 'utf8').trim());
+        if (Number.isInteger(p) && p > 0) {
+          try {
+            process.kill(p, 'SIGKILL');
+          } catch {
+            // 进程已退出
+          }
+        }
+      }
+    }
+    console.log('  [PASS] 6. 严锁中止 + rotate-token 原子回滚/运行中先停后换再启/停不掉中止 + urls 哈希核对通过');
+
+    // 7. 端到端真实升级回归：用 commit 753835a 的旧 scripts/instabox-start.sh 执行 update 升级到当前代码
     const oldScriptRes = spawnSync('git', ['show', '753835a:scripts/instabox-start.sh'], {
       cwd: rootDir,
       encoding: 'utf8',

@@ -21,7 +21,8 @@ export const DEFAULT_LEGACY_MIGRATION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 保�
 const SHORTCUT_TOKEN_PREFIX = 'cxst_';
 const MAX_STORED_SESSIONS = 100;
 const MAX_STORED_SHORTCUT_TOKENS = 50;
-const MAX_REVOKED_LEGACY_HASHES = 50;
+const MAX_REVOKED_LEGACY_HASHES = 200;
+const REVOKED_TOKENS_FILENAME = 'dashboard-revoked-tokens.json';
 
 interface StoredDeviceSession {
   id: string;
@@ -91,6 +92,7 @@ export interface DashboardAuthStoreOptions {
   filePath?: string;
   legacyTokenFilePath?: string;
   healthProbeTokenFilePath?: string;
+  revokedTokensFilePath?: string;
   /** 仅用于无持久化单元测试或兼容路径的初始启动令牌 */
   initialBootToken?: string;
   /** 外部环境变量 / instabox.env 显式传入的 DASHBOARD_ACCESS_TOKEN */
@@ -136,6 +138,12 @@ const REVOKED_ENV_TOKEN_GUIDE =
   '（1）删除 data/instabox.env 或外部环境变量中的旧 DASHBOARD_ACCESS_TOKEN 行后重启（程序会自动维护全新令牌在 data/dashboard-token.txt，权限 0600）；' +
   '或（2）把它改为全新的高随机令牌后重启。安全获取新配对链接：云端运行 bash scripts/instabox-start.sh urls，本机查看 data/dashboard-token.txt（日志绝不打印明文）。';
 
+const UNVERIFIED_ENV_TOKEN_GUIDE =
+  '检测到认证状态或独立作废记录文件曾损坏/缺失，无法确认环境变量或 data/instabox.env 中的 DASHBOARD_ACCESS_TOKEN 是否已作废。' +
+  '为安全起见，已自动忽略该环境变量令牌并继续使用有效（或新生成）的启动令牌启动（旧令牌仍一律返回 401）。请按以下方式清理：' +
+  '（1）删除 data/instabox.env 或外部环境变量中的旧 DASHBOARD_ACCESS_TOKEN 行；' +
+  '或（2）改为全新高随机令牌后再重启。安全获取新配对链接：云端运行 bash scripts/instabox-start.sh urls，本机查看 data/dashboard-token.txt（权限 0600，日志绝不打印明文）。';
+
 function maskTokenPrefix(token: string): string {
   const raw = String(token || '').trim();
   if (raw.length <= 10) return `${raw.slice(0, 3)}***`;
@@ -170,6 +178,19 @@ function addUniqueHash(list: string[], hash: string): string[] {
   return next.slice(-MAX_REVOKED_LEGACY_HASHES);
 }
 
+function mergeUniqueHashes(...lists: Array<string[] | undefined>): string[] {
+  let out: string[] = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item === 'string' && /^[0-9a-f]{64}$/i.test(item)) {
+        out = addUniqueHash(out, item.toLowerCase());
+      }
+    }
+  }
+  return out;
+}
+
 export function parseDeviceLabel(userAgent?: string | null): string {
   const ua = String(userAgent || '').replace(/[\r\n\t]+/g, ' ').trim();
   if (!ua) return '未知设备';
@@ -197,6 +218,7 @@ export class DashboardAuthStore {
   private readonly filePath?: string;
   private readonly legacyTokenFilePath?: string;
   private readonly healthProbeTokenFilePath?: string;
+  private readonly revokedTokensFilePath?: string;
   private readonly persistSessions: boolean;
   private readonly revokeSessionsOnRestart: boolean;
   private readonly sessionTtlMs: number;
@@ -213,6 +235,9 @@ export class DashboardAuthStore {
     this.filePath = options.filePath;
     this.legacyTokenFilePath = options.legacyTokenFilePath;
     this.healthProbeTokenFilePath = options.healthProbeTokenFilePath;
+    this.revokedTokensFilePath = options.revokedTokensFilePath || (
+      this.filePath ? path.join(path.dirname(this.filePath), REVOKED_TOKENS_FILENAME) : undefined
+    );
     this.persistSessions = Boolean(options.persistSessions);
     this.revokeSessionsOnRestart = Boolean(options.revokeSessionsOnRestart);
     this.sessionTtlMs = Math.max(60_000, options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS);
@@ -274,47 +299,117 @@ export class DashboardAuthStore {
     return `${JSON.stringify(toPersist, null, 2)}\n`;
   }
 
+  private serializeRevokedStore(hashes?: string[]): string {
+    const clean = mergeUniqueHashes(hashes);
+    return `${JSON.stringify({
+      version: 1,
+      updatedAt: this.now(),
+      revokedBootTokenHashes: clean,
+    }, null, 2)}\n`;
+  }
+
+  private loadExternalRevokedHashes(): { hashes: string[]; existed: boolean; corrupted: boolean } {
+    if (!this.revokedTokensFilePath || !fs.existsSync(this.revokedTokensFilePath)) {
+      return { hashes: [], existed: false, corrupted: false };
+    }
+    try {
+      const stat = fs.statSync(this.revokedTokensFilePath);
+      if (!stat.isFile()) {
+        return { hashes: [], existed: true, corrupted: true };
+      }
+      const raw = fs.readFileSync(this.revokedTokensFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as { revokedBootTokenHashes?: unknown };
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.revokedBootTokenHashes)) {
+        backupCorruptFileSync(this.revokedTokensFilePath);
+        return { hashes: [], existed: true, corrupted: true };
+      }
+      return {
+        hashes: mergeUniqueHashes(parsed.revokedBootTokenHashes as string[]),
+        existed: true,
+        corrupted: false,
+      };
+    } catch {
+      try {
+        if (fs.statSync(this.revokedTokensFilePath).isFile()) {
+          backupCorruptFileSync(this.revokedTokensFilePath);
+        }
+      } catch {
+        // 忽略二次备份异常
+      }
+      return { hashes: [], existed: true, corrupted: true };
+    }
+  }
+
+  private hasCorruptAuthBackupInDir(): boolean {
+    if (!this.filePath) return false;
+    const dir = path.dirname(this.filePath);
+    const prefix = `${path.basename(this.filePath)}.corrupt.`;
+    try {
+      if (!fs.existsSync(dir)) return false;
+      return fs.readdirSync(dir).some((name) => name.startsWith(prefix));
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * 原子提交认证状态与可选的启动令牌文件：
-   * 先写盘成功后再切换内存状态；若第二步写令牌文件失败则回滚 auth 文件并抛错，确保内存零漂移。
+   * 原子提交认证状态、独立作废记录与可选的启动令牌文件：
+   * 任一步写盘失败则完整回滚前面已改/新建的文件并抛错，确保内存与磁盘零漂移。
    */
   private commitState(
     nextState: PersistedAuthState,
     options: { tokenFilePlain?: string; nextVolatileBootToken?: string } = {}
   ): void {
-    const hasFile = Boolean(this.filePath);
-    const hasTokenFile = Boolean(options.tokenFilePlain !== undefined && this.legacyTokenFilePath);
+    const writes: Array<{ filePath: string; content: string; label: string }> = [];
+    if (this.filePath) {
+      writes.push({ filePath: this.filePath, content: this.serializeState(nextState), label: '认证状态文件' });
+    }
+    if (this.revokedTokensFilePath) {
+      writes.push({
+        filePath: this.revokedTokensFilePath,
+        content: this.serializeRevokedStore(nextState.revokedLegacyBootTokenHashes),
+        label: '独立作废记录文件',
+      });
+    }
+    if (options.tokenFilePlain !== undefined && this.legacyTokenFilePath) {
+      writes.push({
+        filePath: this.legacyTokenFilePath,
+        content: `${options.tokenFilePlain}\n`,
+        label: '启动令牌文件',
+      });
+    }
 
-    let prevAuthBytes: Buffer | null = null;
-    let prevAuthExisted = false;
-    if (hasFile && this.filePath && fs.existsSync(this.filePath)) {
-      const stat = fs.statSync(this.filePath);
-      if (stat.isFile()) {
-        prevAuthExisted = true;
-        prevAuthBytes = fs.readFileSync(this.filePath);
+    const snapshots = writes.map((w) => {
+      if (fs.existsSync(w.filePath)) {
+        const stat = fs.statSync(w.filePath);
+        if (stat.isFile()) {
+          return { filePath: w.filePath, existed: true, bytes: fs.readFileSync(w.filePath) };
+        }
+        return { filePath: w.filePath, existed: true, bytes: null as Buffer | null };
       }
-    }
+      return { filePath: w.filePath, existed: false, bytes: null as Buffer | null };
+    });
 
-    if (hasFile && this.filePath) {
-      atomicWriteFileSync(this.filePath, this.serializeState(nextState), 0o600);
-    }
-
-    if (hasTokenFile && this.legacyTokenFilePath && options.tokenFilePlain !== undefined) {
+    const applied: number[] = [];
+    for (let i = 0; i < writes.length; i += 1) {
+      const w = writes[i];
       try {
-        atomicWriteFileSync(this.legacyTokenFilePath, `${options.tokenFilePlain}\n`, 0o600);
+        atomicWriteFileSync(w.filePath, w.content, 0o600);
+        applied.push(i);
       } catch (err: any) {
-        if (hasFile && this.filePath) {
+        for (let j = applied.length - 1; j >= 0; j -= 1) {
+          const snap = snapshots[applied[j]];
           try {
-            if (prevAuthExisted && prevAuthBytes !== null) {
-              atomicWriteFileSync(this.filePath, prevAuthBytes, 0o600);
-            } else if (!prevAuthExisted && fs.existsSync(this.filePath)) {
-              fs.unlinkSync(this.filePath);
+            if (snap.existed && snap.bytes !== null) {
+              atomicWriteFileSync(snap.filePath, snap.bytes, 0o600);
+            } else if (!snap.existed && fs.existsSync(snap.filePath)) {
+              fs.unlinkSync(snap.filePath);
             }
           } catch {
             // 回滚尽力而为，主异常仍向上抛出
           }
         }
-        throw new Error(`写入启动令牌文件失败：${String(err?.message || err)}`);
+        throw new Error(`写入${w.label}失败：${String(err?.message || err)}`);
       }
     }
 
@@ -339,6 +434,8 @@ export class DashboardAuthStore {
     const providedBoot = String(initialBootToken || '').trim();
     const fileBoot = this.readLegacyTokenFromFile();
     const envBootHash = envBootToken ? sha256Hex(envBootToken) : '';
+    const externalRevoked = this.loadExternalRevokedHashes();
+    let authFileCorrupted = false;
 
     if (this.filePath && fs.existsSync(this.filePath)) {
       let parsed: Partial<PersistedAuthState> | null = null;
@@ -348,14 +445,20 @@ export class DashboardAuthStore {
       } catch {
         backupCorruptFileSync(this.filePath);
         parsed = null;
+        authFileCorrupted = true;
       }
 
       if (
-        parsed &&
-        typeof parsed === 'object' &&
-        typeof parsed.bootTokenHash === 'string' &&
-        parsed.bootTokenHash.length === 64
+        !parsed ||
+        typeof parsed !== 'object' ||
+        typeof parsed.bootTokenHash !== 'string' ||
+        parsed.bootTokenHash.length !== 64
       ) {
+        if (!authFileCorrupted) {
+          backupCorruptFileSync(this.filePath);
+          authFileCorrupted = true;
+        }
+      } else {
         const loadedSessions: StoredDeviceSession[] = this.persistSessions && Array.isArray(parsed.sessions)
           ? parsed.sessions
             .filter(
@@ -401,9 +504,7 @@ export class DashboardAuthStore {
             }))
           : [];
 
-        let revokedHashes = Array.isArray(parsed.revokedLegacyBootTokenHashes)
-          ? parsed.revokedLegacyBootTokenHashes.filter((h) => typeof h === 'string' && h.length === 64)
-          : [];
+        let revokedHashes = mergeUniqueHashes(parsed.revokedLegacyBootTokenHashes, externalRevoked.hashes);
         const hasLegacyTokens = loadedShortcuts.some((t) => t.legacyMigrated);
         const alreadyMigrated =
           parsed.version === 2 &&
@@ -424,6 +525,9 @@ export class DashboardAuthStore {
           let effectiveEnvBoot = envBootToken;
           if (envBootHash && isHashInList(envBootHash, revokedHashes)) {
             this.ignoredRevokedEnvTokenWarning = REVOKED_ENV_TOKEN_GUIDE;
+            effectiveEnvBoot = '';
+          } else if (envBootToken && externalRevoked.corrupted) {
+            this.ignoredRevokedEnvTokenWarning = UNVERIFIED_ENV_TOKEN_GUIDE;
             effectiveEnvBoot = '';
           }
 
@@ -456,30 +560,41 @@ export class DashboardAuthStore {
           }
         } else if (envBootToken) {
           if (!timingSafeHexEqual(envBootHash, parsed.bootTokenHash)) {
-            // 显式修改了 DASHBOARD_ACCESS_TOKEN：旧启动令牌立即失效，新环境变量令牌立即生效
-            const nextState: PersistedAuthState = {
-              version: 2,
-              bootTokenHash: envBootHash,
-              bootTokenRotatedAt: now,
-              legacyMigrationCompletedAt: parsed.legacyMigrationCompletedAt,
-              revokedLegacyBootTokenHashes: addUniqueHash(revokedHashes, parsed.bootTokenHash),
-              sessions: loadedSessions,
-              shortcutTokens: loadedShortcuts,
-            };
-            this.commitState(nextState, {
-              tokenFilePlain: this.legacyTokenFilePath ? envBootToken : undefined,
-              nextVolatileBootToken: envBootToken,
-            });
-            return nextState;
+            if (externalRevoked.corrupted) {
+              // 独立作废记录损坏时无法确认新传入 env 令牌是否曾作废，保守忽略并保留当前有效启动令牌
+              this.ignoredRevokedEnvTokenWarning = UNVERIFIED_ENV_TOKEN_GUIDE;
+              if (fileBoot && timingSafeHexEqual(sha256Hex(fileBoot), parsed.bootTokenHash)) {
+                this.volatileBootToken = fileBoot;
+              } else if (providedBoot && timingSafeHexEqual(sha256Hex(providedBoot), parsed.bootTokenHash)) {
+                this.volatileBootToken = providedBoot;
+              }
+            } else {
+              // 显式修改了 DASHBOARD_ACCESS_TOKEN：旧启动令牌立即失效，新环境变量令牌立即生效
+              const nextState: PersistedAuthState = {
+                version: 2,
+                bootTokenHash: envBootHash,
+                bootTokenRotatedAt: now,
+                legacyMigrationCompletedAt: parsed.legacyMigrationCompletedAt,
+                revokedLegacyBootTokenHashes: addUniqueHash(revokedHashes, parsed.bootTokenHash),
+                sessions: loadedSessions,
+                shortcutTokens: loadedShortcuts,
+              };
+              this.commitState(nextState, {
+                tokenFilePlain: this.legacyTokenFilePath ? envBootToken : undefined,
+                nextVolatileBootToken: envBootToken,
+              });
+              return nextState;
+            }
+          } else {
+            this.volatileBootToken = envBootToken;
           }
-          this.volatileBootToken = envBootToken;
         } else if (fileBoot && timingSafeHexEqual(sha256Hex(fileBoot), parsed.bootTokenHash)) {
           this.volatileBootToken = fileBoot;
         } else if (providedBoot && timingSafeHexEqual(sha256Hex(providedBoot), parsed.bootTokenHash)) {
           this.volatileBootToken = providedBoot;
         }
 
-        return {
+        const loadedState: PersistedAuthState = {
           version: 2,
           bootTokenHash: parsed.bootTokenHash,
           bootTokenRotatedAt: Number(parsed.bootTokenRotatedAt) || now,
@@ -488,24 +603,47 @@ export class DashboardAuthStore {
           sessions: loadedSessions,
           shortcutTokens: loadedShortcuts,
         };
+        if (
+          this.revokedTokensFilePath &&
+          (!externalRevoked.existed || externalRevoked.corrupted || revokedHashes.length > externalRevoked.hashes.length)
+        ) {
+          this.commitState(loadedState);
+        }
+        return loadedState;
       }
     }
 
-    // 首次初始化（无 dashboard-auth.json）
-    let revokedHashes: string[] = [];
+    // 认证文件缺失或已损坏：合并独立作废记录；若存在历史运行痕迹或作废记录损坏导致无法确认，一律忽略 env 令牌并生成新令牌
+    let revokedHashes = mergeUniqueHashes(externalRevoked.hashes);
     let effectiveEnvBoot = envBootToken;
     let effectiveProvidedBoot = providedBoot;
+    const hasProbeHistory = Boolean(this.healthProbeTokenFilePath && fs.existsSync(this.healthProbeTokenFilePath));
+    const hasCorruptBackup = this.hasCorruptAuthBackupInDir();
+    // 只有认证文件损坏、独立作废记录损坏、或存在历史运行痕迹但独立作废记录缺失时，才属于“无法确认”
+    // 正常首次从旧版 dashboard-token.txt 升级（无损坏、无探活历史痕迹）时，已知旧令牌已在 revokedHashes 中，
+    // 仍拒绝旧令牌但允许管理员显式指定全新的 envBootToken
+    const hasUnverifiableHistory = Boolean(
+      authFileCorrupted ||
+      externalRevoked.corrupted ||
+      (!externalRevoked.existed && (hasProbeHistory || hasCorruptBackup))
+    );
+
     if (fileBoot && this.filePath) {
       // 存在旧版 dashboard-token.txt：立即作废旧令牌，绝不再创建 7 天过渡令牌！
       revokedHashes = addUniqueHash(revokedHashes, sha256Hex(fileBoot));
-      if (envBootHash && isHashInList(envBootHash, revokedHashes)) {
-        this.ignoredRevokedEnvTokenWarning = REVOKED_ENV_TOKEN_GUIDE;
-        effectiveEnvBoot = '';
-      }
-      if (effectiveProvidedBoot && isHashInList(sha256Hex(effectiveProvidedBoot), revokedHashes)) {
-        effectiveProvidedBoot = '';
-      }
       this.migratedLegacyToken = true;
+    }
+
+    if (envBootHash && isHashInList(envBootHash, revokedHashes)) {
+      this.ignoredRevokedEnvTokenWarning = REVOKED_ENV_TOKEN_GUIDE;
+      effectiveEnvBoot = '';
+    } else if (envBootToken && hasUnverifiableHistory) {
+      this.ignoredRevokedEnvTokenWarning = UNVERIFIED_ENV_TOKEN_GUIDE;
+      effectiveEnvBoot = '';
+    }
+
+    if (effectiveProvidedBoot && (isHashInList(sha256Hex(effectiveProvidedBoot), revokedHashes) || hasUnverifiableHistory)) {
+      effectiveProvidedBoot = '';
     }
 
     const bootToken = effectiveEnvBoot || effectiveProvidedBoot || crypto.randomBytes(32).toString('hex');
@@ -519,7 +657,7 @@ export class DashboardAuthStore {
       shortcutTokens: [],
     };
 
-    if (this.filePath || this.legacyTokenFilePath) {
+    if (this.filePath || this.legacyTokenFilePath || this.revokedTokensFilePath) {
       this.commitState(fresh, {
         tokenFilePlain: this.legacyTokenFilePath ? bootToken : undefined,
         nextVolatileBootToken: bootToken,

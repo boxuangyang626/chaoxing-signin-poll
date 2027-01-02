@@ -41,6 +41,19 @@ const totalStart = Date.now();
 
 console.log(`=== 开始运行全量自动化回归测试（共 ${testFiles.length} 个测试套件）===\n`);
 
+const bundleScript = path.join(rootDir, 'scripts', 'bundle.js');
+console.log('>>> 自动执行单文件打包（scripts/bundle.js）...');
+const bundleRes = spawnSync(process.execPath, [bundleScript], {
+  cwd: rootDir,
+  stdio: 'inherit',
+  env: process.env,
+});
+if (bundleRes.status !== 0) {
+  console.error(`[FAIL] 自动打包失败（exit=${bundleRes.status}），中止测试`);
+  process.exit(bundleRes.status || 1);
+}
+console.log('');
+
 for (const relPath of testFiles) {
   const fullPath = path.join(rootDir, relPath);
   if (!fs.existsSync(fullPath)) {
