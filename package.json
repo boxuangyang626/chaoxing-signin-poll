@@ -1,6 +1,6 @@
 {
   "name": "chaoxing-sign",
-  "version": "7.2.0",
+  "version": "7.2.1",
   "description": "超星学习通定时轮询自动签到与远程代签助手",
   "main": "build/main.js",
   "scripts": {

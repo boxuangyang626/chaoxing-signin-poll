@@ -4,7 +4,71 @@ import path from 'path';
 import { atomicWriteFileSync, getDataDir } from '../utils/storagePath';
 
 export const BACKUP_FORMAT_VERSION = 'chaoxing-signin-backup-v1';
-export const MIN_BACKUP_PASSPHRASE_LENGTH = 6;
+export const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
+export const MIN_LEGACY_BACKUP_PASSPHRASE_LENGTH = 6;
+
+const COMMON_WEAK_PASSPHRASE_RE =
+  /^(password|passw0rd|pass1234|qwerty|qwertyuiop|asdfgh|zxcvbn|admin|root|chaoxing|xuexitong|iloveyou|welcome|letmein|abc|test|demo|guest|user|student)[0-9!@#$%^&*._-]*$/i;
+
+const KEYBOARD_ROWS = ['1234567890', '0987654321', 'qwertyuiop', 'poiuytrewq', 'asdfghjkl', 'lkjhgfdsa', 'zxcvbnm', 'mnbvcxz'];
+
+function isSequentialOrKeyboardWeak(pwd: string): boolean {
+  const lower = pwd.toLowerCase();
+  // 检测连续递增/递减字符（覆盖纯数字序列与纯字母序列）
+  let ascSteps = 0;
+  let descSteps = 0;
+  for (let i = 1; i < lower.length; i += 1) {
+    const diff = lower.charCodeAt(i) - lower.charCodeAt(i - 1);
+    if (diff === 1) ascSteps += 1;
+    if (diff === -1) descSteps += 1;
+  }
+  const threshold = Math.max(5, Math.floor((lower.length - 1) * 0.7));
+  if (ascSteps >= threshold || descSteps >= threshold) {
+    return true;
+  }
+
+  // 检测键盘相邻行序列占比过高（例如 qwertyuiop12）
+  for (const row of KEYBOARD_ROWS) {
+    for (let len = row.length; len >= 6; len -= 1) {
+      for (let start = 0; start <= row.length - len; start += 1) {
+        const sub = row.slice(start, start + len);
+        if (lower.includes(sub) && len >= lower.length - 3) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function validateNewBackupPassphrase(passphrase: string): void {
+  const pwd = String(passphrase || '');
+  const trimmed = pwd.trim();
+  if (pwd.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
+    throw new Error(`加密口令长度不能少于 ${MIN_BACKUP_PASSPHRASE_LENGTH} 位`);
+  }
+  if (trimmed.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
+    throw new Error(`加密口令有效长度不能少于 ${MIN_BACKUP_PASSPHRASE_LENGTH} 位（请勿用首尾空格凑位）`);
+  }
+
+  const uniqueChars = new Set(Array.from(trimmed));
+  if (uniqueChars.size < 4) {
+    throw new Error('加密口令过于简单（字符重复度过高），请更换为至少 12 位强口令');
+  }
+
+  let categories = 0;
+  if (/[a-z]/.test(trimmed)) categories += 1;
+  if (/[A-Z]/.test(trimmed)) categories += 1;
+  if (/[0-9]/.test(trimmed)) categories += 1;
+  if (/[^a-zA-Z0-9\s]/.test(trimmed)) categories += 1;
+  if (categories < 2) {
+    throw new Error('加密口令复杂度不足：请至少包含大小写字母、数字、符号中的两类');
+  }
+
+  if (COMMON_WEAK_PASSPHRASE_RE.test(trimmed) || isSequentialOrKeyboardWeak(trimmed)) {
+    throw new Error('检测到常见弱口令或连续键盘序列，请更换为更安全的 12 位以上口令');
+  }
+}
 
 export const ALLOWED_BACKUP_FILES = [
   'storage.json',
@@ -74,9 +138,7 @@ export function encryptBackupSnapshot(
   passphrase: string
 ): EncryptedBackupEnvelope {
   const pwd = String(passphrase || '');
-  if (pwd.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
-    throw new Error(`加密口令长度不能少于 ${MIN_BACKUP_PASSPHRASE_LENGTH} 位`);
-  }
+  validateNewBackupPassphrase(pwd);
 
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
@@ -112,8 +174,8 @@ export function decryptBackupSnapshot(
   passphrase: string
 ): BackupPlainBundle {
   const pwd = String(passphrase || '');
-  if (pwd.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
-    throw new Error(`解密口令长度不能少于 ${MIN_BACKUP_PASSPHRASE_LENGTH} 位`);
+  if (pwd.length < MIN_LEGACY_BACKUP_PASSPHRASE_LENGTH) {
+    throw new Error(`解密口令长度不能少于 ${MIN_LEGACY_BACKUP_PASSPHRASE_LENGTH} 位`);
   }
   if (!envelope || envelope.format !== BACKUP_FORMAT_VERSION || envelope.cipher !== 'aes-256-gcm') {
     throw new Error('不支持的备份快照格式或版本');
@@ -172,21 +234,165 @@ export function exportEncryptedDataDirBackup(options: {
   );
 }
 
-export function importEncryptedDataDirBackup(options: {
+const OBJECT_ROOT_JSON_FILES = new Set<string>([
+  'storage.json',
+  'schedule-hints.json',
+  'device-profile.json',
+  'schedule-reminder-state.json',
+  'homework-radar.json',
+  'helper.json',
+]);
+
+export function validateBackupBundleFiles(files: unknown): Array<[string, string]> {
+  if (!files || typeof files !== 'object' || Array.isArray(files)) {
+    throw new Error('备份快照文件集合结构非法：必须是对象');
+  }
+  const entries = Object.entries(files as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new Error('备份快照不包含任何可恢复的数据文件');
+  }
+
+  const validated: Array<[string, string]> = [];
+  for (const [name, content] of entries) {
+    if (
+      !name ||
+      name.includes('/') ||
+      name.includes('\\') ||
+      name.includes('..') ||
+      !ALLOWED_BACKUP_FILE_SET.has(name)
+    ) {
+      throw new Error(`备份快照包含非白名单或非法文件名：${name}`);
+    }
+    if (typeof content !== 'string') {
+      throw new Error(`备份快照文件内容类型非法：${name}`);
+    }
+
+    if (name.endsWith('.json')) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(content);
+      } catch (err: any) {
+        throw new Error(`备份快照 JSON 文件校验失败（${name}）：${err?.message || err}`);
+      }
+      if (parsed === null || typeof parsed !== 'object') {
+        throw new Error(`备份快照 JSON 文件结构非法（${name}）：根节点必须是对象或数组`);
+      }
+      if (OBJECT_ROOT_JSON_FILES.has(name) && Array.isArray(parsed)) {
+        throw new Error(`备份快照 JSON 文件结构非法（${name}）：根节点必须是对象`);
+      }
+    } else if (name.endsWith('.jsonl')) {
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        let parsedLine: unknown;
+        try {
+          parsedLine = JSON.parse(line);
+        } catch (err: any) {
+          throw new Error(`备份快照 JSONL 文件校验失败（${name} 第 ${i + 1} 行）：${err?.message || err}`);
+        }
+        if (parsedLine === null || typeof parsedLine !== 'object' || Array.isArray(parsedLine)) {
+          throw new Error(`备份快照 JSONL 文件结构非法（${name} 第 ${i + 1} 行）：每行必须是 JSON 对象`);
+        }
+      }
+    }
+
+    validated.push([name, content]);
+  }
+
+  return validated;
+}
+
+export interface ImportBackupOptions {
   envelope: EncryptedBackupEnvelope;
   passphrase: string;
   dataDir?: string;
-}): { restoredFiles: string[]; exportedAt: string; appVersion: string } {
+  writeFileImpl?: (filePath: string, content: string | Buffer, mode?: number) => void;
+  rollbackWriteFileImpl?: (filePath: string, content: string | Buffer, mode?: number) => void;
+  rollbackUnlinkImpl?: (filePath: string) => void;
+}
+
+interface SnapshotPlanItem {
+  name: string;
+  dest: string;
+  content: string;
+  existed: boolean;
+  originalContent: Buffer | null;
+  originalMode: number;
+}
+
+export function importEncryptedDataDirBackup(
+  options: ImportBackupOptions
+): { restoredFiles: string[]; exportedAt: string; appVersion: string } {
   const bundle = decryptBackupSnapshot(options.envelope, options.passphrase);
-  const dir = options.dataDir || getDataDir();
+  const validatedEntries = validateBackupBundleFiles(bundle.files);
+  const resolvedDir = path.resolve(options.dataDir || getDataDir());
+  fs.mkdirSync(resolvedDir, { recursive: true });
+
+  // 写前全量目标路径校验与旧文件快照捕获（任一异常直接中止，磁盘 0 写入）
+  const plan: SnapshotPlanItem[] = [];
+  for (const [name, content] of validatedEntries) {
+    const dest = path.resolve(resolvedDir, name);
+    if (path.dirname(dest) !== resolvedDir || path.basename(dest) !== name) {
+      throw new Error(`备份快照目标路径非法：${name}`);
+    }
+
+    let existed = false;
+    let originalContent: Buffer | null = null;
+    let originalMode = 0o600;
+    try {
+      const stat = fs.lstatSync(dest);
+      if (stat.isSymbolicLink() || stat.isDirectory()) {
+        throw new Error(`备份恢复目标不是普通文件（拒绝覆写）：${name}`);
+      }
+      existed = true;
+      originalContent = fs.readFileSync(dest);
+      originalMode = (stat.mode & 0o777) || 0o600;
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    plan.push({ name, dest, content, existed, originalContent, originalMode });
+  }
+
+  const writeFn = options.writeFileImpl || atomicWriteFileSync;
+  const rollbackWriteFn = options.rollbackWriteFileImpl || atomicWriteFileSync;
+  const rollbackUnlinkFn = options.rollbackUnlinkImpl || fs.unlinkSync;
+  const touched: SnapshotPlanItem[] = [];
   const restoredFiles: string[] = [];
 
-  for (const [name, content] of Object.entries(bundle.files)) {
-    if (!ALLOWED_BACKUP_FILE_SET.has(name)) continue;
-    if (typeof content !== 'string') continue;
-    const dest = path.join(dir, name);
-    atomicWriteFileSync(dest, content, 0o600);
-    restoredFiles.push(name);
+  for (const item of plan) {
+    // 先记录到 touched，确保当前文件即便写入半截后抛错也能被完整回滚
+    touched.push(item);
+    try {
+      writeFn(item.dest, item.content, 0o600);
+      restoredFiles.push(item.name);
+    } catch (writeErr: any) {
+      const rollbackErrors: string[] = [];
+      for (let i = touched.length - 1; i >= 0; i -= 1) {
+        const prev = touched[i];
+        try {
+          if (prev.existed && prev.originalContent !== null) {
+            rollbackWriteFn(prev.dest, prev.originalContent, prev.originalMode);
+          } else if (fs.existsSync(prev.dest)) {
+            rollbackUnlinkFn(prev.dest);
+          }
+        } catch (rbErr: any) {
+          rollbackErrors.push(`${prev.name}: ${rbErr?.message || rbErr}`);
+        }
+      }
+      const writeMsg = String(writeErr?.message || writeErr);
+      if (rollbackErrors.length > 0) {
+        throw new Error(
+          `备份恢复写入 ${item.name} 失败（${writeMsg}），且部分文件回滚失败：${rollbackErrors.join('；')}`
+        );
+      }
+      throw new Error(
+        `备份恢复写入 ${item.name} 失败（${writeMsg}），已自动完整回滚全部已变更文件`
+      );
+    }
   }
 
   return {

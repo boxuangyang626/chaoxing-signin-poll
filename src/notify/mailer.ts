@@ -139,14 +139,33 @@ export function sendEmail(args: EmailRenderInput & { mailing: MailConfig }): Pro
         subject: rendered.subject,
         html: rendered.html,
       },
-      (err) => {
+      (err, info: any) => {
+        transporter.close();
         if (err) {
           console.error('[邮件推送失败]', err.message);
-          transporter.close();
           resolve(false);
           return;
         }
-        transporter.close();
+        if (!info || typeof info !== 'object') {
+          resolve(false);
+          return;
+        }
+        const responseStr = typeof info.response === 'string' ? info.response.trim() : '';
+        const hasAccepted = Array.isArray(info.accepted);
+        if (!responseStr && !hasAccepted) {
+          resolve(false);
+          return;
+        }
+        if (responseStr && !/\b250\b/.test(responseStr)) {
+          console.error('[邮件推送未被 SMTP 250 受理]', responseStr);
+          resolve(false);
+          return;
+        }
+        if (hasAccepted && info.accepted.length === 0) {
+          console.error('[邮件推送无有效接收方]');
+          resolve(false);
+          return;
+        }
         resolve(true);
       }
     );

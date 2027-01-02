@@ -19,6 +19,17 @@ const testFiles = [
   'build/test/stage11-v70-stage3.test.js',
   'build/test/stage12-blast-radius.test.js',
   'build/test/stage13-assistant-guide.test.js',
+  'build/test/stage14-auth-sessions.test.js',
+  'build/test/stage14-update-lockfile.test.js',
+  'build/test/stage14-homework-cache-safety.test.js',
+  'build/test/stage14-notify-delivery-cooldown.test.js',
+  'build/test/stage14-backup-atomic-rollback.test.js',
+  'build/test/stage14-version-sync.test.js',
+  'build/test/stage14-backup-passphrase.test.js',
+  'build/test/stage14-homework-multiaccount.test.js',
+  'build/test/stage14-homework-timezone.test.js',
+  'build/test/stage14-homework-stable-id.test.js',
+  'build/test/stage14-homework-status-parse.test.js',
 ];
 
 let passed = 0;

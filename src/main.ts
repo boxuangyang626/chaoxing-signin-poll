@@ -1,5 +1,4 @@
-import crypto from 'crypto';
-import fs from 'fs';
+import path from 'path';
 import { blue, green, red, yellow } from 'kolorist';
 import prompts from 'prompts';
 import { AttendanceLedger } from './core/attendanceLedger';
@@ -22,11 +21,12 @@ import { RelayHandlers, ScoutRelayCoordinator } from './core/scoutRelay';
 import { SelfUpdater } from './core/selfUpdater';
 import { SignedStoreManager } from './core/stateStore';
 import { AsyncTaskRunner } from './core/taskRunner';
+import { createRuntimeDashboardAuthStore } from './dashboard/authStore';
 import { createRuntimeDashboardProvider, RuntimeAccountState } from './dashboard/provider';
 import { DEFAULT_DASHBOARD_PORT, LocalDashboardServer } from './dashboard/server';
 import { SignHelperServer } from './helper/gateway';
 import { resolveBarkTarget } from './notify/bark';
-import { NotifierHub } from './notify/hub';
+import { NotificationRetryQueue, NotifierHub } from './notify/hub';
 import { validateLocationCoords } from './protocol/actions/location';
 import { fetchCourseScheduleFromApi, ScheduleStore } from './protocol/actions/schedule';
 import {
@@ -42,13 +42,13 @@ import { clearAccountCookieJar, destroyHttpAgents } from './protocol/request';
 import { getJsonObject, getStoredUser, storeUser } from './utils/file';
 import { addressPrompts, monitorPromptsQuestions, PromptsOptions } from './utils/prompts';
 import { maskPhone } from './utils/redact';
-import { atomicWriteFileSync, resolveRuntimeWritePath } from './utils/storagePath';
+import { atomicWriteFileSync, getDataDir } from './utils/storagePath';
 
 if (!process.env.TZ) {
   process.env.TZ = 'Asia/Shanghai';
 }
 
-const APP_VERSION = 'v7.2.0';
+const APP_VERSION = 'v7.2.1';
 const COURSE_INTERVAL_MS = (() => {
   const raw = Number(process.env.CHAOXING_COURSE_INTERVAL_MS);
   return Number.isFinite(raw) && raw >= 200 ? Math.round(raw) : 900;
@@ -86,49 +86,13 @@ function readPublicBaseUrlFromEnv(): string | undefined {
   return undefined;
 }
 
-function resolveDashboardTokens(cloudMode: boolean): {
-  bootToken?: string;
-  sessionToken?: string;
-} {
-  const envToken = String(process.env.DASHBOARD_ACCESS_TOKEN || '').trim();
-  if (envToken) {
-    const sessionToken = crypto
-      .createHmac('sha256', envToken)
-      .update('chaoxing-dashboard-session-v1')
-      .digest('hex');
-    return { bootToken: envToken, sessionToken };
-  }
-
-  if (!cloudMode) {
-    return {};
-  }
-
-  const tokenPath = resolveRuntimeWritePath('dashboard-token.txt');
-  let persisted = '';
-  try {
-    if (fs.existsSync(tokenPath)) {
-      persisted = fs.readFileSync(tokenPath, 'utf8').trim();
-    }
-  } catch {
-    persisted = '';
-  }
-
-  if (!persisted) {
-    persisted = crypto.randomBytes(32).toString('hex');
-    try {
-      atomicWriteFileSync(tokenPath, `${persisted}\n`, 0o600);
-    } catch (err: any) {
-      console.log(
-        yellow(`[云端看板] 持久化访问令牌写入失败，本次启动将使用内存令牌: ${err?.message || err}`)
-      );
-    }
-  }
-
-  const sessionToken = crypto
-    .createHmac('sha256', persisted)
-    .update('chaoxing-dashboard-session-v1')
-    .digest('hex');
-  return { bootToken: persisted, sessionToken };
+function resolveDashboardAuth(cloudMode: boolean) {
+  const authStore = createRuntimeDashboardAuthStore({
+    cloudMode,
+    envToken: process.env.DASHBOARD_ACCESS_TOKEN,
+    revokeSessionsOnRestart: process.env.DASHBOARD_REVOKE_SESSIONS_ON_RESTART === '1',
+  });
+  return authStore;
 }
 
 function sleepInterruptible(
@@ -706,10 +670,23 @@ async function hydrateAccount(rawUser: {
     ...buildSchedulerTimingConfig(primaryConfig.schedule),
   });
   const scheduleReminder = new ScheduleReminderManager();
+  const notifyRetryQueue = new NotificationRetryQueue({
+    filePath: path.join(getDataDir(), 'schedule-notify-queue.json'),
+  });
+  const markScheduleReminderAccepted = (dedupeKey: string) => {
+    const m = /^schedule:([^:]+):(.*)$/.exec(dedupeKey);
+    if (m) {
+      scheduleReminder.markNotified(m[1] as any, m[2]);
+    }
+  };
 
   const checkAndNotifyScheduleReminder = async (): Promise<void> => {
     try {
       if (accounts.length === 0) return;
+      await notifyRetryQueue.flushDue(primaryNotifierHub, Date.now(), (dedupeKey, outcome) => {
+        markScheduleReminderAccepted(dedupeKey);
+        console.log(green(`[${formatTime()}] [通知补发成功] ${outcome.summaryText}`));
+      });
       const allCourses = deduplicateCourses(accounts.flatMap((a) => a.courses));
       const evalRes = scheduleReminder.evaluate({
         strictScheduleMode: Boolean(primaryConfig.schedule?.strictScheduleMode),
@@ -724,15 +701,26 @@ async function hydrateAccount(rawUser: {
         (dashboardServer ? dashboardServer.getBaseUrl() : '');
       const scheduleUrl = base ? `${base.replace(/\/+$/, '')}/?tab=schedule` : undefined;
       console.log(yellow(`[${formatTime()}] [课表催更提醒] ${evalRes.title}：${evalRes.message}`));
-      await primaryNotifierHub.notify({
-        level: 'warn',
+      const event = {
+        level: 'warn' as const,
         title: `【请更新课表】${evalRes.title}`,
         body: evalRes.message,
         actionUrl: scheduleUrl,
         actionLabel: '一键去导入课表',
         group: 'chaoxing-schedule',
-      });
-      scheduleReminder.markNotified(evalRes.reason, evalRes.fingerprint);
+      };
+      const outcome = await primaryNotifierHub.notifyWithOutcome(event);
+      const dedupeKey = `schedule:${evalRes.reason}:${evalRes.fingerprint}`;
+      if (outcome.status === 'accepted') {
+        scheduleReminder.markNotified(evalRes.reason, evalRes.fingerprint);
+        notifyRetryQueue.remove(dedupeKey);
+        console.log(green(`[${formatTime()}] [课表催更提醒] ${outcome.summaryText}`));
+      } else if (outcome.status === 'failed') {
+        notifyRetryQueue.enqueue(dedupeKey, event, outcome.summaryText);
+        console.log(yellow(`[${formatTime()}] [课表催更提醒] ${outcome.summaryText}，暂不进入 72h 冷却，已加入补发队列`));
+      } else {
+        console.log(yellow(`[${formatTime()}] [课表催更提醒] ${outcome.summaryText}，暂不进入 72h 冷却`));
+      }
     } catch {
       // 催更检测异常不阻断主循环
     }
@@ -982,7 +970,23 @@ async function hydrateAccount(rawUser: {
     const dashHost = cloudModeAtBoot
       ? String(process.env.DASHBOARD_HOST || '').trim() || '0.0.0.0'
       : '127.0.0.1';
-    const dashTokens = resolveDashboardTokens(cloudModeAtBoot);
+    const dashAuthStore = resolveDashboardAuth(cloudModeAtBoot);
+    if (cloudModeAtBoot && dashAuthStore.wasLegacyTokenMigrated()) {
+      console.log(
+        yellow(
+          '[云端看板][安全升级] 已将旧 dashboard-token.txt 降级为 7 天过渡快捷指令令牌（仅允许 /api/keepalive 与 /api/health），请尽快在 PWA 设置页创建专用 cxst_ 令牌并替换快捷指令。'
+        )
+      );
+    }
+    const initialShortcutToken = dashAuthStore.consumeInitialShortcutToken();
+    if (cloudModeAtBoot && initialShortcutToken) {
+      try {
+        const scPath = path.join(getDataDir(), 'shortcut-token-initial.txt');
+        atomicWriteFileSync(scPath, `${initialShortcutToken}\n`, 0o600);
+      } catch {
+        // 忽略首次快捷令牌文件写入失败
+      }
+    }
 
     const loginOrRefreshAccount = async (req: {
       phone: string;
@@ -1215,26 +1219,33 @@ async function hydrateAccount(rawUser: {
       provider,
       cloudMode: cloudModeAtBoot,
       publicBaseUrl: publicBaseUrlAtBoot,
-      bootToken: dashTokens.bootToken,
-      sessionToken: dashTokens.sessionToken,
+      authStore: dashAuthStore,
+      allowLegacyBootTokenApi: false,
       helperRequestHandler: (req, res) => helperServer.handleExternalRequest(req, res),
     });
     try {
       const info = await dash.start();
       dashboardServer = dash;
       if (cloudModeAtBoot) {
-        const baseForShortcut = publicBaseUrlAtBoot || dash.getBaseUrl();
-        const keepaliveShortcutUrl = `${baseForShortcut}/api/keepalive?token=${dash.getBootToken()}&duration=45&scan=1`;
+        const baseForPrint = publicBaseUrlAtBoot || dash.getBaseUrl();
         console.log(
           green(
-            `[云端看板] PWA 移动控制台已就绪（监听 ${info.host}:${info.port}，单端口托管代签 + IP 失败限流保护）`
+            `[云端看板] PWA 移动控制台已就绪（监听 ${info.host}:${info.port}，按设备独立会话 + 单端口托管代签 + IP 失败限流保护）`
           )
         );
-        console.log(blue(`[云端看板] iPhone Safari / PWA 入口链接: ${info.launchUrl}`));
-        console.log(blue(`[云端看板] iPhone 快捷指令保活唤醒链接: ${keepaliveShortcutUrl}`));
+        console.log(blue(`[云端看板] 控制台基地址（不含明文令牌）: ${baseForPrint}`));
+        console.log(
+          blue('[云端看板] 安全保护：明文令牌不写入启动日志；如需获取配对入口或管理令牌，请在终端运行: bash scripts/instabox-start.sh urls')
+        );
       } else {
-        console.log(green('[本地看板] Apple HIG 健康度看板已就绪（仅本机 127.0.0.1 可访问，绝不暴露公网）'));
-        console.log(blue(`[本地看板] 浏览器打开一次性引导链接: ${info.launchUrl}`));
+        const localUrlFile = path.join(getDataDir(), 'local-launch-url.txt');
+        try {
+          atomicWriteFileSync(localUrlFile, `${info.launchUrl}\n`, 0o600);
+        } catch {
+          // 忽略写盘异常
+        }
+        console.log(green('[本地看板] Apple HIG 健康度看板已就绪（仅本机 127.0.0.1 可访问，按设备独立会话）'));
+        console.log(blue(`[本地看板] 本机地址: ${dash.getBaseUrl()}（一次性配对链接已安全写入 ${localUrlFile}，权限 600，不输出到日志）`));
       }
     } catch (err: any) {
       console.log(yellow(`[本地看板] 启动失败（端口 ${dashPort} 可能被占用）: ${err?.message || err}`));

@@ -1813,9 +1813,14 @@ export function createRuntimeDashboardProvider(deps: RuntimeDashboardDeps): Dash
         { notifierHub: deps.notifierHub(), force: true }
       );
       const snapshot = deps.homeworkRadar.getSnapshot();
+      const message = !res.ok
+        ? `同步失败（已保留上次缓存的 ${snapshot.items.length} 条待办）：${res.errorSummary || '网络或登录态异常'}`
+        : res.partialFailure
+          ? `已巡检 ${res.scannedCourses} 门课程，部分接口失败已保留旧缓存，当前共 ${snapshot.items.length} 条待办（${res.errorSummary || ''}）`
+          : `已巡检 ${res.scannedCourses} 门在修课程，发现 ${snapshot.items.length} 条未交作业/待考 DDL`;
       return {
         ok: res.ok,
-        message: `已巡检 ${res.scannedCourses} 门在修课程，发现 ${snapshot.items.length} 条未交作业/待考 DDL`,
+        message,
         snapshot,
       };
     },

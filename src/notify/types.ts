@@ -18,11 +18,23 @@ export interface NotificationEvent {
   group?: string;
 }
 
+export type NotifyDeliveryState = 'accepted' | 'failed' | 'unconfigured';
+
 export interface NotifyChannelResult {
   channel: string;
   ok: boolean;
   latencyMs: number;
+  accepted?: boolean;
+  deliveryState?: NotifyDeliveryState;
   error?: string;
+}
+
+export interface NotifyDeliverySummary {
+  status: NotifyDeliveryState;
+  acceptedChannels: string[];
+  failedChannels: string[];
+  summaryText: string;
+  results: NotifyChannelResult[];
 }
 
 export interface NotifyChannelHealth {

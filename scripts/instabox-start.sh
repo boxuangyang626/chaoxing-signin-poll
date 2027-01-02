@@ -200,20 +200,31 @@ is_running() {
 print_urls() {
   local base_url="${PUBLIC_BASE_URL:-http://127.0.0.1:${DASHBOARD_PORT}}"
   local token="${DASHBOARD_ACCESS_TOKEN}"
+  local sc_file="$CHAOXING_DATA_DIR/shortcut-token-initial.txt"
+  local sc_token=""
+  if [[ -f "$sc_file" ]]; then
+    sc_token="$(tr -d '[:space:]' < "$sc_file")"
+  fi
 
   echo "============================================================"
-  echo "  超星自动签到云端控制台 · 快捷链接"
+  echo "  超星自动签到云端控制台 · 配对入口与快捷指令链接"
   echo "============================================================"
-  echo "1) iPhone Safari PWA 入口链接："
+  echo "1) iPhone Safari PWA 配对入口链接（仅用于换取设备独立 Cookie）："
   echo "   ${base_url}/?token=${token}"
   echo ""
-  echo "2) iPhone 快捷指令唤醒链接（拉起并高频扫描 45 分钟）："
-  echo "   ${base_url}/api/keepalive?token=${token}&duration=45&scan=1"
+  if [[ -n "$sc_token" ]]; then
+    echo "2) iPhone 快捷指令唤醒链接（使用受限 cxst_ 专用令牌，可随时在 PWA 撤销）："
+    echo "   ${base_url}/api/keepalive?token=${sc_token}&duration=45&scan=1"
+  else
+    echo "2) iPhone 快捷指令唤醒链接："
+    echo "   请在 PWA「设置 -> 设备会话与快捷令牌」创建受限 cxst_ 专用令牌"
+    echo "   模板: ${base_url}/api/keepalive?token=<你的cxst_令牌>&duration=45&scan=1"
+  fi
   echo ""
-  echo "3) 健康探活链接："
-  echo "   ${base_url}/api/health?token=${token}"
+  echo "3) 提示：如已在 PWA 更换过启动令牌，请以 PWA 展示的新链接为准，或执行："
+  echo "   bash scripts/instabox-start.sh rotate-token"
   echo ""
-  echo "安全提示：在 InstaBox 暴露 ${DASHBOARD_PORT} 端口时建议使用 --private 私有端口，与 Token 叠加双层防护。"
+  echo "安全提示：明文令牌不会写入 instabox.log；在 InstaBox 暴露 ${DASHBOARD_PORT} 端口时建议使用 --private 私有端口。"
   if [[ -z "${PUBLIC_BASE_URL-}" ]]; then
     echo "配置提示：当前未设置 PUBLIC_BASE_URL，已临时显示本地地址。"
     echo "          请写入 $ENV_FILE，例如："
@@ -231,7 +242,7 @@ cmd_start() {
     local pid
     pid="$(get_pid)"
     echo "[INFO] 服务已在运行中 (PID: $pid, 端口: ${DASHBOARD_HOST}:${DASHBOARD_PORT})。"
-    print_urls
+    echo "[INFO] 安全保护：后台启动不输出明文令牌；如需查看配对链接，请手动运行: bash scripts/instabox-start.sh urls"
     return 0
   fi
 
@@ -263,9 +274,7 @@ cmd_start() {
   echo "[OK] 服务已启动 (PID: $pid)"
   echo "[INFO] 数据目录: $CHAOXING_DATA_DIR"
   echo "[INFO] 日志文件: $LOG_FILE"
-  if [[ "${INSTABOX_QUIET_URLS:-0}" != "1" ]]; then
-    print_urls
-  fi
+  echo "[INFO] 安全保护：明文令牌不写入启动日志；如需查看入口与快捷指令链接，请手动运行: bash scripts/instabox-start.sh urls"
 }
 
 cmd_fg() {
@@ -281,7 +290,7 @@ cmd_fg() {
   fi
 
   ensure_bundle
-  print_urls
+  echo "[INFO] 安全保护：启动日志不输出明文令牌；如需获取配对链接请另开终端执行: bash scripts/instabox-start.sh urls"
   echo "[INFO] 正在前台启动（按 Ctrl+C 停止）..."
   cd "$REPO_DIR"
   exec node "$BUNDLE_ENTRY"
@@ -335,7 +344,10 @@ cmd_update() {
 
   echo "[UPDATE] 正在同步依赖并重新打包..."
   if command -v pnpm >/dev/null 2>&1; then
-    pnpm install --frozen-lockfile || pnpm install
+    if ! pnpm install --frozen-lockfile; then
+      echo "[ERROR] 依赖锁校验失败（pnpm-lock.yaml 与 package.json 不一致或网络异常），已安全中止更新，未重启服务。" >&2
+      exit 1
+    fi
     pnpm bundle
   elif command -v npm >/dev/null 2>&1; then
     npm run bundle
@@ -364,11 +376,20 @@ cmd_status() {
     echo "运行状态 : RUNNING (PID: $pid)"
 
     local health_url="http://127.0.0.1:${DASHBOARD_PORT}/api/health"
+    local probe_file="$CHAOXING_DATA_DIR/health-probe-token.txt"
+    local probe_token="$DASHBOARD_ACCESS_TOKEN"
+    if [[ -f "$probe_file" ]]; then
+      local saved_probe
+      saved_probe="$(tr -d '[:space:]' < "$probe_file")"
+      if [[ -n "$saved_probe" ]]; then
+        probe_token="$saved_probe"
+      fi
+    fi
     local health_resp=""
     if command -v curl >/dev/null 2>&1; then
-      health_resp="$(printf 'header = "X-Dashboard-Token: %s"\n' "$DASHBOARD_ACCESS_TOKEN" | curl -fsS --max-time 2 -K - "$health_url" 2>/dev/null || true)"
+      health_resp="$(printf 'header = "X-Dashboard-Token: %s"\n' "$probe_token" | curl -fsS --max-time 2 -K - "$health_url" 2>/dev/null || true)"
     elif command -v node >/dev/null 2>&1; then
-      health_resp="$(node -e "fetch(process.argv[1],{headers:{'X-Dashboard-Token':process.env.DASHBOARD_ACCESS_TOKEN||''},signal:AbortSignal.timeout(2000)}).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>{})" "$health_url" 2>/dev/null || true)"
+      health_resp="$(PROBE_TOKEN="$probe_token" node -e "fetch(process.argv[1],{headers:{'X-Dashboard-Token':process.env.PROBE_TOKEN||''},signal:AbortSignal.timeout(2000)}).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>{})" "$health_url" 2>/dev/null || true)"
     fi
 
     if [[ -n "$health_resp" ]]; then
@@ -402,6 +423,60 @@ cmd_urls() {
   print_urls
 }
 
+cmd_rotate_token() {
+  setup_env
+  check_node
+  local revoke_all="${1:-0}"
+  local auth_file="$CHAOXING_DATA_DIR/dashboard-auth.json"
+  local new_token
+  new_token="$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")"
+  (
+    umask 077
+    printf '%s\n' "$new_token" > "$TOKEN_FILE"
+  )
+  chmod 600 "$TOKEN_FILE"
+  AUTH_FILE="$auth_file" NEW_TOKEN="$new_token" REVOKE_ALL="$revoke_all" node -e '
+    const fs = require("fs");
+    const crypto = require("crypto");
+    const file = process.env.AUTH_FILE;
+    const tok = process.env.NEW_TOKEN;
+    const revokeAll = process.env.REVOKE_ALL === "1" || process.env.REVOKE_ALL === "--revoke-sessions";
+    let state = { version: 1, bootTokenHash: "", bootTokenRotatedAt: Date.now(), sessions: [], shortcutTokens: [] };
+    if (fs.existsSync(file)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          state = parsed;
+        } else {
+          throw new Error("invalid root structure");
+        }
+      } catch (err) {
+        const bak = file + ".corrupt." + Date.now() + ".bak";
+        try {
+          fs.copyFileSync(file, bak);
+          console.error("[WARN] dashboard-auth.json 已损坏，已备份到: " + bak + " (" + (err && err.message ? err.message : String(err)) + ")");
+        } catch {}
+      }
+    }
+    state.version = 1;
+    state.bootTokenHash = crypto.createHash("sha256").update(tok, "utf8").digest("hex");
+    state.bootTokenRotatedAt = Date.now();
+    if (!Array.isArray(state.sessions)) state.sessions = [];
+    if (!Array.isArray(state.shortcutTokens)) state.shortcutTokens = [];
+    if (revokeAll) state.sessions = [];
+    const tmp = file + ".tmp." + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  '
+  echo "[OK] 已更换启动令牌并更新哈希存储。"
+  if [[ "$revoke_all" == "1" || "$revoke_all" == "--revoke-sessions" ]]; then
+    echo "[OK] 已同步清空全部已登录设备会话。"
+  fi
+  echo "[INFO] 若服务正在运行，请执行 bash scripts/instabox-start.sh restart 使新令牌生效。"
+  echo "[INFO] 新配对入口链接（仅本次终端显示，不写入日志）:"
+  echo "       ${PUBLIC_BASE_URL:-http://127.0.0.1:${DASHBOARD_PORT}}/?token=${new_token}"
+}
+
 usage() {
   cat <<'EOF'
 用法: bash scripts/instabox-start.sh [命令]
@@ -414,7 +489,8 @@ usage() {
   update    拉取最新代码、重新打包并平滑重启（不触碰 data/ 与账号配置）
   status    查看进程状态、端口、健康探活与最近日志
   logs      实时查看日志（tail -f）
-  urls      重新打印 PWA 入口、快捷指令唤醒与探活链接
+  urls          重新打印 PWA 配对入口与快捷指令链接（仅终端显示，不写日志）
+  rotate-token  更换启动令牌（加 --revoke-sessions 同时清空全部设备会话）
 
 可选环境变量（也可写入 $CHAOXING_DATA_DIR/instabox.env）:
   PUBLIC_BASE_URL          InstaBox 暴露后的公网 HTTPS 域名
@@ -450,6 +526,9 @@ case "$ACTION" in
     ;;
   urls)
     cmd_urls
+    ;;
+  rotate-token)
+    cmd_rotate_token "${2:-0}"
     ;;
   -h|--help|help)
     usage

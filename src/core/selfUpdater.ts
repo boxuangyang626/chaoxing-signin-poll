@@ -60,7 +60,9 @@ const KEEP_LOG_BYTES = 64 * 1024;
 export function sanitizeUpdateLogLine(line: string): string {
   let out = String(line || '').replace(/https?:\/\/[^\s"'<>]+/gi, (m) => maskUrlToken(m));
   out = out.replace(/([?&](?:access_token|token|key|secret|sign|auth)=)[^&#\s]+/gi, '$1***');
-  out = out.replace(/(\b(?:DASHBOARD_ACCESS_TOKEN|Authorization|Bearer|X-Dashboard-Token)\s*[:=]\s*)[^\s,;]+/gi, '$1***');
+  out = out.replace(/(\b(?:DASHBOARD_ACCESS_TOKEN|Authorization|Bearer|X-Dashboard-Token|bootToken)\s*[:=]\s*)[^\s,;]+/gi, '$1***');
+  out = out.replace(/(\bcx_dash_session=)[^;\s,"']+/gi, '$1***');
+  out = out.replace(/\bcxst_[A-Za-z0-9_-]+/g, 'cxst_***');
   return out;
 }
 

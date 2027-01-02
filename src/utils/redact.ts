@@ -116,5 +116,7 @@ export function sanitizeCpolarLogLine(line: string): string {
     .replace(/("User"\\?:\\?")[^"\\]+/gi, '$1***')
     .replace(/(authtoken[=:\s"']+)[^\s"',}]+/gi, '$1***')
     .replace(/("AuthToken"\\?:\\?")[^"\\]+/gi, '$1***')
+    .replace(/(\bcx_dash_session=)[^;\s,"']+/gi, '$1***')
+    .replace(/\bcxst_[A-Za-z0-9_-]+/g, 'cxst_***')
     .replace(/(token[=:\s"']+)[^\s"',}]+/gi, '$1***');
 }

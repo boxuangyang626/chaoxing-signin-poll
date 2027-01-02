@@ -177,26 +177,51 @@ export class BarkNotifier implements NotifierProvider {
         };
       }
 
-      if (response.body.trim()) {
-        try {
-          const parsed = JSON.parse(response.body);
-          if (parsed && typeof parsed.code === 'number' && parsed.code !== 200) {
-            const safeMsg = redactSensitiveText(String(parsed.message || '推送失败'), [this.target.deviceKey]);
-            return {
-              channel: this.name,
-              ok: false,
-              latencyMs,
-              error: `Bark 返回码 ${parsed.code}: ${safeMsg}`,
-            };
-          }
-        } catch {
-          // 非 JSON 响应且状态码为 2xx 时按成功处理
-        }
+      const rawBody = response.body.trim();
+      if (!rawBody) {
+        return {
+          channel: this.name,
+          ok: false,
+          accepted: false,
+          deliveryState: 'failed',
+          latencyMs,
+          error: 'Bark 返回空响应体，无法确认是否已受理',
+        };
+      }
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        const safeSnippet = redactSensitiveText(rawBody.slice(0, 160), [this.target.deviceKey]);
+        return {
+          channel: this.name,
+          ok: false,
+          accepted: false,
+          deliveryState: 'failed',
+          latencyMs,
+          error: `Bark 返回非 JSON 响应（可能是错误页或反代拦截）: ${safeSnippet}`,
+        };
+      }
+
+      if (!parsed || typeof parsed !== 'object' || parsed.code !== 200) {
+        const codeText = parsed && typeof parsed === 'object' && parsed.code !== undefined ? String(parsed.code) : '缺失';
+        const safeMsg = redactSensitiveText(String(parsed?.message || '推送未被受理'), [this.target.deviceKey]);
+        return {
+          channel: this.name,
+          ok: false,
+          accepted: false,
+          deliveryState: 'failed',
+          latencyMs,
+          error: `Bark 返回码 ${codeText}: ${safeMsg}`,
+        };
       }
 
       return {
         channel: this.name,
         ok: true,
+        accepted: true,
+        deliveryState: 'accepted',
         latencyMs,
       };
     } catch (err: any) {

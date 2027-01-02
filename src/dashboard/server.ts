@@ -10,11 +10,17 @@ import {
   AssistantUndoResult,
 } from '../core/assistantGuide';
 import { CourseAttendanceSummary } from '../core/attendanceLedger';
-import { EncryptedBackupEnvelope } from '../core/backupSnapshot';
+import { EncryptedBackupEnvelope, validateNewBackupPassphrase } from '../core/backupSnapshot';
 import { AcademicDdlItem } from '../core/homeworkRadar';
 import { NextScheduledWindowInfo } from '../core/scheduler';
 import { SelfUpdateTriggerResult, SystemUpdateStatus } from '../core/selfUpdater';
 import { getUserManualPayload, UserManualPayload } from '../core/userManual';
+import {
+  ALL_SHORTCUT_SCOPES,
+  DashboardAuthStore,
+  parseDeviceLabel,
+  ShortcutTokenScope,
+} from './authStore';
 import { AddressItem, validateLocationCoords } from '../protocol/actions/location';
 import { maskSecret, maskUrlToken } from '../utils/redact';
 import { buildManifestJson, buildServiceWorkerJs, getAppleTouchIconPng } from './pwaAssets';
@@ -350,6 +356,10 @@ export interface WidgetSummaryResponse {
 export interface AcademicRadarSnapshot {
   enabled: boolean;
   lastScanAt: string | null;
+  lastAttemptAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
+  consecutiveFailures?: number;
   items: AcademicDdlItem[];
 }
 
@@ -419,6 +429,8 @@ export interface LocalDashboardServerOptions {
   provider: DashboardDataProvider;
   bootToken?: string;
   sessionToken?: string;
+  authStore?: DashboardAuthStore;
+  allowLegacyBootTokenApi?: boolean;
   maxSseClients?: number;
   sseHeartbeatMs?: number;
   maxBodyBytes?: number;
@@ -815,8 +827,10 @@ export class LocalDashboardServer {
   private readonly requestedHost: string;
   private readonly port: number;
   private readonly provider: DashboardDataProvider;
-  private readonly bootToken: string;
-  private readonly sessionToken: string;
+  private readonly authStore: DashboardAuthStore;
+  private readonly allowLegacyBootTokenApi: boolean;
+  private bootToken: string;
+  private readonly legacySessionToken?: string;
   private readonly maxSseClients: number;
   private readonly sseHeartbeatMs: number;
   private readonly maxBodyBytes: number;
@@ -860,8 +874,22 @@ export class LocalDashboardServer {
 
     this.port = options.port !== undefined ? options.port : DEFAULT_DASHBOARD_PORT;
     this.provider = options.provider;
-    this.bootToken = options.bootToken || crypto.randomBytes(32).toString('hex');
-    this.sessionToken = options.sessionToken || crypto.randomBytes(32).toString('hex');
+    if (options.authStore) {
+      this.authStore = options.authStore;
+      this.bootToken = options.bootToken || options.authStore.getInitialBootTokenForMemory() || crypto.randomBytes(32).toString('hex');
+      this.allowLegacyBootTokenApi = Boolean(options.allowLegacyBootTokenApi);
+      this.legacySessionToken = undefined;
+    } else {
+      const initialBoot = options.bootToken || crypto.randomBytes(32).toString('hex');
+      this.authStore = new DashboardAuthStore({
+        initialBootToken: initialBoot,
+        persistSessions: false,
+      });
+      this.bootToken = initialBoot;
+      // 仅在未传入 authStore 且未显式禁用兼容开关时保留旧测试单测兼容路径
+      this.allowLegacyBootTokenApi = options.allowLegacyBootTokenApi ?? true;
+      this.legacySessionToken = options.sessionToken || undefined;
+    }
     this.maxSseClients = Math.max(1, options.maxSseClients ?? DEFAULT_MAX_SSE_CLIENTS);
     this.sseHeartbeatMs = Math.max(1000, options.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS);
     this.maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES);
@@ -1106,44 +1134,180 @@ export class LocalDashboardServer {
     }
   }
 
-  private buildSessionCookieHeader(req: IncomingMessage): string {
+  private buildSessionCookieHeader(req: IncomingMessage, sessionSecret: string): string {
     const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
       .split(',')[0]
       .trim()
       .toLowerCase();
     const isSecure = Boolean(this.publicBaseUrl?.startsWith('https://')) || forwardedProto === 'https';
     if (isSecure) {
-      return `${SESSION_COOKIE_NAME}=${encodeURIComponent(this.sessionToken)}; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000; Path=/`;
+      return `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionSecret)}; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000; Path=/`;
     }
-    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(this.sessionToken)}; HttpOnly; SameSite=Strict; Path=/`;
+    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionSecret)}; HttpOnly; SameSite=Strict; Path=/`;
+  }
+
+  private buildClearSessionCookieHeader(req: IncomingMessage): string {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const isSecure = Boolean(this.publicBaseUrl?.startsWith('https://')) || forwardedProto === 'https';
+    return `${SESSION_COOKIE_NAME}=; HttpOnly;${isSecure ? ' Secure;' : ''} SameSite=${isSecure ? 'Lax' : 'Strict'}; Max-Age=0; Path=/`;
+  }
+
+  private extractExplicitToken(req: IncomingMessage, urlObj?: URL): string {
+    const headerRaw = req.headers['x-dashboard-token'];
+    const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
+    if (headerToken && String(headerToken).trim()) {
+      return String(headerToken).trim();
+    }
+    const queryToken = urlObj?.searchParams.get('token');
+    if (queryToken && queryToken.trim()) {
+      return queryToken.trim();
+    }
+    return '';
+  }
+
+  private resolveShortcutScopeForPath(pathname: string): ShortcutTokenScope | null {
+    switch (pathname) {
+      case '/api/keepalive':
+        return 'keepalive';
+      case '/api/health':
+        return 'health';
+      case '/api/widget':
+        return 'widget';
+      case '/api/quick-intake':
+        return 'quick_intake';
+      default:
+        return null;
+    }
+  }
+
+  private authenticateRequest(
+    req: IncomingMessage,
+    pathname: string,
+    urlObj?: URL
+  ): {
+    ok: boolean;
+    authType: 'session' | 'shortcut' | 'legacy_boot' | 'none';
+    sessionId?: string;
+    shortcutTokenId?: string;
+    statusCode?: 401 | 403;
+    errorCode?: 'unauthorized' | 'forbidden_scope';
+    message?: string;
+  } {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieVal = cookies[SESSION_COOKIE_NAME];
+    if (cookieVal) {
+      const sesCheck = this.authStore.verifySession(cookieVal);
+      if (sesCheck.valid && sesCheck.sessionId) {
+        return { ok: true, authType: 'session', sessionId: sesCheck.sessionId };
+      }
+      if (this.allowLegacyBootTokenApi && this.legacySessionToken && timingSafeTokenEqual(cookieVal, this.legacySessionToken)) {
+        return { ok: true, authType: 'session', sessionId: 'legacy-session' };
+      }
+    }
+
+    const explicitToken = this.extractExplicitToken(req, urlObj);
+    if (explicitToken) {
+      const requiredScope = this.resolveShortcutScopeForPath(pathname);
+      const isAuthAdminRoute = pathname.startsWith('/api/auth/');
+
+      // 优先检查受限快捷指令令牌（含 A1 迁移的 7 天过渡令牌）
+      if (!isAuthAdminRoute) {
+        const scCheck = this.authStore.verifyShortcutToken(explicitToken, requiredScope || undefined);
+        if (scCheck.valid) {
+          return { ok: true, authType: 'shortcut', shortcutTokenId: scCheck.tokenId };
+        }
+        if (scCheck.matchedToken) {
+          if (scCheck.reason === 'forbidden_scope') {
+            // 若是迁移的旧令牌且显式开启了旧测试兼容模式，回退兼容；否则严格 403 拒绝越权！
+            if (!(this.allowLegacyBootTokenApi && this.authStore.verifyBootToken(explicitToken))) {
+              return {
+                ok: false,
+                authType: 'none',
+                statusCode: 403,
+                errorCode: 'forbidden_scope',
+                message: '当前令牌权限不足，仅允许访问其授权的快捷指令接口',
+              };
+            }
+          } else {
+            return {
+              ok: false,
+              authType: 'none',
+              statusCode: 401,
+              errorCode: 'unauthorized',
+              message: scCheck.reason === 'expired' ? '快捷指令令牌已过期，请在后台重新生成' : '快捷指令令牌已被撤销',
+            };
+          }
+        }
+      }
+
+      // 兼容模式（仅限旧单元测试未传 authStore 时）：允许 bootToken 调非 /api/auth/ 接口
+      if (
+        this.allowLegacyBootTokenApi &&
+        !isAuthAdminRoute &&
+        (this.authStore.verifyBootToken(explicitToken) ||
+          (this.legacySessionToken && timingSafeTokenEqual(explicitToken, this.legacySessionToken)))
+      ) {
+        return { ok: true, authType: 'legacy_boot' };
+      }
+
+      // 若是显式尝试用令牌调用 /api/auth/* 管理接口：仅已验证的有效非会话令牌返回 403，伪造/未知/无效令牌一律返回 401 以触发 IP 限流
+      if (isAuthAdminRoute) {
+        const isKnownValidBoot = this.authStore.verifyBootToken(explicitToken);
+        const scCheck = this.authStore.verifyShortcutToken(explicitToken, 'health');
+        const isKnownValidShortcut = Boolean(scCheck.matchedToken && scCheck.reason !== 'invalid' && scCheck.reason !== 'revoked' && scCheck.reason !== 'expired');
+        const isKnownValidLegacySession = Boolean(
+          this.allowLegacyBootTokenApi &&
+          this.legacySessionToken &&
+          timingSafeTokenEqual(explicitToken, this.legacySessionToken)
+        );
+        if (isKnownValidBoot || isKnownValidShortcut || isKnownValidLegacySession) {
+          return {
+            ok: false,
+            authType: 'none',
+            statusCode: 403,
+            errorCode: 'forbidden_scope',
+            message: '设备会话与令牌管理接口仅允许已登录的浏览器/PWA 设备会话访问',
+          };
+        }
+        return {
+          ok: false,
+          authType: 'none',
+          statusCode: 401,
+          errorCode: 'unauthorized',
+          message: '未通过看板鉴权，请从启动链接或正确令牌访问',
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      authType: 'none',
+      statusCode: 401,
+      errorCode: 'unauthorized',
+      message: '未通过看板鉴权，请从启动链接或正确令牌访问',
+    };
   }
 
   private hasExplicitTokenAuth(req: IncomingMessage, urlObj?: URL): boolean {
-    const headerRaw = req.headers['x-dashboard-token'];
-    const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
+    const explicitToken = this.extractExplicitToken(req, urlObj);
+    if (!explicitToken) return false;
+    const scCheck = this.authStore.verifyShortcutToken(explicitToken, 'keepalive');
+    if (scCheck.valid) return true;
     if (
-      timingSafeTokenEqual(headerToken, this.sessionToken) ||
-      timingSafeTokenEqual(headerToken, this.bootToken)
-    ) {
-      return true;
-    }
-    const queryToken = urlObj?.searchParams.get('token');
-    if (
-      queryToken &&
-      (timingSafeTokenEqual(queryToken, this.bootToken) ||
-        timingSafeTokenEqual(queryToken, this.sessionToken))
+      this.allowLegacyBootTokenApi &&
+      (this.authStore.verifyBootToken(explicitToken) ||
+        (this.legacySessionToken && timingSafeTokenEqual(explicitToken, this.legacySessionToken)))
     ) {
       return true;
     }
     return false;
   }
 
-  private isAuthenticated(req: IncomingMessage, urlObj?: URL): boolean {
-    const cookies = parseCookies(req.headers.cookie);
-    if (timingSafeTokenEqual(cookies[SESSION_COOKIE_NAME], this.sessionToken)) {
-      return true;
-    }
-    return this.hasExplicitTokenAuth(req, urlObj);
+  private isAuthenticated(req: IncomingMessage, pathname: string, urlObj?: URL): boolean {
+    return this.authenticateRequest(req, pathname, urlObj).ok;
   }
 
   private writeJson(
@@ -1258,27 +1422,30 @@ export class LocalDashboardServer {
       }
 
       if (pathname.startsWith('/api/')) {
-        if (!this.isAuthenticated(req, urlObj)) {
-          const bannedNow = this.recordAuthFailure(clientIp);
-          if (bannedNow) {
-            this.writeJson(
-              res,
-              429,
-              { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
-              nonce
-            );
-            return;
+        const auth = this.authenticateRequest(req, pathname, urlObj);
+        if (!auth.ok) {
+          if (auth.statusCode === 401) {
+            const bannedNow = this.recordAuthFailure(clientIp);
+            if (bannedNow) {
+              this.writeJson(
+                res,
+                429,
+                { ok: false, error: 'too_many_requests', message: '鉴权失败次数过多，请 5 分钟后再试' },
+                nonce
+              );
+              return;
+            }
           }
           this.writeJson(
             res,
-            401,
-            { ok: false, error: 'unauthorized', message: '未通过看板鉴权，请从启动链接或正确令牌访问' },
+            auth.statusCode || 401,
+            { ok: false, error: auth.errorCode || 'unauthorized', message: auth.message || '未通过看板鉴权' },
             nonce
           );
           return;
         }
         this.clearAuthFailure(clientIp);
-        await this.handleApiRoute(req, res, method, pathname, urlObj, nonce);
+        await this.handleApiRoute(req, res, method, pathname, urlObj, nonce, auth);
         return;
       }
 
@@ -1310,13 +1477,15 @@ export class LocalDashboardServer {
 
     if (urlObj.searchParams.has('token')) {
       const tokenParam = urlObj.searchParams.get('token');
-      if (timingSafeTokenEqual(tokenParam, this.bootToken)) {
+      if (this.authStore.verifyBootToken(tokenParam)) {
         this.clearAuthFailure(clientIp);
+        const deviceLabel = parseDeviceLabel(String(req.headers['user-agent'] || ''));
+        const created = this.authStore.createSession(deviceLabel);
         const redirectTarget = safeTab ? `/?tab=${encodeURIComponent(safeTab)}` : '/';
         res.writeHead(302, {
           ...buildSecurityHeaders(nonce),
           'Location': redirectTarget,
-          'Set-Cookie': this.buildSessionCookieHeader(req),
+          'Set-Cookie': this.buildSessionCookieHeader(req, created.sessionSecret),
         });
         res.end();
         return;
@@ -1344,7 +1513,7 @@ export class LocalDashboardServer {
       return;
     }
 
-    if (!this.isAuthenticated(req, urlObj)) {
+    if (!this.isAuthenticated(req, '/', urlObj)) {
       this.writeHtml(
         res,
         401,
@@ -1379,8 +1548,186 @@ export class LocalDashboardServer {
     method: string,
     pathname: string,
     urlObj: URL,
-    nonce: string
+    nonce: string,
+    auth: { authType: 'session' | 'shortcut' | 'legacy_boot' | 'none'; sessionId?: string }
   ): Promise<void> {
+    if (pathname.startsWith('/api/auth/')) {
+      if (auth.authType !== 'session') {
+        this.writeJson(
+          res,
+          403,
+          { ok: false, error: 'forbidden_scope', message: '会话与令牌管理接口仅允许已登录的设备会话访问' },
+          nonce
+        );
+        return;
+      }
+
+      if (pathname === '/api/auth/sessions' && method === 'GET') {
+        const snapshot = this.authStore.listState(auth.sessionId);
+        this.writeJson(res, 200, { ok: true, ...snapshot }, nonce);
+        return;
+      }
+
+      if (pathname === '/api/auth/sessions/revoke' && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+        if (body.all === true) {
+          const keepCurrent = body.keepCurrent !== false;
+          const revoked = this.authStore.revokeAllSessions(
+            keepCurrent && auth.sessionId ? { exceptSessionId: auth.sessionId } : {}
+          );
+          const extraHeaders: Record<string, string> = {};
+          if (!keepCurrent) {
+            extraHeaders['Set-Cookie'] = this.buildClearSessionCookieHeader(req);
+          }
+          this.writeJson(
+            res,
+            200,
+            { ok: true, revokedCount: revoked, message: `已撤销 ${revoked} 台设备会话` },
+            nonce,
+            extraHeaders
+          );
+          return;
+        }
+        const sessionId = String(body.sessionId || '').trim();
+        if (!sessionId) {
+          this.writeJson(res, 400, { ok: false, message: '缺少必填参数 sessionId 或 all: true' }, nonce);
+          return;
+        }
+        const ok = this.authStore.revokeSession(sessionId);
+        const isCurrent = Boolean(auth.sessionId && sessionId === auth.sessionId);
+        this.writeJson(
+          res,
+          ok ? 200 : 404,
+          { ok, message: ok ? '已撤销该设备会话' : '未找到对应有效设备会话' },
+          nonce,
+          ok && isCurrent ? { 'Set-Cookie': this.buildClearSessionCookieHeader(req) } : {}
+        );
+        return;
+      }
+
+      if (pathname === '/api/auth/boot-token/rotate' && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs).catch(
+          () => ({} as Record<string, unknown>)
+        );
+        const revokeAllSessions = body.revokeAllSessions === true;
+        const rotated = this.authStore.rotateBootToken({ revokeAllSessions });
+        this.bootToken = rotated.bootToken;
+        const extraHeaders: Record<string, string> = revokeAllSessions
+          ? { 'Set-Cookie': this.buildClearSessionCookieHeader(req) }
+          : {};
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            bootToken: rotated.bootToken,
+            launchUrl: this.getLaunchUrl(),
+            revokedSessions: rotated.revokedSessions,
+            message: revokeAllSessions
+              ? `已更换启动令牌并撤销 ${rotated.revokedSessions} 台设备会话，请用新链接重新配对`
+              : '已更换启动令牌，旧配对链接已立即失效',
+          },
+          nonce,
+          extraHeaders
+        );
+        return;
+      }
+
+      if (pathname === '/api/auth/shortcut-tokens' && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+        const name = String(body.name || '快捷指令专用令牌').trim();
+        let scopes: ShortcutTokenScope[];
+        if (body.scopes === undefined) {
+          scopes = ['keepalive', 'health'];
+        } else if (!Array.isArray(body.scopes)) {
+          this.writeJson(res, 400, { ok: false, message: 'scopes 参数必须为数组' }, nonce);
+          return;
+        } else {
+          const rawScopes = body.scopes.map((s) => String(s || '').trim());
+          const invalidScopes = rawScopes.filter((s) => !ALL_SHORTCUT_SCOPES.includes(s as ShortcutTokenScope));
+          if (invalidScopes.length > 0) {
+            this.writeJson(
+              res,
+              400,
+              { ok: false, message: `包含不受支持的授权范围: ${invalidScopes.join(', ')}` },
+              nonce
+            );
+            return;
+          }
+          scopes = Array.from(new Set(rawScopes)) as ShortcutTokenScope[];
+        }
+        if (scopes.length === 0) {
+          this.writeJson(res, 400, { ok: false, message: '请至少选择一个有效的授权范围' }, nonce);
+          return;
+        }
+        const rawDays = Number(body.expiresInDays);
+        const expiresAt =
+          Number.isFinite(rawDays) && rawDays > 0
+            ? Date.now() + Math.min(365, Math.round(rawDays)) * 24 * 60 * 60 * 1000
+            : null;
+        const created = this.authStore.createShortcutToken({ name, scopes, expiresAt });
+        this.writeJson(
+          res,
+          200,
+          {
+            ok: true,
+            id: created.id,
+            token: created.token,
+            item: created.view,
+            message: '已创建受限快捷指令令牌，请立即复制保存（关闭后不再显示明文）',
+          },
+          nonce
+        );
+        return;
+      }
+
+      if (pathname === '/api/auth/shortcut-tokens/revoke' && method === 'POST') {
+        const body = await readJsonBody(req, this.maxBodyBytes, this.bodyTimeoutMs);
+        const id = String(body.id || '').trim();
+        if (!id) {
+          this.writeJson(res, 400, { ok: false, message: '缺少必填参数 id' }, nonce);
+          return;
+        }
+        const ok = this.authStore.revokeShortcutToken(id);
+        this.writeJson(
+          res,
+          ok ? 200 : 404,
+          { ok, message: ok ? '已撤销该快捷指令令牌' : '未找到对应有效快捷指令令牌' },
+          nonce
+        );
+        return;
+      }
+
+      if (pathname === '/api/auth/logout' && method === 'POST') {
+        if (auth.sessionId && auth.sessionId !== 'legacy-session') {
+          this.authStore.revokeSession(auth.sessionId);
+        }
+        this.writeJson(
+          res,
+          200,
+          { ok: true, message: '当前设备已安全退出登录' },
+          nonce,
+          { 'Set-Cookie': this.buildClearSessionCookieHeader(req) }
+        );
+        return;
+      }
+
+      if (
+        pathname === '/api/auth/sessions' ||
+        pathname === '/api/auth/sessions/revoke' ||
+        pathname === '/api/auth/boot-token/rotate' ||
+        pathname === '/api/auth/shortcut-tokens' ||
+        pathname === '/api/auth/shortcut-tokens/revoke' ||
+        pathname === '/api/auth/logout'
+      ) {
+        this.writeJson(res, 405, { ok: false, error: 'method_not_allowed', message: '请求方法不受支持' }, nonce);
+        return;
+      }
+
+      this.writeJson(res, 404, { ok: false, error: 'not_found', message: 'API 路径不存在' }, nonce);
+      return;
+    }
+
     if (pathname === '/api/events' && method === 'GET') {
       this.handleSseStream(req, res, nonce);
       return;
@@ -1812,8 +2159,14 @@ export class LocalDashboardServer {
       const passphrase = typeof body.passphrase === 'string' ? body.passphrase : '';
       const githubToken = typeof body.githubToken === 'string' ? body.githubToken.trim() : undefined;
       const gistId = typeof body.gistId === 'string' ? body.gistId.trim() : undefined;
-      if (!passphrase || passphrase.length < 6) {
-        this.writeJson(res, 400, { ok: false, message: '请设置至少 6 位的加密口令' }, nonce);
+      if (!passphrase) {
+        this.writeJson(res, 400, { ok: false, message: '请设置至少 12 位的强加密口令' }, nonce);
+        return;
+      }
+      try {
+        validateNewBackupPassphrase(passphrase);
+      } catch (err: any) {
+        this.writeJson(res, 400, { ok: false, message: String(err?.message || '加密口令不符合安全要求') }, nonce);
         return;
       }
       if (!this.provider.exportEncryptedBackup) {
