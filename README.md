@@ -2,7 +2,7 @@
   <img src="./assets/logo.svg" width="96" height="96" alt="chaoxing-signin-poll logo" />
 </p>
 
-<h1 align="center">超星学习通智能签到助手 v6.1.0</h1>
+<h1 align="center">超星学习通智能签到助手 v7.2.0</h1>
 
 <p align="center">
   <img alt="NodeJS" src="https://img.shields.io/badge/node.js-%3E%3D20-6DA55F?style=for-the-badge&logo=node.js&logoColor=white" />
